@@ -62,6 +62,13 @@ public:
     /// Reload from Disk: opens items' files again as they are now. Clips keep their places and trims; a clip
     /// past the end of a file that got shorter is cut to fit (one undo step).
     void reloadMedia(const IdSet& ids);
+    /// Items whose files are back at the same place (put back after being deleted or moved away): opened again, and
+    /// their clips show them. With ids (imported again), those that are missing or whose file isn't the one that was
+    /// opened; with none, every missing one not already tried as its file is now.
+    void reopenReturned(const std::optional<IdSet>& ids = std::nullopt);
+    /// Coming back to the front: missing files put back come back, and files changed on disk (re-exported from
+    /// another app) are opened again once they've stopped changing.
+    void reloadChangedMedia();
     /// Items whose file is gone, with exactly one media file of the same name (another extension) beside where it
     /// was, that nothing else in the project uses: pointed at that file, keeping their clips. Undo history is kept
     /// (the library isn't undone).
@@ -142,6 +149,9 @@ private:
     /// Linked folders being brought in right now (kept while their files come in).
     std::set<Uuid> importingFolders_;
     std::set<QString> pendingImports_, unreadable_;
+    /// Missing items' files as they were when last tried, so an unreadable one isn't tried over and over.
+    std::map<Uuid, FileStamp> reopenTried_;
+    bool checkingDisk_ = false;
     bool syncingFolders_ = false;
     std::pair<std::optional<MediaFolder>, bool> linkFolder(const QString& path);
     MeterState meters_;

@@ -60,7 +60,10 @@ Controller::Controller(QObject* parent) : QObject(parent) {
     if (auto* app = qobject_cast<QGuiApplication*>(QCoreApplication::instance()))
         connect(app, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState s) {
             // A tab behind catches up when it's brought to the front.
-            if (s == Qt::ApplicationActive && !background_) syncFolders();
+            if (s == Qt::ApplicationActive && !background_) {
+                syncFolders();
+                reloadChangedMedia();
+            }
         });
     tick_.start();
 }

@@ -165,6 +165,28 @@ private slots:
         QCOMPARE(m().project().asset(id)->path, moved + QStringLiteral("/tone.wav"));
     }
 
+    void reimportReturned() {
+        // Gone missing and put back: importing it again opens it again, as does coming back to Editroom.
+        Uuid id;
+        for (const auto& a : m().project().assets) if (a.name == QStringLiteral("tone")) id = a.id;
+        const MediaAsset tone = *m().project().asset(id);
+        c->media().forget(id);
+        QVERIFY(c->media().isOffline(tone));
+        c->importFiles({tone.path}, false);
+        for (int i = 0; i < 250 && c->media().isOffline(tone); ++i) settle(20);
+        QVERIFY(!c->media().isOffline(tone));
+        QCOMPARE(m().project().assets.size(), size_t(4));
+        c->media().forget(id);
+        // Put back as a newer file: found on its own.
+        QFile f(tone.path);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(5), QFileDevice::FileModificationTime));
+        f.close();
+        c->reloadChangedMedia();
+        for (int i = 0; i < 250 && c->media().isOffline(tone); ++i) settle(20);
+        QVERIFY(!c->media().isOffline(tone));
+    }
+
     void deleteFolder() {
         m().openMediaFolder(std::nullopt);
         settle();

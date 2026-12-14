@@ -10,6 +10,7 @@
 #include <QGuiApplication>
 #include <QPointer>
 #include <QProcess>
+#include <QTimer>
 #include <QUrl>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -102,6 +103,12 @@ void Controller::importFiles(const QStringList& paths, bool offer, std::function
                 if (then) then(imported);
             };
             if (todo.isEmpty()) { finish(); return; }
+            // Already in the library: if it went missing (or its file was replaced) and the file is there now, it's
+            // opened again.
+            IdSet returned;
+            for (const QString& path : todo)
+                for (const auto& a : model_->project().assets) if (a.path == path) returned.insert(a.id);
+            if (!returned.empty()) reopenReturned(returned);
             for (int i = 0; i < todo.size(); ++i) {
                 const QString path = todo[i];
                 bool known = false;
@@ -269,6 +276,52 @@ void Controller::reloadMedia(const IdSet& ids) {
             if (described) model_->mutate([&](Project& p) { p.fitClips(reloaded); });
             model_->setNeedsRebuild();
         }, Qt::QueuedConnection);
+    });
+}
+
+void Controller::reopenReturned(const std::optional<IdSet>& ids) {
+    IdSet back;
+    for (const auto& a : model_->project().assets) {
+        if (ids && !ids->count(a.id)) continue;
+        const auto stamp = FileStamp::of(a.path);
+        if (!stamp) continue;
+        if (!media_.isOffline(a) && !(ids && !media_.changedOnDisk({a}).empty())) continue;
+        // Looked for on its own (coming back to Editroom): a file that couldn't be opened isn't tried again until
+        // it changes.
+        if (!ids) {
+            auto it = reopenTried_.find(a.id);
+            if (it != reopenTried_.end() && it->second == *stamp) continue;
+        }
+        reopenTried_[a.id] = *stamp;
+        back.insert(a.id);
+    }
+    if (!back.empty()) reloadMedia(back);
+}
+
+void Controller::reloadChangedMedia() {
+    reopenReturned();
+    if (checkingDisk_) return;
+    std::vector<MediaAsset> open;
+    for (const auto& a : model_->project().assets) if (!media_.looksOffline(a)) open.push_back(a);
+    const auto changed = media_.changedOnDisk(open);
+    if (changed.empty()) return;
+    checkingDisk_ = true;
+    // A file still being written (its size or date still moving) is waited on, and looked at again a little later.
+    QPointer<Controller> self(this);
+    QTimer::singleShot(1200, this, [self, changed] {
+        if (!self) return;
+        self->checkingDisk_ = false;
+        IdSet settled;
+        bool moving = false;
+        for (const auto& a : self->model_->project().assets) {
+            auto it = changed.find(a.id);
+            if (it == changed.end()) continue;
+            const auto now = FileStamp::of(a.path);
+            if (!now) continue;
+            if (*now == it->second) settled.insert(a.id); else moving = true;
+        }
+        if (!settled.empty()) self->reloadMedia(settled);
+        if (moving) QTimer::singleShot(2000, self, [self] { if (self) self->reloadChangedMedia(); });
     });
 }
 

@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include <QShortcut>
 #include <QAbstractSpinBox>
 #include <QTextEdit>
 #include "Updates.h"
@@ -406,6 +407,9 @@ void MainWindow::showAbout() {
     credits->setOpenExternalLinks(true);
     credits->setStyleSheet(QStringLiteral("color: %1;").arg(col));
     v->addWidget(credits);
+    // Ctrl+W closes the window in front, as File › Close does on the Mac (⌘W).
+    auto* close = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_W), &d);
+    connect(close, &QShortcut::activated, &d, &QDialog::reject);
     d.exec();
 }
 
