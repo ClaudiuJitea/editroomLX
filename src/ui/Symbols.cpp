@@ -492,7 +492,8 @@ QString nearestSymbol(const QString& wanted) {
         {"shadow", "square.stack"}, {"rectangle.inset.filled", "rectangle.on.rectangle"},
         {"slider.horizontal.3", "arrow.left.and.right"}, {"square.2.layers.3d", "square.stack"},
         {"speaker.wave.1", "speaker.wave.2"}, {"speaker.wave.3", "speaker.wave.2"},
-        {"waveform.path.badge.minus", "waveform"}, {"angle", "arrow.right"}};
+        {"waveform.path.badge.minus", "waveform"}, {"angle", "arrow.right"}, {"bold", "textformat"},
+        {"lineweight", "textformat.size"}, {"text.aligncenter", "textformat"}, {"text.word.spacing", "textformat"}};
     return nearest.value(wanted, wanted);
 }
 

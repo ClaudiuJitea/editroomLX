@@ -171,6 +171,16 @@ QByteArray InspectorPanel::signature() const {
         add(QByteArray::number(int(picked.size())));
         if (picked.size() == 1) add(picked.front().toUtf8());
         add(m.captionsWaiting() ? "w" : "-");
+        if (p.captions) {
+            // What changes the sections' shape: the shadow there and on (faded rows), the alignment (the X range), moved.
+            const CaptionStyle& st = p.captions->style;
+            add(st.shadow ? (st.showsShadow() ? "s1" : "s0") : "-");
+            add(QByteArray::number(int(st.alignment())));
+            add(st.x || std::abs(st.y - CaptionStyle().y) > 1e-6 ? "moved" : "-");
+            CaptionStyle plain;
+            plain.shadow = st.shadow; plain.x = st.x; plain.y = st.y;
+            add(st == plain ? "plain" : "-");
+        }
         add(c_.transcripts().unsupportedLanguage().toUtf8());
         return k;
     }
@@ -217,6 +227,8 @@ QByteArray InspectorPanel::signature() const {
         fx(c.blend.has_value(), c.blend && c.blend->on);
         fx(c.voiceIsolation.has_value(), c.voiceIsolation && c.voiceIsolation->on);
         fx(c.eq.has_value(), c.eq && c.eq->on);
+        fx(c.text.outline.has_value(), c.text.showsOutline());
+        fx(c.text.shadow.has_value(), c.text.showsShadow());
         add(c.dropShadow && !c.mask && (!c.transform || (c.transform->scale >= 0.999 && !c.transform->zoom)) ? "full" : "-");
     }
     add(QByteArray::number(int(hueRange_)));
@@ -293,23 +305,60 @@ void InspectorPanel::captionSection(QVBoxLayout* v) {
         });
         v->addWidget(s);
     }
-    auto* s = new InspectorSection(QStringLiteral("Style"));
     const CaptionStyle st = m.project().captions->style;
+    auto done = [this](bool b) { editing(b); if (!b) model().commitLive(); };
+    auto style = [this]() -> CaptionStyle { return model().project().captions ? model().project().captions->style : CaptionStyle(); };
+    // Reset puts the look back as captions first had it; the shadow and the place have their own Reset.
+    CaptionStyle plain;
+    plain.shadow = st.shadow; plain.x = st.x; plain.y = st.y;
+    auto* s = new InspectorSection(QStringLiteral("Style"));
+    s->setMenu([this, plain, st](QMenu* menu) {
+        addMenuAction(menu, QStringLiteral("Reset"), st == plain ? std::function<void()>() : [this, plain] { model().setCaptionStyle([plain](CaptionStyle& x) { x = plain; }); });
+    });
+    auto* font = new FontPicker(st.fontName.value_or(QString()), [this](const QString& family) {
+        model().setCaptionStyle([family](CaptionStyle& x) { x.fontName = family.isEmpty() ? std::nullopt : std::optional<QString>(family); });
+    });
+    font->setFixedWidth(150);
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("textformat")), QStringLiteral("Font"), {font}));
+    auto* weight = new Segments({QStringLiteral("Regular"), QStringLiteral("Bold")}, st.isBold() ? 1 : 0, [this](int i) {
+        model().setCaptionStyle([i](CaptionStyle& x) { x.bold = i == 1 ? std::nullopt : std::optional<bool>(false); });
+    });
+    weight->setFixedWidth(150);
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("bold")), QStringLiteral("Weight"), {weight}));
     auto* size = new ParamRow({RowIcon::symbol(QStringLiteral("textformat.size")), QStringLiteral("Size"), st.size, CaptionStyle::sizeMin,
-                               CaptionStyle::sizeMax, false, std::nullopt, whole,
-                               [this](bool b) { editing(b); if (!b) model().commitLive(); },
+                               CaptionStyle::sizeMax, true, std::nullopt, whole, done,
                                [this](double val) { model().setCaptionStyle([val](CaptionStyle& x) { x.size = std::round(val); }, true); }});
-    auto* pos = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.and.down")), QStringLiteral("Position"), st.y * 100, 10, 95, false,
-                              std::nullopt, [](double val) { return whole(val) + u'%'; },
-                              [this](bool b) { editing(b); if (!b) model().commitLive(); },
-                              [this](double val) { model().setCaptionStyle([val](CaptionStyle& x) { x.y = std::round(val / 100 * 1000) / 1000; }, true); }});
     s->add(size);
-    s->add(pos);
-    onRefresh([this, size, pos] {
+    auto trackingFormat = [](double val) {
+        const double r = std::round(val * 10) / 10;
+        return r == std::round(r) ? QString::number(qint64(r)) + u'%' : QString::asprintf("%.1f%%", r);
+    };
+    auto* tracking = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("Tracking"), st.tracking.value_or(0),
+                                   CaptionStyle::trackingMin, CaptionStyle::trackingMax, false, 0.5, trackingFormat, done, [this](double val) {
+                                       const double r = std::round(val * 10) / 10;
+                                       model().setCaptionStyle([r](CaptionStyle& x) { x.tracking = r == 0 ? std::nullopt : std::optional<double>(r); }, true);
+                                   }});
+    s->add(tracking);
+    auto* align = new Segments({QStringLiteral("Left"), QStringLiteral("Center"), QStringLiteral("Right")}, int(st.alignment()), [this](int i) {
+        model().setCaptionStyle([i](CaptionStyle& x) { x.align = i == 1 ? std::nullopt : std::optional<CaptionAlign>(CaptionAlign(i)); });
+    });
+    align->setFixedWidth(150);
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("text.aligncenter")), QStringLiteral("Align"), {align}));
+    auto* words = new Segments({QStringLiteral("Together"), QStringLiteral("As said")}, st.reveals() ? 1 : 0, [this](int i) {
+        model().setCaptionStyle([i](CaptionStyle& x) { x.reveal = i == 1 ? std::optional<bool>(true) : std::nullopt; });
+    });
+    words->setFixedWidth(150);
+    words->setToolTip(QStringLiteral("Show each caption whole, or each word as it's said"));
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("text.word.spacing")), QStringLiteral("Words"), {words}));
+    onRefresh([this, size, tracking, font, weight, align, words, style] {
         if (!model().project().captions) return;
-        const CaptionStyle& x = model().project().captions->style;
+        const CaptionStyle x = style();
         size->setValue(x.size);
-        pos->setValue(x.y * 100);
+        tracking->setValue(x.tracking.value_or(0));
+        font->setSelection(x.fontName.value_or(QString()));
+        weight->setSelected(x.isBold() ? 1 : 0);
+        align->setSelected(int(x.alignment()));
+        words->setSelected(x.reveals() ? 1 : 0);
     });
     s->add(captionColorRow(QStringLiteral("Text"), QStringLiteral("textformat"), std::nullopt, [](const CaptionStyle& x) { return x.textColor; },
                            nullptr, [](CaptionStyle& x, RGBA c) { x.textColor = c; }));
@@ -327,6 +376,76 @@ void InspectorPanel::captionSection(QVBoxLayout* v) {
         s->add(n);
     }
     v->addWidget(s);
+
+    // Shadow: the captions' drop shadow, as a title's, on or off with its eye. Folded until it's used.
+    {
+        const TextShadow sh = st.shadow.value_or(TextShadow{false});
+        auto* ss = new InspectorSection(QStringLiteral("Shadow"), std::nullopt, true, st.showsShadow());
+        ss->setMenu([this, has = st.shadow.has_value()](QMenu* menu) {
+            addMenuAction(menu, QStringLiteral("Reset"), has ? std::function<void()>([this] { model().setCaptionStyle([](CaptionStyle& x) { x.shadow.reset(); }); }) : nullptr);
+        });
+        ss->setAccessory(new CaptionEye(sh.on, [this] {
+            model().setCaptionStyle([](CaptionStyle& x) { TextShadow val = x.shadow.value_or(TextShadow{false}); val.on = !val.on; x.shadow = val; });
+        }));
+        auto set = [this](std::function<void(TextShadow&)> body) {
+            model().setCaptionStyle([&](CaptionStyle& x) { TextShadow val = x.shadow.value_or(TextShadow()); val.on = true; body(val); x.shadow = val; }, true);
+        };
+        auto* box = new QWidget;
+        auto* bv = new QVBoxLayout(box);
+        bv->setContentsMargins(0, 0, 0, 0);
+        bv->setSpacing(6);
+        if (!sh.on) { auto* fx = new QGraphicsOpacityEffect(box); fx->setOpacity(0.5); box->setGraphicsEffect(fx); }
+        auto* well = new ColorField(sh.color, [set, this](RGBA col) { set([&](TextShadow& x) { x.color = col; }); model().commitLive(); });
+        bv->addWidget(labelledRow(RowIcon::symbol(QStringLiteral("paintpalette")), QStringLiteral("Color"), {well}, !sh.on));
+        struct R { const char* icon; const char* label; double lo, hi; std::function<QString(double)> fmt;
+                   std::function<double(const TextShadow&)> get; std::function<void(TextShadow&, double)> put; };
+        const std::vector<R> rows = {
+            {"circle.lefthalf.filled", "Opacity", 0, 100, [](double d) { return whole(d) + u'%'; },
+             [](const TextShadow& x) { return x.opacity * 100; }, [](TextShadow& x, double d) { x.opacity = std::round(d) / 100; }},
+            {"aqi.medium", "Blur", 0, 60, whole, [](const TextShadow& x) { return x.blur; }, [](TextShadow& x, double d) { x.blur = std::round(d); }},
+            {"arrow.down", "Distance", 0, 60, whole, [](const TextShadow& x) { return x.distance; }, [](TextShadow& x, double d) { x.distance = std::round(d); }},
+            {"angle", "Angle", 0, 360, [](double d) { return whole(d) + QChar(0x00B0); }, [](const TextShadow& x) { return x.angle.value_or(180); },
+             [](TextShadow& x, double d) { const double a2 = std::round(d); x.angle = a2 == 180 ? std::nullopt : std::optional<double>(a2); }},
+        };
+        for (const R& r : rows) {
+            const auto get = r.get;
+            const auto put = r.put;
+            auto* row = new ParamRow({RowIcon::symbol(QLatin1String(r.icon)), QLatin1String(r.label), get(sh), r.lo, r.hi, false, std::nullopt, r.fmt, done,
+                                      [set, put](double val) { set([&](TextShadow& x) { put(x, val); }); }});
+            bv->addWidget(row);
+            onRefresh([row, style, get] { row->setValue(get(style().shadow.value_or(TextShadow()))); });
+        }
+        ss->add(box);
+        v->addWidget(ss);
+    }
+    // Transform: where the captions sit, in pixels from where they start (low in the frame, at the margin when aligned
+    // left or right), as a title's. Dragging them in the viewer does the same.
+    {
+        const double w = m.project().width, h = m.project().height;
+        const double restX = CaptionStyle::restingAcross(st.alignment()), restY = CaptionStyle().y;
+        const bool moved = st.x.has_value() || std::abs(st.y - restY) > 1e-6;
+        auto* ts = new InspectorSection(QStringLiteral("Transform"), std::nullopt, true, moved);
+        ts->setMenu([this, moved, restY](QMenu* menu) {
+            addMenuAction(menu, QStringLiteral("Reset"), moved ? std::function<void()>([this, restY] { model().setCaptionStyle([restY](CaptionStyle& x) { x.x.reset(); x.y = restY; }); }) : nullptr);
+        });
+        auto* px = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("X"), (st.across() - restX) * w, -restX * w, (1 - restX) * w,
+                                 false, std::nullopt, whole, done, [this, restX, w](double val) {
+                                     const double r = std::round(val);
+                                     model().setCaptionStyle([&](CaptionStyle& x) { x.x = r == 0 ? std::nullopt : std::optional<double>(restX + r / w); }, true);
+                                 }});
+        auto* py = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.and.down")), QStringLiteral("Y"), (st.y - restY) * h, (0.1 - restY) * h, (0.95 - restY) * h,
+                                 false, std::nullopt, whole, done, [this, restY, h](double val) {
+                                     model().setCaptionStyle([&](CaptionStyle& x) { x.y = restY + std::round(val) / h; }, true);
+                                 }});
+        ts->add(px);
+        ts->add(py);
+        onRefresh([this, px, py, style, w, h, restY] {
+            const CaptionStyle x = style();
+            px->setValue((x.across() - CaptionStyle::restingAcross(x.alignment())) * w);
+            py->setValue((x.y - restY) * h);
+        });
+        v->addWidget(ts);
+    }
 }
 
 /// A caption colour: its well, and for a part that can be off (highlight, outline) an eye to turn it on.
@@ -926,7 +1045,15 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
     auto update = [&m, id](std::function<void(TextStyle&)> body) {
         m.live([&](Project& p) { if (auto i = p.index(id)) body(p.clips[*i].text); });
     };
+    auto liveUpdate = [&m, id](std::function<void(TextStyle&)> body) {
+        m.live([&](Project& p) { if (auto i = p.index(id)) body(p.clips[*i].text); }, false);
+    };
+    auto done = [this](bool b) { editing(b); if (!b) model().commitLive(); };
     auto* s = new InspectorSection(QStringLiteral("Text"));
+    s->setMenu(sectionMenu(QStringLiteral("Text"), c, {c}, [](Clip& t, const Clip& f) {
+        t.text.fontName = f.text.fontName; t.text.bold = f.text.bold; t.text.size = f.text.size; t.text.color = f.text.color;
+        t.text.tracking = f.text.tracking;
+    }, false, nullptr, nullptr));
     auto* edit = new QPlainTextEdit(c.text.string);
     edit->setFont(Theme::font(11.5));
     edit->setFixedHeight(68);
@@ -938,21 +1065,32 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
         update([&](TextStyle& x) { x.string = t; });
     });
     s->add(edit);
+    // Rows like the rest of the Inspector: icon, name, then the control on the right.
     auto* font = new FontPicker(c.text.fontName, [update](const QString& family) { update([&](TextStyle& x) { x.fontName = family; }); });
-    s->add(font);
-    auto* chips = new QHBoxLayout;
-    chips->setSpacing(8);
-    chips->setContentsMargins(0, 0, 0, 0);
-    auto* bold = new Chip(QStringLiteral("Bold"), c.text.bold, [update] { update([](TextStyle& x) { x.bold = !x.bold; }); });
-    chips->addWidget(bold);
-    auto* color = new ColorField(c.text.color, [update](RGBA col) { update([&](TextStyle& x) { x.color = col; }); });
-    chips->addWidget(color, 1);
-    s->add(chips);
+    font->setFixedWidth(150);
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("textformat")), QStringLiteral("Font"), {font}));
+    auto* weight = new Segments({QStringLiteral("Regular"), QStringLiteral("Bold")}, c.text.bold ? 1 : 0, [&m, id](int i) {
+        m.mutate([&](Project& p) { if (auto j = p.index(id)) p.clips[*j].text.bold = i == 1; });
+    });
+    weight->setFixedWidth(150);
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("bold")), QStringLiteral("Weight"), {weight}));
     auto* size = new ParamRow({RowIcon::symbol(QStringLiteral("textformat.size")), QStringLiteral("Size"), c.text.size, 12, 600, true, std::nullopt, whole,
-                               [this](bool b) { editing(b); if (!b) model().commitLive(); },
-                               [update](double val) { update([&](TextStyle& x) { x.size = std::round(val); }); }});
+                               done, [update](double val) { update([&](TextStyle& x) { x.size = std::round(val); }); }});
     s->add(size);
-    onRefresh([this, edit, font, bold, color, size, id] {
+    // To a tenth of a percent; ↑/↓ go by half a percent, Shift by five.
+    auto trackingFormat = [](double val) {
+        const double r = std::round(val * 10) / 10;
+        return r == std::round(r) ? QString::number(qint64(r)) + u'%' : QString::asprintf("%.1f%%", r);
+    };
+    auto* tracking = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("Tracking"), c.text.tracking.value_or(0), -50, 100,
+                                   false, 0.5, trackingFormat, done, [update](double val) {
+                                       const double r = std::round(val * 10) / 10;
+                                       update([&](TextStyle& x) { x.tracking = r == 0 ? std::nullopt : std::optional<double>(r); });
+                                   }});
+    s->add(tracking);
+    auto* color = new ColorField(c.text.color, [update](RGBA col) { update([&](TextStyle& x) { x.color = col; }); });
+    s->add(labelledRow(RowIcon::symbol(QStringLiteral("paintpalette")), QStringLiteral("Color"), {color}));
+    onRefresh([this, edit, font, weight, color, size, tracking, id] {
         const Clip* x = findClip(model().project(), id);
         if (!x) return;
         if (!edit->hasFocus() && edit->toPlainText() != x->text.string) {
@@ -960,11 +1098,97 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
             edit->setPlainText(x->text.string);
         }
         font->setSelection(x->text.fontName);
-        bold->setActive(x->text.bold);
+        weight->setSelected(x->text.bold ? 1 : 0);
         color->setColor(x->text.color);
         size->setValue(x->text.size);
+        tracking->setValue(x->text.tracking.value_or(0));
     });
     v->addWidget(s);
+
+    // Outline: on or off with its eye, its colour and how wide. Folded until it's used.
+    {
+        const TextOutline o = c.text.outline.value_or(TextOutline{false});
+        auto set = [liveUpdate](std::function<void(TextOutline&)> body) {
+            liveUpdate([&](TextStyle& x) {
+                TextOutline val = x.outline.value_or(TextOutline());
+                // Changing it turns it on.
+                val.on = true;
+                body(val);
+                x.outline = val;
+            });
+        };
+        auto* os = new InspectorSection(QStringLiteral("Outline"), std::nullopt, true, c.text.showsOutline());
+        os->setMenu(sectionMenu(QStringLiteral("Outline"), c, {c}, [](Clip& t, const Clip& f) { t.text.outline = f.text.outline; }, false, nullptr, nullptr));
+        os->setAccessory(new CaptionEye(o.on, [&m, id] {
+            m.mutate([&](Project& p) {
+                if (auto i = p.index(id)) {
+                    TextOutline val = p.clips[*i].text.outline.value_or(TextOutline{false});
+                    val.on = !val.on;
+                    p.clips[*i].text.outline = val;
+                }
+            });
+        }));
+        auto* well = new ColorField(o.color, [set, this](RGBA col) { set([&](TextOutline& x) { x.color = col; }); model().commitLive(); });
+        os->add(labelledRow(RowIcon::symbol(QStringLiteral("paintpalette")), QStringLiteral("Color"), {well}, !o.on));
+        auto* width = new ParamRow({RowIcon::symbol(QStringLiteral("lineweight")), QStringLiteral("Width"), o.width, 1, 40, false, std::nullopt, whole, done,
+                                    [set](double val) { set([&](TextOutline& x) { x.width = std::round(val); }); }});
+        if (!o.on) { auto* fx = new QGraphicsOpacityEffect(width); fx->setOpacity(0.5); width->setGraphicsEffect(fx); }
+        os->add(width);
+        onRefresh([this, width, id] { if (const Clip* x = findClip(model().project(), id)) width->setValue(x->text.outline.value_or(TextOutline()).width); });
+        v->addWidget(os);
+    }
+    // Shadow: on or off with its eye, its colour, how strong, how soft, how far and which way.
+    {
+        const TextShadow sh = c.text.shadow.value_or(TextShadow{false});
+        auto set = [liveUpdate](std::function<void(TextShadow&)> body) {
+            liveUpdate([&](TextStyle& x) {
+                TextShadow val = x.shadow.value_or(TextShadow());
+                val.on = true;
+                body(val);
+                x.shadow = val;
+            });
+        };
+        auto* ss = new InspectorSection(QStringLiteral("Shadow"), std::nullopt, true, c.text.showsShadow());
+        ss->setMenu(sectionMenu(QStringLiteral("Shadow"), c, {c}, [](Clip& t, const Clip& f) { t.text.shadow = f.text.shadow; }, false, nullptr, nullptr));
+        ss->setAccessory(new CaptionEye(sh.on, [&m, id] {
+            m.mutate([&](Project& p) {
+                if (auto i = p.index(id)) {
+                    TextShadow val = p.clips[*i].text.shadow.value_or(TextShadow{false});
+                    val.on = !val.on;
+                    p.clips[*i].text.shadow = val;
+                }
+            });
+        }));
+        auto* box = new QWidget;
+        auto* bv = new QVBoxLayout(box);
+        bv->setContentsMargins(0, 0, 0, 0);
+        bv->setSpacing(6);
+        if (!sh.on) { auto* fx = new QGraphicsOpacityEffect(box); fx->setOpacity(0.5); box->setGraphicsEffect(fx); }
+        auto* well = new ColorField(sh.color, [set, this](RGBA col) { set([&](TextShadow& x) { x.color = col; }); model().commitLive(); });
+        bv->addWidget(labelledRow(RowIcon::symbol(QStringLiteral("paintpalette")), QStringLiteral("Color"), {well}, !sh.on));
+        auto current = [this, id] { const Clip* x = findClip(model().project(), id); return x ? x->text.shadow.value_or(TextShadow()) : TextShadow(); };
+        struct R { const char* icon; const char* label; double lo, hi; std::function<QString(double)> fmt;
+                   std::function<double(const TextShadow&)> get; std::function<void(TextShadow&, double)> put; };
+        const std::vector<R> rows = {
+            {"circle.lefthalf.filled", "Opacity", 0, 100, [](double d) { return whole(d) + u'%'; },
+             [](const TextShadow& x) { return x.opacity * 100; }, [](TextShadow& x, double d) { x.opacity = std::round(d) / 100; }},
+            {"aqi.medium", "Blur", 0, 60, whole, [](const TextShadow& x) { return x.blur; }, [](TextShadow& x, double d) { x.blur = std::round(d); }},
+            {"arrow.down", "Distance", 0, 60, whole, [](const TextShadow& x) { return x.distance; }, [](TextShadow& x, double d) { x.distance = std::round(d); }},
+            {"angle", "Angle", 0, 360, [](double d) { return whole(d) + QChar(0x00B0); }, [](const TextShadow& x) { return x.angle.value_or(180); },
+             [](TextShadow& x, double d) { const double a = std::round(d); x.angle = a == 180 ? std::nullopt : std::optional<double>(a); }},
+        };
+        for (const R& r : rows) {
+            const auto get = r.get;
+            const auto put = r.put;
+            auto* row = new ParamRow({RowIcon::symbol(QLatin1String(r.icon)), QLatin1String(r.label), get(sh), r.lo, r.hi, false, std::nullopt, r.fmt, done,
+                                      [set, put](double val) { set([&](TextShadow& x) { put(x, val); }); }});
+            if (QLatin1String(r.label) == QLatin1String("Angle")) row->setToolTip(QStringLiteral("Which way the shadow falls: 0° up, 90° right, 180° down"));
+            bv->addWidget(row);
+            onRefresh([row, current, get] { row->setValue(get(current())); });
+        }
+        ss->add(box);
+        v->addWidget(ss);
+    }
 }
 
 /// Position for a text clip, in frame pixels from the centre like other clips. No scale: the font size does
