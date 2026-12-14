@@ -127,8 +127,13 @@ void MagicThinking::advance(Stage s) {
 }
 
 QRectF MagicThinking::viewerRect() const {
-    if (auto* v = parentWidget()->findChild<Viewer*>(); v && v->isVisible())
-        return QRectF(v->mapTo(parentWidget(), v->picture().topLeft().toPoint()), v->picture().size());
+    if (auto* v = parentWidget()->findChild<Viewer*>(); v && v->isVisible()) {
+        // Zoomed past the space: what's in view, not the whole picture (the glow stays inside the viewer).
+        QRectF pic = v->picture();
+        const QRectF seen = v->visibleRegion().boundingRect();
+        if (!seen.isEmpty()) pic = pic.intersected(seen);
+        return QRectF(v->mapTo(parentWidget(), pic.topLeft().toPoint()), pic.size());
+    }
     return QRectF(300, 80, std::max(200, width() - 640), 360);
 }
 

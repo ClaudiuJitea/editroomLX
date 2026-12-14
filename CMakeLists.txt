@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(EditroomLX VERSION 1.1.2 LANGUAGES CXX)
+project(EditroomLX VERSION 1.3.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,7 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 find_package(FFmpeg REQUIRED)
 
 # Mac baseline this tree is synced to (see docs/sync/).
-set(EDITROOM_MAC_BASELINE "5f31e48")
+set(EDITROOM_MAC_BASELINE "bc3d5ae")
 
 add_subdirectory(src/model)
 add_subdirectory(src/editor)

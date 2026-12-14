@@ -1,7 +1,7 @@
 # IMPLEMENTATION — Editroom LX
 
-The plan for porting `../editroom` (Mac, Swift, ~33.9k lines) to Linux (C++20 / Qt 6 / Vulkan), following
-[PROMPT.md](PROMPT.md). Mac baseline: `editroom@7b7b865`, version 1.0.3 (build 4); synced since to `editroom@5f31e48`, version 1.1.2 (build 16).
+The plan for porting `../Editroom` (Mac, Swift, ~33.9k lines at the first port) to Linux (C++20 / Qt 6 / Vulkan), following
+[PROMPT.md](PROMPT.md). Mac baseline: `editroom@7b7b865`, version 1.0.3 (build 4); synced since to `editroom@bc3d5ae`, version 1.3.7 (build 38).
 
 Contents:
 1. Inventory of the Mac app
@@ -138,6 +138,14 @@ matters.
 | EDR (`wantsExtendedDynamicRangeContent`) | Showing HLG in the viewer | Shown as SDR for now (`ER_HDR_VIEW`: SDR white at white, highlights clipped) | An HDR swapchain needs `VK_EXT_swapchain_colorspace` and Wayland colour management (§17) |
 | `SpeechTranscriber.supportedLocales` | Speech language (1.0.12) | whisper.cpp's language list; Automatic = whisper's own detection | |
 | Sparkle (EdDSA appcast) | Updates | `Updates` reads the same `appcast.xml` with a `sparkle:os="linux"` enclosure; EdDSA verified with libsodium; the AppImage replaces itself; Flatpak and distro packages get "Open release page" | The alert wording and layout match `UpdateDriver` |
+| Core Image blend filters, `CIRandomGenerator`, `CIMorphologyMinimum` + blur (1.2–1.3) | Blend modes, film grain, mask feather, drop shadow | The W3C compositing formulas, hashed value noise seeded with the Mac's `scramble`, distance-based feather and shadow, all in `Kernel.inc` (GPU and CPU) | See PARITY's decided differences for each |
+| Hue/Saturation and Levels cubes (1.2) | The grade's two adjustments | `ClipEffects` adjust cubes baked like the grade's, applied after it in the kernel; filmstrips use the same cubes | Levels' midtones as Photoshop's gray point |
+| Accelerate `vDSP_biquadm` (1.3) | The Equalizer (per clip, per track, on the mix) | The same RBJ coefficients, four biquads in a row in double precision, glided per sample, in the mixer | Presets and Low cut as the Mac's |
+| `AUSoundIsolation` (1.3) | Voice Isolation | Not available: the setting is kept and round-trips; the clip plays its own sound | PARITY, *Pending* |
+| `Limiter.swift` true-peak limiter (1.3) | Export loudness to the full target | Ported: the same detector, look-ahead and up to four rounds of re-measuring; the queue reports the loudness reached | Measured a stretch at a time |
+| FCPXML 1.10 writer (1.2) | Timeline export for Final Cut | `engine/FCPXMLExporter`, the same document, opt-in in Settings › General › Export | |
+| Antigravity CLI `agy` (1.3.4) | Gemini in Magic | `MagicAgent` runs `agy` with `--output-format stream-json` and `<folder>/antigravity/.agents/mcp_config.json`; `AgentConnect` writes `~/.gemini/config/mcp_config.json` | The sign-in check runs first for every AI (`claude auth status`, `codex login status`, `agy models`) |
+| `NWListener` on its own queue (1.3.7) | The MCP server answering while the window is busy | `MCPNet` on its own `QThread`: requests posted to the window; the hello answered after 3 s and tools refused as busy after 15 s when it doesn't take them | A busy tool call is never run later |
 | `NSOpenPanel/NSSavePanel` | Open/import/save/export | `QFileDialog` (uses xdg-desktop-portal under Flatpak) | |
 | `NSAlert` | Alerts | `EditroomAlert` (styled `QDialog`), the same text and button order | Mac order is [Cancel][Default] on the right: keep it |
 | Dock/Finder open, drag in | Opening files | `.desktop` + MIME `application/x-editroom` (`*.room`, `*.cutplay`), single instance via `QLocalServer` forwarding argv | |
@@ -362,13 +370,21 @@ is false. CI runs them twice: on the real GPU when present, and on lavapipe (`VK
   and waveforms are drawn from the same caches.
 - Viewer: a Vulkan surface embedded in the Preview panel, with transport controls, timecode (monospaced
   digits), Fit menu, loop and full screen, as in the screenshot.
+  Dragging in it places the picked clip, a title, or (with captions picked) the captions; parked on the start of an
+  X/Y move it sets where the move starts. A picked clip's mask shows its outline and handles while stopped
+  (`Viewer::drawMask`), and the viewer paints rather than presents while they show.
+- Inspector (1.2–1.3): every section has the Mac's ⋯ menu (`InspectorPanel::sectionMenu`: Copy, Paste, Reset,
+  Remove); effects are added from + (`InspectorEffects.cpp`); several picked clips share one Inspector. The drawn
+  editors are in `InspectorGraphs.cpp`: keyframe diamonds (`RampButton`), the speed-ramp, zoom and X/Y move graphs
+  (`SpeedRampGraph`, `ZoomGraph`, `AxisGraph`: drags lock to across or up and down after 4 px, flat lines drag up and
+  down, a typed From/To in `GraphField`), the Levels graph and the colour wheels.
 
 ### 8.2 Menus (exact titles and order)
 ```
-File:  New  New Tab  Open…  Open Recent ▸ (… / Clear Menu) | Close Tab  Save  Save As… | Import Media…  Export… | Quit Editroom
+File:  New (a new tab; Ctrl+N and Ctrl+T)  Open…  Open Recent ▸ (… / Clear Menu) | Save  Save As… | Import Media…  Export… | Close | Quit Editroom
 Edit:  Undo  Redo | (Cut Copy Paste Select All for text fields) | Settings…
 Clip:  Split at Playhead  Add Dissolve  Even Out Audio Levels  Detach Audio  Duplicate  Freeze Frame  Reverse |
-       Copy Grade  Paste Grade | Match Sequence to Clip | Delete  Ripple Delete  Ripple Trim Start to Playhead
+       Copy Properties  Paste Properties  Copy Grade  Paste Grade | Match Sequence to Clip  Reveal in Media | Delete  Ripple Delete  Ripple Trim Start to Playhead
        Ripple Trim End to Playhead  Close All Gaps | Add Text  Add Solid  <captionsMenuTitle> |
        Add Video Track  Add Audio Track
 Mark:  Add Marker  Clear All Markers | Set In  Set Out  Clear In and Out
@@ -424,10 +440,13 @@ downbeat from bass energy). The frame metrics move to a GPU reduction pass when 
 the GPU (§16). The beat tracker's FFTs use pocketfft, with VkFFT as a P3 candidate.
 
 ### 9.4 Magic
-- **Claude / ChatGPT**: `MagicAgent` spawns `claude` / `codex` with the same arguments (model list from
+- **Claude / ChatGPT / Gemini**: `MagicAgent` spawns `claude` / `codex` / `agy` (Antigravity) with the same arguments (model list from
   the Mac: `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`; Codex models from
   `~/.codex/models_cache.json`; effort flags), pointed at `MCPServer` with a `?draft=` token. Edits go to
-  `MCPDraft`; the swarm plays them as one undo step. Login flows: `claude auth login --claudeai`, `codex login`.
+  `MCPDraft`; the swarm plays them as one undo step. Each run first checks the sign-in (`claude auth status --json`,
+  `codex login status`, `agy models`); if it's missing or expires mid-run an alert offers `claude auth login
+  --claudeai`, `codex login`, or opening Antigravity. One chip picks the AI and its model, one the effort; Settings ›
+  Magic lists the AIs with In Magic switches (1.3.4).
 - **Local**: LocalBrain (llama.cpp when a model is installed; the rule-based parser otherwise), and every
   Local* planner ported verbatim (they are pure logic).
 - **The show**: `MagicThinking` (dim, Looking → Analyzing → Thinking, corner brackets, sweep lines, the dot
@@ -438,12 +457,14 @@ the GPU (§16). The beat tracker's FFTs use pocketfft, with VkFFT as a P3 candid
 ### 9.5 MCP
 - `MCPServer`: QTcpServer on 127.0.0.1:47920 (any free port if taken), Streamable HTTP with plain JSON
   replies, the same JSON-RPC methods and the same tool schemas (generated from one table, diffed against the
-  Mac's with `parity-diff.py`).
+  Mac's with `parity-diff.py`). Since 1.3.7 the socket lives on its own thread (`MCPNet`) and posts each request to
+  the window; one the window doesn't take in time is answered without it (`MCPServer::busyReply`).
 - `MCPBridge` (`editroom-lx --mcp`): stdin/stdout lines; answers `initialize` / `tools/list` / `ping` itself
   while the app is closed; launches the app (`QProcess::startDetached`) on the first real call and reopens
   it if it quit; forwards the agent's hello so the cursor gets its name.
 - `AgentConnect`: Claude Code (`claude mcp add editroom -- editroom-lx --mcp`, with the same scope), Codex
-  (`[mcp_servers.editroom]` in `~/.codex/config.toml`), Claude Desktop only if it is found on Linux.
+  (`[mcp_servers.editroom]` in `~/.codex/config.toml`), Antigravity (`mcpServers.editroom` in
+  `~/.gemini/config/mcp_config.json`), Claude Desktop only if it is found on Linux.
 
 ---
 

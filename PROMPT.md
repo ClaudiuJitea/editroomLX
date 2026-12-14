@@ -1,12 +1,12 @@
 # PROMPT — Editroom LX (the Linux port of Editroom)
 
 This is the prompt for building and maintaining **Editroom LX**: the Linux version of the Mac video editor in
-`../editroom/` (Swift, SwiftUI/AppKit, AVFoundation, Core Image on Metal). Work in `editroomLX/` only.
-Never change `../editroom/`: it is the reference. The step-by-step plan is in [IMPLEMENTATION.md](IMPLEMENTATION.md).
+`../Editroom/` (Swift, SwiftUI/AppKit, AVFoundation, Core Image on Metal). Work in `editroomLX/` only.
+Never change `../Editroom/`: it is the reference. The step-by-step plan is in [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
 Mac baseline for the first port: `editroom@7b7b865` (version 1.0.3, build 4, 2026-11-25). Current baseline:
-`editroom@5f31e48` (version 1.1.2, build 16, 2026-11-27); see `docs/sync/`. LX takes the Mac's version number in
-each sync (LX 1.1.2 is Mac 1.1.2), with a fourth number for LX-only releases in between.
+`editroom@bc3d5ae` (version 1.3.7, build 38, 2026-12-12); see `docs/sync/`. LX takes the Mac's version number in
+each sync (LX 1.3.7 is Mac 1.3.7), with a fourth number for LX-only releases in between.
 
 ---
 
@@ -14,13 +14,19 @@ each sync (LX 1.1.2 is Mac 1.1.2), with a fourth number for LX-only releases in 
 
 Match the Mac app in:
 
-- **Features.** Everything in `../editroom/README.md` and in the code, including the details only the code
+- **Features.** Everything in `../Editroom/README.md` and in the code, including the details only the code
   shows: ripple trim (Q/W), sticky edges, ducking, speed ramps, zoom moves, reversed clips that play straight
   from the original file, HDR/HLG/PQ/Apple Log to Rec.709, captions read from transcripts, linked media
-  folders, the export queue, loudness targets, reframed export shapes, Magic (Claude / ChatGPT / Local), and
+  folders, the export queue, loudness targets, reframed export shapes, Magic (Claude / ChatGPT / Gemini / Local), and
   the MCP server and its 60-plus tools. Since 1.1: project tabs (several projects in one window, copy and paste
   between them), HDR projects (HLG in Rec.2020, exported as 10-bit HEVC), a brightness for each tonal range of the
   grade and an eye to switch a grade off, a speech language for transcription, and `@folder:` mentions in Magic.
+  Since 1.2 and 1.3: clip effects (Grade, Hue/Saturation, Levels, Mask, Green Screen, Drop Shadow, Blend, Grain,
+  Voice Isolation, Equalizer) with section menus and Copy/Paste Properties; keyframed X/Y moves beside zoom and speed
+  ramps; transitions on several clips and their edges dragged on the timeline; titles with outline, shadow and
+  tracking; captions with a shared look and their own Transform; track names; FCPXML export; export loudness with a
+  true-peak limiter; Gemini in Magic through the Antigravity CLI; and an MCP server that answers while the window is
+  busy.
 - **UI layout.** A title strip with the project tabs (and the export pill, Magic and Export), then the Media panel
   on the left (252 px, resizable 190–440), viewer in the middle, inspector on the right (320 px), timeline below
   (360 px, resizable); the panels' sizes are the same in every tab. The window opens at 1480×940 with a minimum of 1080×680,
@@ -144,9 +150,9 @@ Apple's aesthetics model (LX uses the nearest open model, labelled as an approxi
 
 ## Keeping in sync with the Mac
 
-The Mac app moves fast (374 commits so far). LX follows it in **syncs**:
+The Mac app moves fast (624 commits by 1.3.7). LX follows it in **syncs**:
 
-1. Find what changed since the last synced Mac commit (`git -C ../editroom log <last>..HEAD`).
+1. Find what changed since the last synced Mac commit (`git -C ../Editroom log <last>..HEAD`).
 2. Port each change, or list it as deferred or skipped with a reason.
 3. Diff the string table, the shortcut defaults, the menus, the `Project` schema and the MCP tool list
    against the Mac's, automatically (`scripts/parity-diff.py`).
@@ -173,6 +179,12 @@ The Mac app moves fast (374 commits so far). LX follows it in **syncs**:
 
 ## Rules
 
+- **Keep builds and tests inside a memory and CPU budget.** Uncapped parallel builds and test runs have crashed this
+  machine. Build with
+  `systemd-run --user --scope -p MemoryMax=7G -p MemorySwapMax=0 --quiet nice -n 15 cmake --build build/debug -j4`,
+  and run the tests one at a time from `build/debug` with the same wrapper at `MemoryMax=6G` and
+  `ctest -j1 --timeout 600 -E "tst_present|tst_readme"`. A single test binary (`build/debug/tests/tst_X`, with
+  `QT_QPA_PLATFORM=offscreen`) gets a 4G scope. Never use `-j` without a number.
 - C++20, Qt 6.8+ Widgets (the dev box has 6.10.2), CMake + Ninja. No QML (to keep the Mac's pixel-exact,
   QPainter-drawn chrome). Licences: MIT app; LGPL FFmpeg, dynamically linked; no GPL code linked into the
   shipped binary unless the owner agrees (see IMPLEMENTATION.md §11, open questions).
