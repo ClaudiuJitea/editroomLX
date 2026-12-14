@@ -934,6 +934,7 @@ QWidget* SettingsDialog::magic() {
                 else { note->setText(QStringLiteral("Uses your %1 plan through %2 ·").arg(app.plan, app.via)); word = QStringLiteral("Connect"); }
                 act->setText(QStringLiteral("<a href=\"#\" style=\"color:%1;\">%2</a>").arg(Theme::text().name(), word));
                 act->setProperty("word", word);
+                note->setVisible(!note->text().isEmpty());
             };
             refresh();
             connect(act, &QLabel::linkActivated, this, [app, note, act, refresh] {
@@ -949,6 +950,7 @@ QWidget* SettingsDialog::magic() {
                 if (!ok) {
                     note->setText(err.isEmpty() ? QStringLiteral("Couldn't connect.") : err);
                     note->setStyleSheet(QStringLiteral("color: #E5735C; background: transparent;"));
+                    note->setVisible(true);
                     act->setText(QStringLiteral("<a href=\"#\" style=\"color:%1;\">Try again</a>").arg(Theme::text().name()));
                     act->setProperty("word", QStringLiteral("Connect"));
                 }

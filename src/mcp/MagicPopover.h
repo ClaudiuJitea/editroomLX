@@ -33,6 +33,9 @@ private:
     QPushButton* go_;
     MenuField* ai_;
     MenuField* effort_;
+    /// Where to get the AI picked, when it isn't on this computer (the panel says so instead).
+    QString missingURL_;
+    QLabel* missing_;
 };
 
 } // namespace er

@@ -1,4 +1,7 @@
 #include "MCPTools.h"
+#include <functional>
+#include "engine/Exporter.h"
+#include "model/Effects.h"
 #include "LocalMagic.h"
 #include "MagicShow.h"
 #include <QTimer>
@@ -148,6 +151,7 @@ QJsonObject MCPTools::failure(const QString& message) {
 QColor MCPTools::color(const QString& name) {
     if (name == QLatin1String("Claude")) return QColor::fromRgbF(0.85f, 0.47f, 0.34f);
     if (name == QLatin1String("Codex") || name == QLatin1String("ChatGPT")) return QColor::fromRgbF(0.06f, 0.64f, 0.50f);
+    if (name == QLatin1String("Antigravity")) return QColor::fromRgbF(0.30f, 0.55f, 0.96f);
     uint64_t h = 1469598103934665603ull;
     for (char b : name.toUtf8()) h = (h ^ uint8_t(b)) * 1099511628211ull;
     return QColor::fromHsvF(float(h % 360) / 360, 0.65f, 0.95f);
@@ -221,6 +225,25 @@ QString MCPTools::trackName(const Uuid& id, const Project& p) {
     return QStringLiteral("?");
 }
 
+/// A title's, caption's or picture's drop shadow.
+QJsonObject shadowJSON(const TextShadow& s) {
+    return QJsonObject{{"on", s.on}, {"color", hex(s.color)}, {"opacity", r3(s.opacity)}, {"blur", r3(s.blur)}, {"distance", r3(s.distance)}, {"angle", r3(s.angle.value_or(180))}};
+}
+
+/// The look all captions share: what's always given, and the rest when it's set.
+QJsonObject captionStyleJSON(const CaptionStyle& s) {
+    QJsonObject d{{"size", s.size}, {"position", s.y}, {"highlight", s.highlight}, {"color", hex(s.textColor)},
+                  {"highlight_color", hex(s.highlightColor)}, {"outline", s.outline}, {"outline_color", hex(s.outlineColor)}};
+    if (s.fontName && !s.fontName->isEmpty()) d.insert("font", *s.fontName);
+    if (s.bold == false) d.insert("bold", false);
+    if (s.tracking) d.insert("tracking", r3(*s.tracking));
+    if (s.shadow) d.insert("shadow", shadowJSON(*s.shadow));
+    if (s.alignment() != CaptionAlign::center) d.insert("align", s.alignment() == CaptionAlign::left ? QStringLiteral("left") : QStringLiteral("right"));
+    if (s.x) d.insert("x", r3(*s.x));
+    if (s.reveals()) d.insert("reveal", true);
+    return d;
+}
+
 QJsonObject MCPTools::clipJSON(const Clip& c, const Project& p) {
     QJsonObject d{{"id", uuid(c.id)}, {"name", p.name(c)}, {"kind", kindName(c.kind)}, {"track", trackName(c.trackID, p)},
                   {"start", r3(c.start)}, {"end", r3(c.end())}, {"duration", r3(c.duration)}};
@@ -241,8 +264,11 @@ QJsonObject MCPTools::clipJSON(const Clip& c, const Project& p) {
     if (c.transitionIn) d.insert("transition_in", QJsonObject{{"kind", transitionName(c.transitionIn->kind)}, {"duration", c.transitionIn->duration}});
     if (c.kind == ClipKind::text) {
         d.insert("text", c.text.string);
-        d.insert("style", QJsonObject{{"font", c.text.fontName.isEmpty() ? QStringLiteral("System") : c.text.fontName}, {"size", r3(c.text.size)},
-                                      {"bold", c.text.bold}, {"color", hex(c.text.color)}, {"x", r3(c.text.x)}, {"y", r3(c.text.y)}});
+        QJsonObject style{{"font", c.text.fontName.isEmpty() ? QStringLiteral("System") : c.text.fontName}, {"size", r3(c.text.size)},
+                          {"bold", c.text.bold}, {"color", hex(c.text.color)}, {"x", r3(c.text.x)}, {"y", r3(c.text.y)}};
+        if (c.text.tracking) style.insert("tracking", r3(*c.text.tracking));
+        if (const auto& sh = c.text.shadow) style.insert("shadow", shadowJSON(*sh));
+        d.insert("style", style);
     }
     if (c.kind == ClipKind::solid) d.insert("color", hex(c.color));
     if (c.transform && !c.transform->isIdentity()) {
@@ -251,17 +277,52 @@ QJsonObject MCPTools::clipJSON(const Clip& c, const Project& p) {
         if (const auto& z = c.transform->zoom) {
             QJsonObject zd{{"mode", z->mode == ZoomMove::Mode::zoomIn ? QStringLiteral("in") : z->mode == ZoomMove::Mode::zoomOut ? QStringLiteral("out") : QStringLiteral("in_out")},
                            {"smooth", z->smooth}};
+            if (z->from) zd.insert("from", r3(*z->from));
             if (z->mode != ZoomMove::Mode::zoomOut) zd.insert("in", QJsonArray{r3(z->p1), r3(z->p2)});
             if (z->mode != ZoomMove::Mode::zoomIn) zd.insert("out", QJsonArray{r3(z->p3), r3(z->p4)});
             t.insert("zoom", zd);
         }
+        auto axis = [](const AxisMove& a) {
+            QJsonObject ad{{"mode", a.mode == ZoomMove::Mode::zoomIn ? QStringLiteral("in") : a.mode == ZoomMove::Mode::zoomOut ? QStringLiteral("out") : QStringLiteral("in_out")},
+                           {"from", r3(a.from)}, {"smooth", a.smooth}};
+            if (a.mode != ZoomMove::Mode::zoomOut) ad.insert("in", QJsonArray{r3(a.p1), r3(a.p2)});
+            if (a.mode != ZoomMove::Mode::zoomIn) ad.insert("out", QJsonArray{r3(a.p3), r3(a.p4)});
+            return ad;
+        };
+        if (c.transform->xMove) t.insert("x_move", axis(*c.transform->xMove));
+        if (c.transform->yMove) t.insert("y_move", axis(*c.transform->yMove));
         d.insert("transform", t);
     }
+    // Added effects (an "on": false one is kept but not drawn).
+    if (const auto& mk = c.mask)
+        d.insert("mask", QJsonObject{{"on", mk->on}, {"x", r3(mk->x)}, {"y", r3(mk->y)}, {"width", r3(mk->width)}, {"height", r3(mk->height)},
+                                     {"feather", r3(mk->feather)}, {"corners", r3(mk->corners)}, {"shadow", r3(mk->shadow.value_or(0))}});
+    if (const auto& hs = c.hueSaturation) {
+        QJsonObject ranges;
+        for (const auto& [r, v] : hs->shifts)
+            if (!v.isZero()) ranges.insert(HueSaturation::key(r), QJsonObject{{"hue", v.hue}, {"saturation", v.saturation}, {"lightness", v.lightness}});
+        d.insert("hue_saturation", QJsonObject{{"on", hs->on}, {"ranges", ranges}});
+    }
+    if (const auto& lv = c.levels)
+        d.insert("levels", QJsonObject{{"on", lv->on}, {"black", lv->black}, {"white", lv->white}, {"midtones", std::round(lv->midPoint() * 10) / 10}});
+    if (const auto& e = c.voiceIsolation) d.insert("voice_isolation", QJsonObject{{"on", e->on}, {"amount", e->amount}});
+    if (const auto& e = c.eq) {
+        const auto preset = e->preset();
+        d.insert("equalizer", QJsonObject{{"on", e->on}, {"preset", preset ? Equalizer::key(*preset) : QStringLiteral("custom")}, {"bass", e->bass},
+                                          {"mid", e->mid}, {"treble", e->treble}, {"low_cut", e->cutRumble}});
+    }
+    if (const auto& b = c.blend) d.insert("blend", QJsonObject{{"on", b->on}, {"mode", Blend::key(b->mode)}, {"opacity", r3(b->opacity)}});
+    if (const auto& g = c.grain)
+        d.insert("grain", QJsonObject{{"on", g->on}, {"amount", r3(g->amount)}, {"size", r3(g->size)}, {"roughness", r3(g->roughness)}, {"chroma", r3(g->colour())}});
+    if (const auto& k = c.greenScreen)
+        d.insert("green_screen", QJsonObject{{"on", k->on}, {"screen", k->blue ? QStringLiteral("blue") : QStringLiteral("green")}, {"threshold", r3(k->threshold)}, {"feather", r3(k->feather)}});
+    if (const auto& sh = c.dropShadow) d.insert("drop_shadow", shadowJSON(*sh));
     if (c.grade) {
         const ColorGrade& g = *c.grade;
         QJsonObject gd;
         if (g.look) { gd.insert("look", g.lookLabel()); if (*g.look != g.lookLabel()) gd.insert("look_file", *g.look); }
         if (g.lookIntensity != 1) gd.insert("look_intensity", g.lookIntensity);
+        if (g.hasCubeLook() && g.lookIsLog == true) gd.insert("look_expects", "log");
         if (g.off) gd.insert("enabled", false);
         const std::pair<const char*, double> fields[] = {{"exposure", g.exposure}, {"contrast", g.contrast}, {"saturation", g.saturation},
                                                          {"temperature", g.temperature}, {"tint", g.tint},
@@ -277,12 +338,16 @@ QJsonObject MCPTools::projectJSON(const Project& p, const QString& title, double
     QJsonArray tracks;
     for (int i = int(p.videoTracks.size()) - 1; i >= 0; --i) {
         const Track& t = p.videoTracks[size_t(i)];
-        tracks.append(QJsonObject{{"name", QStringLiteral("V%1").arg(i + 1)}, {"kind", "video"}, {"hidden", t.hidden}, {"locked", t.locked}});
+        QJsonObject d{{"name", QStringLiteral("V%1").arg(i + 1)}, {"kind", "video"}, {"hidden", t.hidden}, {"locked", t.locked}};
+        if (t.name && !t.name->isEmpty()) d.insert("label", *t.name);
+        tracks.append(d);
     }
     for (size_t i = 0; i < p.audioTracks.size(); ++i) {
         const Track& t = p.audioTracks[i];
-        tracks.append(QJsonObject{{"name", QStringLiteral("A%1").arg(i + 1)}, {"kind", "audio"}, {"muted", t.muted}, {"solo", t.solo},
-                                  {"locked", t.locked}, {"gain_db", t.gainDB}});
+        QJsonObject d{{"name", QStringLiteral("A%1").arg(i + 1)}, {"kind", "audio"}, {"muted", t.muted}, {"solo", t.solo},
+                      {"locked", t.locked}, {"gain_db", t.gainDB}};
+        if (t.name && !t.name->isEmpty()) d.insert("label", *t.name);
+        tracks.append(d);
     }
     std::vector<const Clip*> sorted;
     for (const auto& c : p.clips) sorted.push_back(&c);
@@ -301,8 +366,10 @@ QJsonObject MCPTools::projectJSON(const Project& p, const QString& title, double
     if (p.captions) {
         QJsonArray ids;
         for (const auto& c : p.captionedClips()) ids.append(uuid(c.id));
-        out.insert("captions", QJsonObject{{"hidden", p.captions->hidden}, {"size", p.captions->style.size}, {"position", p.captions->style.y},
-                                           {"highlight", p.captions->style.highlight}, {"clip_ids", ids}});
+        QJsonObject cd = captionStyleJSON(p.captions->style);
+        cd.insert("hidden", p.captions->hidden);
+        cd.insert("clip_ids", ids);
+        out.insert("captions", cd);
     } else {
         out.insert("captions", QJsonValue::Null);
     }
@@ -363,7 +430,7 @@ std::optional<RGBA> colorArg(const QJsonValue& v) {
     if (h.startsWith(u'#')) h.remove(0, 1);
     bool ok = false;
     const uint n = h.toUInt(&ok, 16);
-    if (h.size() != 6 || !ok) throw MCPToolError{QStringLiteral("Colours are hex, like #FF4A1C.")};
+    if (h.size() != 6 || !ok) throw MCPToolError{QStringLiteral("Colors are hex, like #FF4A1C.")};
     return RGBA{double((n >> 16) & 255) / 255, double((n >> 8) & 255) / 255, double(n & 255) / 255, 1, {}};
 }
 
@@ -609,14 +676,77 @@ QJsonObject transcriptJSON(const Transcript& t, const MediaAsset& a, bool words)
     return d;
 }
 
+/// set_captions' settings for the look all captions share, as one change to it.
+std::function<void(CaptionStyle&)> captionStyleChange(const QJsonObject& args) {
+    std::vector<std::function<void(CaptionStyle&)>> steps;
+    if (auto v = number(args, "size")) steps.push_back([v](CaptionStyle& s) { s.size = std::clamp(*v, CaptionStyle::sizeMin, CaptionStyle::sizeMax); });
+    if (auto v = number(args, "position")) steps.push_back([v](CaptionStyle& s) { s.y = std::clamp(*v, 0.1, 0.95); });
+    if (args.value("highlight").isBool()) { const bool v = args.value("highlight").toBool(); steps.push_back([v](CaptionStyle& s) { s.highlight = v; }); }
+    if (args.value("font").isString()) {
+        const QString v = args.value("font").toString().trimmed();
+        const QStringList fams = QFontDatabase::families();
+        auto it = std::find_if(fams.begin(), fams.end(), [&](const QString& x) { return x.compare(v, Qt::CaseInsensitive) == 0; });
+        if (!v.isEmpty() && v.toLower() != QLatin1String("system") && it == fams.end())
+            throw MCPToolError{QStringLiteral("There's no font family called %1 on this computer.").arg(v)};
+        const std::optional<QString> family = it == fams.end() ? std::nullopt : std::optional<QString>(*it);
+        steps.push_back([family](CaptionStyle& s) { s.fontName = family; });
+    }
+    if (args.value("bold").isBool()) { const bool v = args.value("bold").toBool(); steps.push_back([v](CaptionStyle& s) { s.bold = v ? std::nullopt : std::optional<bool>(false); }); }
+    if (auto v = number(args, "tracking"))
+        steps.push_back([v](CaptionStyle& s) { s.tracking = *v == 0 ? std::nullopt : std::optional<double>(std::clamp(*v, CaptionStyle::trackingMin, CaptionStyle::trackingMax)); });
+    if (auto c = colorArg(args.value("color"))) steps.push_back([c](CaptionStyle& s) { s.textColor = *c; });
+    if (auto c = colorArg(args.value("highlight_color"))) steps.push_back([c](CaptionStyle& s) { s.highlightColor = *c; });
+    if (args.value("outline").isBool()) { const bool v = args.value("outline").toBool(); steps.push_back([v](CaptionStyle& s) { s.outline = v; }); }
+    if (auto c = colorArg(args.value("outline_color"))) steps.push_back([c](CaptionStyle& s) { s.outlineColor = *c; });
+    const auto color = colorArg(args.value("shadow_color"));
+    const auto opacity = number(args, "shadow_opacity"), blur = number(args, "shadow_blur"), distance = number(args, "shadow_distance"), angle = number(args, "shadow_angle");
+    const std::optional<bool> on = args.value("shadow").isBool() ? std::optional<bool>(args.value("shadow").toBool()) : std::nullopt;
+    if (on || color || opacity || blur || distance || angle) {
+        steps.push_back([=](CaptionStyle& s) {
+            TextShadow sh = s.shadow.value_or(TextShadow());
+            sh.on = on.value_or(true);
+            if (color) sh.color = *color;
+            if (opacity) sh.opacity = std::clamp(*opacity, 0.0, 1.0);
+            if (blur) sh.blur = std::clamp(*blur, 0.0, 60.0);
+            if (distance) sh.distance = std::clamp(*distance, 0.0, 60.0);
+            if (angle) sh.angle = *angle == 180 ? std::nullopt : std::optional<double>(std::fmod(*angle, 360.0));
+            s.shadow = sh;
+        });
+    }
+    if (args.value("align").isString()) {
+        const QString v = args.value("align").toString();
+        std::optional<CaptionAlign> a;
+        if (v == QLatin1String("left")) a = CaptionAlign::left; else if (v == QLatin1String("center")) a = CaptionAlign::center; else if (v == QLatin1String("right")) a = CaptionAlign::right;
+        if (!a) throw MCPToolError{QStringLiteral("align is left, center or right.")};
+        steps.push_back([a](CaptionStyle& s) { s.align = *a == CaptionAlign::center ? std::nullopt : a; });
+    }
+    if (auto v = number(args, "x"))
+        steps.push_back([v](CaptionStyle& s) { s.x = *v == CaptionStyle::restingAcross(s.alignment()) ? std::nullopt : std::optional<double>(std::clamp(*v, 0.0, 1.0)); });
+    if (args.value("reveal").isBool()) { const bool v = args.value("reveal").toBool(); steps.push_back([v](CaptionStyle& s) { s.reveal = v ? std::optional<bool>(true) : std::nullopt; }); }
+    return [steps](CaptionStyle& s) { for (const auto& step : steps) step(s); };
+}
+
+/// What an export with a loudness target came out at, measured from the file.
+void loudnessInto(QJsonObject& d, const ExportQueue::Item& item) {
+    if (!item.reached) return;
+    d.insert("loudness_lufs", QString::asprintf("%.1f", *item.reached).toDouble());
+    if (item.reachedPeak) d.insert("true_peak_dbtp", QString::asprintf("%.1f", *item.reachedPeak).toDouble());
+    if (item.settings.loudness && std::abs(*item.reached - *item.settings.loudness) > 1)
+        d.insert("note", QString::asprintf("The target was %.0f LUFS; the sound is too quiet or too short to reach it.", *item.settings.loudness));
+}
+
 QJsonValue captionsJSON(const Project& p, Controller& ctl) {
     if (!p.captions) return QJsonValue::Null;
     const auto blocks = CaptionLayout::blocks(p, [&ctl](const MediaAsset& a) { return ctl.media().transcript(a.id); });
     QJsonArray ids, caps;
     for (const auto& c : p.captionedClips()) ids.append(uuid(c.id));
     for (size_t i = 0; i < blocks.size() && i < 60; ++i) caps.append(QJsonObject{{"start", r3(blocks[i].start)}, {"end", r3(blocks[i].end)}, {"text", blocks[i].text()}});
-    return QJsonObject{{"hidden", p.captions->hidden}, {"size", p.captions->style.size}, {"position", p.captions->style.y},
-                       {"highlight", p.captions->style.highlight}, {"clip_ids", ids}, {"count", int(blocks.size())}, {"captions", caps}};
+    QJsonObject out = captionStyleJSON(p.captions->style);
+    out.insert("hidden", p.captions->hidden);
+    out.insert("clip_ids", ids);
+    out.insert("count", int(blocks.size()));
+    out.insert("captions", caps);
+    return out;
 }
 } // namespace
 
@@ -791,7 +921,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         const QString words = args.value("text").toString().trimmed();
         if (words.isEmpty()) throw MCPToolError{QStringLiteral("The title needs some text.")};
         const double start = std::max(0.0, number(args, "start").value_or(0));
-        const double length = std::max(0.2, number(args, "duration").value_or(3));
+        const double length = std::max(1 / p.fps, number(args, "duration").value_or(3));
         Uuid track;
         std::vector<MagicEdit> edits;
         if (args.contains("track")) {
@@ -907,9 +1037,11 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         // What's said in them, heard first, so the captions are there when this returns.
         for (const auto& c : p.clips)
             if (targets.count(c.id) && c.assetID) if (const QString sp = ctl.media().soundPath(*c.assetID); !sp.isEmpty()) waitTranscript(ctl, sp);
-        // Captions to fix, found on the captions as they'll be once these clips are captioned.
+        // Captions to fix, found on the captions as they'll be once these clips are captioned and look as asked.
+        const auto restyle = captionStyleChange(args);
         Project after = p;
         after.addCaptions(targets);
+        if (after.captions) restyle(after.captions->style);
         const auto shown = CaptionLayout::blocks(after, [&ctl](const MediaAsset& a) { return ctl.media().transcript(a.id); });
         std::vector<std::pair<CaptionBlock, QString>> fixes;
         for (const auto& ev : args.value("edit").toArray()) {
@@ -926,16 +1058,11 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             if (!near) throw MCPToolError{QStringLiteral("No caption at %1s.").arg(QString::asprintf("%.2f", at))};
             fixes.push_back({*near, e.value("text").toString()});
         }
-        const auto size = number(args, "size");
-        const auto position = number(args, "position");
-        const std::optional<bool> highlight = args.value("highlight").isBool() ? std::optional<bool>(args.value("highlight").toBool()) : std::nullopt;
         const std::optional<bool> hidden = args.value("hidden").isBool() ? std::optional<bool>(args.value("hidden").toBool()) : std::nullopt;
         perform({MagicEdit::change(targets.empty() ? std::nullopt : std::optional<Uuid>(*targets.begin()), QStringLiteral("Captions"), [=](Project& q) {
             q.addCaptions(targets);
             if (!q.captions) return;
-            if (size) q.captions->style.size = std::clamp(*size, CaptionStyle::sizeMin, CaptionStyle::sizeMax);
-            if (position) q.captions->style.y = std::clamp(*position, 0.1, 0.95);
-            if (highlight) q.captions->style.highlight = *highlight;
+            restyle(q.captions->style);
             if (hidden) q.captions->hidden = *hidden;
             for (const auto& [b, text] : fixes) q.setCaptionText(b, text);
         })}, m, draft);
@@ -974,6 +1101,26 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         perform({e}, m, draft);
         return text(QStringLiteral("Deleted %1 clip%2.").arg(all.size()).arg(all.size() == 1 ? QString() : QStringLiteral("s")));
     }
+    if (n == "remove_range") {
+        const double a = p.snapFrame(numArg(args, "start")), b = p.snapFrame(numArg(args, "end"));
+        if (!(a >= 0 && b > a + 0.5 / p.fps)) throw MCPToolError{QStringLiteral("end has to be after start (and start 0 or more).")};
+        IdSet tracks;
+        const QJsonArray names = args.value("tracks").toArray();
+        if (!names.isEmpty()) {
+            for (const auto& v : names) {
+                const QString tn = v.toString();
+                tracks.insert(trackArg(tn, p, tn.toUpper().startsWith(u'A') ? TrackKind::audio : TrackKind::video));
+            }
+        } else {
+            for (const auto& t : p.videoTracks) if (!t.locked) tracks.insert(t.id);
+            for (const auto& t : p.audioTracks) if (!t.locked) tracks.insert(t.id);
+        }
+        if (tracks.empty()) throw MCPToolError{QStringLiteral("Every track is locked.")};
+        perform({MagicEdit::change(std::nullopt, QStringLiteral("Ripple Delete"), [=](Project& q) { q.rippleRemove(a, b, tracks); })}, m, draft);
+        return text(QStringLiteral("Took %1s out (%2–%3s) on %4 track%5; everything after it moved up.")
+                        .arg(json::formatNumber(r3(b - a)), json::formatNumber(r3(a)), json::formatNumber(r3(b)))
+                        .arg(tracks.size()).arg(tracks.size() == 1 ? QString() : QStringLiteral("s")));
+    }
     if (n == "set_grade") {
         QStringList raw;
         if (args.value("clip_ids").isArray()) for (const auto& v : args.value("clip_ids").toArray()) raw << v.toString();
@@ -984,7 +1131,10 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             auto id = json::parseUuid(s);
             const Clip* c = id ? p.clip(*id) : nullptr;
             if (!c) throw MCPToolError{QStringLiteral("No clip with id %1.").arg(s)};
-            if (c->kind == ClipKind::audio) throw MCPToolError{QStringLiteral("%1 is sound; it has no colour.").arg(p.name(*c))};
+            if (c->kind == ClipKind::audio) throw MCPToolError{QStringLiteral("%1 is sound; it has no color.").arg(p.name(*c))};
+            if (c->kind != ClipKind::video && c->kind != ClipKind::image)
+                throw MCPToolError{QStringLiteral("%1 is a %2, not graded.").arg(p.name(*c), c->kind == ClipKind::text
+                    ? QStringLiteral("title: its color, outline and shadow are set with set_title_style") : QStringLiteral("solid: its color is set with set_solid_color"))};
             done.push_back(*id);
             const Uuid cid = *id;
             if (args.value("look").isString()) {
@@ -996,7 +1146,13 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
                 } else {
                     QString path = look.startsWith(QLatin1String("~/")) ? QDir::homePath() + look.mid(1) : look;
                     const bool builtIn = BuiltInLook::named(look).has_value();
-                    if (!builtIn && !(path.endsWith(QLatin1String(".cube")) && GradeBaker::cubeFile(path)))
+                    const bool cube = path.toLower().endsWith(QLatin1String(".cube"));
+                    if (!builtIn && cube) {
+                        if (!QFileInfo::exists(path)) throw MCPToolError{QStringLiteral("No file at %1.").arg(path)};
+                        if (!GradeBaker::cubeFile(path))
+                            throw MCPToolError{QStringLiteral("%1 isn't a 3D .cube LUT EditroomLX can read (it needs a LUT_3D_SIZE line and that many³ rows of three numbers).").arg(QFileInfo(path).fileName())};
+                    }
+                    if (!builtIn && !(cube && GradeBaker::cubeFile(path)))
                         throw MCPToolError{QStringLiteral("No look called %1. list_looks has the built-in ones.").arg(look)};
                     MagicEdit e;
                     e.kind = MagicEdit::Kind::look;
@@ -1019,8 +1175,14 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             auto intensity = number(args, "look_intensity"), temp = number(args, "temperature"), tint = number(args, "tint");
             auto lows = number(args, "shadows_level"), mids = number(args, "midtones_level"), highs = number(args, "highlights_level");
             const std::optional<bool> enabled = args.value("enabled").isBool() ? std::optional<bool>(args.value("enabled").toBool()) : std::nullopt;
-            if (intensity || temp || tint || lows || mids || highs || enabled) {
-                edits.push_back(MagicEdit::change(cid, QStringLiteral("Colour"), [=](Project& q) {
+            std::optional<bool> expects;
+            if (args.value("look_expects").isString()) {
+                const QString v = args.value("look_expects").toString();
+                if (v != QLatin1String("log") && v != QLatin1String("rec709")) throw MCPToolError{QStringLiteral("look_expects is log or rec709.")};
+                expects = v == QLatin1String("log");
+            }
+            if (intensity || temp || tint || lows || mids || highs || enabled || expects) {
+                edits.push_back(MagicEdit::change(cid, QStringLiteral("Color"), [=](Project& q) {
                     auto i = q.index(cid);
                     if (!i) return;
                     ColorGrade g = q.clips[*i].grade.value_or(ColorGrade());
@@ -1031,6 +1193,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
                     if (mids) g.midtonesLevel = std::clamp(*mids, -100.0, 100.0);
                     if (highs) g.highlightsLevel = std::clamp(*highs, -100.0, 100.0);
                     if (enabled) g.off = !*enabled;
+                    if (expects) g.lookIsLog = *expects ? std::optional<bool>(true) : std::nullopt;
                     q.clips[*i].grade = g.isNeutral() ? std::nullopt : std::optional<ColorGrade>(g);
                 }));
             }
@@ -1207,7 +1370,11 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
                 const ExportQueue::Item* item = nullptr;
                 for (const auto& i : ctl.exports().items()) if (i.path == path) item = &i;
                 if (!item) break;
-                if (item->status == ExportQueue::Status::done) { out.insert("status", "done"); return jsonOut(out); }
+                if (item->status == ExportQueue::Status::done) {
+                    out.insert("status", "done");
+                    loudnessInto(out, *item);
+                    return jsonOut(out);
+                }
                 if (item->status == ExportQueue::Status::failed) throw MCPToolError{QStringLiteral("The export failed: %1").arg(item->message)};
                 if (item->status == ExportQueue::Status::cancelled) { out.insert("status", "cancelled"); return jsonOut(out); }
             }
@@ -1228,6 +1395,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             }
             QJsonObject d{{"file", i.path}, {"status", status}};
             if (i.status == ExportQueue::Status::running) d.insert("progress", QString::asprintf("%.2f", ctl.exports().progress()).toDouble());
+            loudnessInto(d, i);
             items.append(d);
         }
         if (items.isEmpty()) return jsonOut(QJsonObject{{"exports", QJsonArray()}, {"note", "Nothing exporting, and nothing finished recently."}});
@@ -1352,13 +1520,179 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         const auto r = now().playRange();
         return jsonOut(QJsonObject{{"in", r ? QJsonValue(r3(r->start)) : QJsonValue()}, {"out", r ? QJsonValue(r3(r->end)) : QJsonValue()}});
     }
+    if (n == "set_effects") {
+        const Clip& c = clipArg(args, p);
+        auto removes = [](const QJsonValue& v) { return (v.isBool() && !v.toBool()) || v.toObject().value("remove").toBool(); };
+        auto onOf = [](const QJsonObject& o) { return o.value("on").isBool() ? o.value("on").toBool() : true; };
+        auto num = [](const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).isDouble() ? std::optional<double>(o.value(QLatin1String(k)).toDouble()) : std::nullopt; };
+        // Voice Isolation and the equalizer go on the sound: this clip if it's sound, else the sound linked to it.
+        auto sounds = [&]() {
+            std::vector<const Clip*> out;
+            if (c.kind == ClipKind::audio) out.push_back(&c);
+            else for (const auto& o : p.clips) if (o.kind == ClipKind::audio && o.linkID && o.linkID == c.linkID) out.push_back(&o);
+            return out;
+        };
+        std::vector<MagicEdit> enhance;
+        if (args.contains("voice_isolation")) {
+            const auto list = sounds();
+            if (list.empty()) throw MCPToolError{QStringLiteral("%1 has no sound to enhance.").arg(p.name(c))};
+            for (const Clip* snd : list) {
+                std::optional<VoiceIsolation> e = snd->voiceIsolation;
+                if (removes(args.value("voice_isolation"))) e.reset();
+                else if (args.value("voice_isolation").isObject()) {
+                    const QJsonObject o = args.value("voice_isolation").toObject();
+                    VoiceIsolation v = e.value_or(VoiceIsolation());
+                    v.on = onOf(o);
+                    if (auto x = num(o, "amount")) v.amount = std::clamp(*x, 0.0, 100.0);
+                    e = v;
+                }
+                const Uuid sid = snd->id;
+                enhance.push_back(MagicEdit::change(sid, QStringLiteral("Voice Isolation"), [sid, e](Project& q) { if (auto i = q.index(sid)) q.clips[*i].voiceIsolation = e; }));
+            }
+        }
+        if (args.contains("equalizer")) {
+            const auto list = sounds();
+            if (list.empty()) throw MCPToolError{QStringLiteral("%1 has no sound to equalize.").arg(p.name(c))};
+            const QJsonObject o = args.value("equalizer").toObject();
+            std::optional<Equalizer> preset;
+            if (o.value("preset").isString()) {
+                const QString key = o.value("preset").toString();
+                QStringList keys;
+                for (auto pr : Equalizer::allPresets) { keys << Equalizer::key(pr); if (Equalizer::key(pr) == key) preset = Equalizer::equalizer(pr); }
+                if (!preset && key != QLatin1String("flat")) throw MCPToolError{QStringLiteral("preset is one of flat, %1.").arg(keys.join(QStringLiteral(", ")))};
+                if (!preset) preset = Equalizer();
+            }
+            for (const Clip* snd : list) {
+                std::optional<Equalizer> e;
+                if (!removes(args.value("equalizer"))) {
+                    Equalizer v = preset ? *preset : snd->eq.value_or(Equalizer());
+                    v.on = onOf(o);
+                    if (auto x = num(o, "bass")) v.bass = std::clamp(*x, Equalizer::dbMin, Equalizer::dbMax);
+                    if (auto x = num(o, "mid")) v.mid = std::clamp(*x, Equalizer::dbMin, Equalizer::dbMax);
+                    if (auto x = num(o, "treble")) v.treble = std::clamp(*x, Equalizer::dbMin, Equalizer::dbMax);
+                    if (o.value("low_cut").isBool()) v.cutRumble = o.value("low_cut").toBool();
+                    e = v;
+                }
+                const Uuid sid = snd->id;
+                enhance.push_back(MagicEdit::change(sid, QStringLiteral("Equalizer"), [sid, e](Project& q) { if (auto i = q.index(sid)) q.clips[*i].eq = e; }));
+            }
+        }
+        if (c.kind == ClipKind::audio) {
+            if (enhance.empty()) throw MCPToolError{QStringLiteral("Sound takes voice_isolation and equalizer; the other effects are for pictures.")};
+            perform(enhance, m, draft);
+            return jsonOut(clipsJSON({c.id}, now()));
+        }
+        if (!c.isTransformable()) throw MCPToolError{c.kind == ClipKind::text ? QStringLiteral("Titles have their own outline and shadow: set_title_style.") : QStringLiteral("Sound has no picture.")};
+        auto mask = c.mask;
+        auto key = c.greenScreen;
+        auto grain = c.grain;
+        auto blend = c.blend;
+        auto hueSat = c.hueSaturation;
+        auto levels = c.levels;
+        if (removes(args.value("blend"))) blend.reset();
+        else if (args.value("blend").isObject()) {
+            const QJsonObject o = args.value("blend").toObject();
+            ClipBlend b = blend.value_or(ClipBlend());
+            b.on = onOf(o);
+            if (o.value("mode").isString()) {
+                const QString name = o.value("mode").toString();
+                auto mode = Blend::fromKey(name);
+                if (!mode) {
+                    QStringList keys;
+                    for (auto x : Blend::all()) keys << Blend::key(x);
+                    throw MCPToolError{QStringLiteral("No blend mode %1. One of: %2.").arg(name, keys.join(QStringLiteral(", ")))};
+                }
+                b.mode = *mode;
+            }
+            if (auto v = num(o, "opacity")) b.opacity = std::clamp(*v, 0.0, 100.0);
+            blend = b;
+        }
+        if (removes(args.value("grain"))) grain.reset();
+        else if (args.value("grain").isObject()) {
+            const QJsonObject o = args.value("grain").toObject();
+            FilmGrain g = grain.value_or(FilmGrain());
+            g.on = onOf(o);
+            if (auto v = num(o, "amount")) g.amount = std::clamp(*v, 0.0, 100.0);
+            if (auto v = num(o, "size")) g.size = std::clamp(*v, 0.0, 100.0);
+            if (auto v = num(o, "roughness")) g.roughness = std::clamp(*v, 0.0, 100.0);
+            if (auto v = num(o, "chroma")) g.chroma = std::clamp(*v, 0.0, 100.0);
+            grain = g;
+        }
+        if (removes(args.value("mask"))) mask.reset();
+        else if (args.value("mask").isObject()) {
+            const QJsonObject o = args.value("mask").toObject();
+            ClipMask mk = mask.value_or(ClipMask());
+            mk.on = onOf(o);
+            if (auto v = num(o, "x")) mk.x = std::clamp(*v, -1.0, 2.0);
+            if (auto v = num(o, "y")) mk.y = std::clamp(*v, -1.0, 2.0);
+            if (auto v = num(o, "width")) mk.width = std::clamp(*v, 0.02, 2.0);
+            if (auto v = num(o, "height")) mk.height = std::clamp(*v, 0.02, 2.0);
+            if (auto v = num(o, "feather")) mk.feather = std::clamp(*v, 0.0, 200.0);
+            if (auto v = num(o, "corners")) mk.corners = std::clamp(*v, 0.0, 100.0);
+            if (auto v = num(o, "shadow")) mk.shadow = std::clamp(*v, 0.0, 100.0);
+            mask = mk;
+        }
+        if (removes(args.value("green_screen"))) key.reset();
+        else if (args.value("green_screen").isObject()) {
+            if (c.kind == ClipKind::solid) throw MCPToolError{QStringLiteral("A solid has no screen to take out.")};
+            const QJsonObject o = args.value("green_screen").toObject();
+            ChromaKey k = key.value_or(ChromaKey());
+            k.on = onOf(o);
+            if (o.value("screen").isString()) k.blue = o.value("screen").toString() == QLatin1String("blue");
+            if (auto v = num(o, "threshold")) k.threshold = std::clamp(*v, 0.0, 100.0);
+            if (auto v = num(o, "feather")) k.feather = std::clamp(*v, 0.0, 100.0);
+            key = k;
+        }
+        const bool footage = c.kind == ClipKind::video || c.kind == ClipKind::image;
+        if (removes(args.value("hue_saturation"))) hueSat.reset();
+        else if (args.value("hue_saturation").isObject()) {
+            if (!footage) throw MCPToolError{QStringLiteral("Hue/Saturation is for video and photos.")};
+            const QJsonObject o = args.value("hue_saturation").toObject();
+            HueSaturation v = hueSat.value_or(HueSaturation());
+            v.on = onOf(o);
+            const auto range = HueSaturation::range(o.value("range").toString().toLower()).value_or(HueSaturation::Range::master);
+            auto sh = v.shift(range);
+            if (auto x = num(o, "hue")) sh.hue = std::clamp(*x, -180.0, 180.0);
+            if (auto x = num(o, "saturation")) sh.saturation = std::clamp(*x, -100.0, 100.0);
+            if (auto x = num(o, "lightness")) sh.lightness = std::clamp(*x, -100.0, 100.0);
+            if (sh.isZero()) v.shifts.erase(range); else v.shifts[range] = sh;
+            hueSat = v;
+        }
+        if (removes(args.value("levels"))) levels.reset();
+        else if (args.value("levels").isObject()) {
+            if (!footage) throw MCPToolError{QStringLiteral("Levels is for video and photos.")};
+            const QJsonObject o = args.value("levels").toObject();
+            LevelsAdjust v = levels.value_or(LevelsAdjust());
+            v.on = onOf(o);
+            if (auto x = num(o, "black")) v.black = std::clamp(*x, 0.0, 254.0);
+            if (auto x = num(o, "white")) v.white = std::clamp(*x, 1.0, 255.0);
+            if (auto x = num(o, "midtones")) v.midtones = v.midtonesAt(*x);
+            if (v.white <= v.black) v.white = std::min(255.0, v.black + 1);
+            levels = v;
+        }
+        const Uuid id = c.id;
+        std::vector<MagicEdit> edits{MagicEdit::change(id, QStringLiteral("Effects"), [=](Project& q) {
+            auto i = q.index(id);
+            if (!i) return;
+            Clip& x = q.clips[*i];
+            x.mask = mask;
+            x.greenScreen = key;
+            x.hueSaturation = hueSat;
+            x.levels = levels;
+            x.grain = grain;
+            x.blend = blend;
+        })};
+        edits.insert(edits.end(), enhance.begin(), enhance.end());
+        perform(edits, m, draft);
+        return jsonOut(clipsJSON({id}, now()));
+    }
     if (n == "set_transform") {
         const Clip& c = clipArg(args, p);
         if (!c.isTransformable()) throw MCPToolError{c.kind == ClipKind::text ? QStringLiteral("Titles are placed with set_title_style.") : QStringLiteral("Sound has no picture to move.")};
         ClipTransform tf = args.value("reset").toBool() ? ClipTransform() : c.transform.value_or(ClipTransform());
         if (auto s = number(args, "scale")) tf.scale = std::clamp(*s, ClipTransform::scaleMin, ClipTransform::scaleMax);
-        if (auto x = number(args, "x")) tf.x = std::clamp(*x, -2.0, 2.0);
-        if (auto y = number(args, "y")) tf.y = std::clamp(*y, -2.0, 2.0);
+        if (auto x = number(args, "x")) tf.x = std::clamp(*x, -5.0, 5.0);
+        if (auto y = number(args, "y")) tf.y = std::clamp(*y, -5.0, 5.0);
         // Zoom: from the full frame to this framing over the clip (as the Scale field's zoom button).
         if (args.value("zoom").isString()) {
             const QString z = args.value("zoom").toString();
@@ -1382,18 +1716,80 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
                     move.p1 = start.value_or(0); move.p2 = move.p1 + mv; move.p3 = std::max(move.p2, length - mv); move.p4 = length; break;
                 }
                 if (args.value("zoom_smooth").isBool()) move.smooth = args.value("zoom_smooth").toBool();
+                if (auto from = number(args, "zoom_from")) {
+                    const double clamped = std::clamp(*from, ClipTransform::scaleMin, ClipTransform::scaleMax);
+                    move.from = std::abs(clamped - 1) < 1e-4 ? std::nullopt : std::optional<double>(clamped);
+                }
                 move.fit(length);
                 tf.zoom = move;
             } else {
                 throw MCPToolError{QStringLiteral("zoom is in, in_out, out or off.")};
             }
-        } else if (args.value("zoom_smooth").isBool() && tf.zoom) {
-            tf.zoom->smooth = args.value("zoom_smooth").toBool();
+        } else if (tf.zoom) {
+            if (args.value("zoom_smooth").isBool()) tf.zoom->smooth = args.value("zoom_smooth").toBool();
+            if (auto from = number(args, "zoom_from")) {
+                const double clamped = std::clamp(*from, ClipTransform::scaleMin, ClipTransform::scaleMax);
+                tf.zoom->from = std::abs(clamped - 1) < 1e-4 ? std::nullopt : std::optional<double>(clamped);
+            }
         }
         // A point to frame: the picture is moved so that point is centred (kept within its edges when it fills).
-        if (auto fx = number(args, "focus_x")) tf.x = std::clamp(-(std::clamp(*fx, 0.0, 1.0) - 0.5) * tf.scale, -2.0, 2.0);
-        if (auto fy = number(args, "focus_y")) tf.y = std::clamp(-(std::clamp(*fy, 0.0, 1.0) - 0.5) * tf.scale, -2.0, 2.0);
-        if (tf.fills()) std::tie(tf.x, tf.y) = tf.zoomedOffset();
+        if (auto fx = number(args, "focus_x")) tf.x = std::clamp(-(std::clamp(*fx, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
+        if (auto fy = number(args, "focus_y")) tf.y = std::clamp(-(std::clamp(*fy, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
+        // Animated X and Y position moves (pan / tilt / dolly).
+        const double length = c.duration;
+        auto parseAxisMove = [&](const QString& prefix, const char* focusKey, std::optional<AxisMove> existing) -> std::optional<AxisMove> {
+            const QJsonValue modeV = args.value(prefix + QStringLiteral("_move"));
+            const std::optional<QString> explicitMode = modeV.isString() ? std::optional<QString>(modeV.toString()) : std::nullopt;
+            const auto fromRaw = number(args, (prefix + QStringLiteral("_from")).toUtf8().constData());
+            std::optional<double> fromFocus;
+            if (auto f = number(args, focusKey)) fromFocus = std::clamp(-(std::clamp(*f, 0.0, 1.0) - 0.5) * tf.scale, -5.0, 5.0);
+            std::optional<double> fromVal = fromFocus ? fromFocus : fromRaw;
+            if (fromVal) fromVal = std::clamp(*fromVal, -5.0, 5.0);
+            const QJsonValue smoothV = args.value(prefix + QStringLiteral("_smooth"));
+            const std::optional<bool> smoothArg = smoothV.isBool() ? std::optional<bool>(smoothV.toBool()) : std::nullopt;
+            const auto secArg = number(args, (prefix + QStringLiteral("_seconds")).toUtf8().constData());
+            const auto startArg = number(args, (prefix + QStringLiteral("_start")).toUtf8().constData());
+            const std::optional<QString> modeStr = explicitMode ? explicitMode : (fromVal && !existing ? std::optional<QString>(QStringLiteral("in")) : std::nullopt);
+            auto place = [&](AxisMove& mv, double span, bool keepStart) {
+                switch (mv.mode) {
+                case ZoomMove::Mode::zoomIn:
+                    mv.p1 = startArg.value_or(keepStart ? mv.p1 : 0); mv.p2 = mv.p1 + span; mv.p3 = length; mv.p4 = length; break;
+                case ZoomMove::Mode::zoomOut:
+                    mv.p1 = 0; mv.p2 = 0; mv.p3 = startArg.value_or(length - span); mv.p4 = mv.p3 + span; break;
+                case ZoomMove::Mode::inOut:
+                    mv.p1 = startArg.value_or(keepStart ? mv.p1 : 0); mv.p2 = mv.p1 + span; mv.p3 = std::max(mv.p2, length - span); mv.p4 = length; break;
+                }
+            };
+            if (modeStr) {
+                if (*modeStr == QLatin1String("off")) return std::nullopt;
+                if (*modeStr != QLatin1String("in") && *modeStr != QLatin1String("in_out") && *modeStr != QLatin1String("out"))
+                    throw MCPToolError{QStringLiteral("%1_move is in, in_out, out or off.").arg(prefix)};
+                const auto mode = *modeStr == QLatin1String("in") ? ZoomMove::Mode::zoomIn : *modeStr == QLatin1String("out") ? ZoomMove::Mode::zoomOut : ZoomMove::Mode::inOut;
+                const double from = fromVal ? *fromVal : existing ? existing->from : 0;
+                AxisMove mv = AxisMove::starter(mode, from, length);
+                // Full-clip pan by default when starting from explicit `from` in `in` mode without `*_seconds`.
+                const double defaultSpan = (!explicitMode && mode == ZoomMove::Mode::zoomIn) ? length : (mv.p2 - mv.p1 > 0 ? mv.p2 - mv.p1 : mv.p4 - mv.p3);
+                const double span = secArg ? std::min(std::max(*secArg, 0.05), mode == ZoomMove::Mode::inOut ? length / 2 : length) : defaultSpan;
+                place(mv, span, false);
+                mv.smooth = smoothArg ? *smoothArg : existing ? existing->smooth : true;
+                mv.fit(length);
+                return mv;
+            }
+            if (!existing) return std::nullopt;
+            AxisMove cur = *existing;
+            if (fromVal) cur.from = *fromVal;
+            if (smoothArg) cur.smooth = *smoothArg;
+            if (secArg || startArg) {
+                const double span = secArg ? std::min(std::max(*secArg, 0.05), cur.mode == ZoomMove::Mode::inOut ? length / 2 : length)
+                                           : (cur.mode == ZoomMove::Mode::zoomOut ? cur.p4 - cur.p3 : cur.p2 - cur.p1);
+                place(cur, span, true);
+                cur.fit(length);
+            }
+            return cur;
+        };
+        tf.xMove = parseAxisMove(QStringLiteral("x"), "from_focus_x", tf.xMove);
+        tf.yMove = parseAxisMove(QStringLiteral("y"), "from_focus_y", tf.yMove);
+        tf.clampOffsets();
         const Uuid id = c.id;
         perform({MagicEdit::change(id, QStringLiteral("Transform"), [id, tf](Project& q) {
             if (auto i = q.index(id)) { if (tf.isIdentity()) q.clips[*i].transform.reset(); else q.clips[*i].transform = tf; }
@@ -1401,8 +1797,20 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         return jsonOut(clipsJSON({id}, now()));
     }
     if (n == "set_title_style") {
-        const Clip& c = clipArg(args, p);
-        if (c.kind != ClipKind::text) throw MCPToolError{QStringLiteral("That clip isn't a title.")};
+        // One title (clip_id) or several (clip_ids), restyled as one undo step.
+        QStringList raw;
+        for (const auto& v : args.value("clip_ids").toArray()) raw << v.toString();
+        if (raw.isEmpty() && args.value("clip_id").isString()) raw << args.value("clip_id").toString();
+        if (raw.isEmpty()) throw MCPToolError{QStringLiteral("clip_id or clip_ids is needed (see get_project).")};
+        std::vector<Uuid> ids;
+        for (const QString& str : raw) {
+            auto id = json::parseUuid(str);
+            const Clip* c = id ? p.clip(*id) : nullptr;
+            if (!c) throw MCPToolError{QStringLiteral("No clip with id %1. get_project has them.").arg(str)};
+            if (c->kind != ClipKind::text) throw MCPToolError{QStringLiteral("%1 isn't a title.").arg(p.name(*c))};
+            if (p.isLocked(c->trackID)) throw MCPToolError{QStringLiteral("%1 is on a locked track.").arg(p.name(*c))};
+            if (std::find(ids.begin(), ids.end(), *id) == ids.end()) ids.push_back(*id);
+        }
         std::optional<QString> font;
         if (args.value("font").isString()) {
             const QString f = args.value("font").toString().trimmed();
@@ -1421,23 +1829,55 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         if (auto v = number(args, "size")) size = std::clamp(*v, 12.0, 600.0);
         if (auto v = number(args, "x")) x = std::clamp(*v, 0.0, 1.0);
         if (auto v = number(args, "y")) y = std::clamp(*v, 0.0, 1.0);
-        std::optional<bool> bold;
-        if (args.value("bold").isBool()) bold = args.value("bold").toBool();
-        if (!font && !color && !words && !size && !bold && !x && !y) throw MCPToolError{QStringLiteral("Give at least one of text, font, size, bold, color, x, y.")};
-        const Uuid id = c.id;
-        perform({MagicEdit::change(id, QStringLiteral("Title style"), [=](Project& q) {
-            auto i = q.index(id);
-            if (!i) return;
-            TextStyle& t = q.clips[*i].text;
-            if (words) t.string = *words;
-            if (font) t.fontName = *font;
-            if (color) t.color = *color;
-            if (size) t.size = *size;
-            if (bold) t.bold = *bold;
-            if (x) t.x = *x;
-            if (y) t.y = *y;
-        })}, m, draft);
-        return jsonOut(clipsJSON({id}, now()));
+        auto flag = [&](const char* k) { return args.value(QLatin1String(k)).isBool() ? std::optional<bool>(args.value(QLatin1String(k)).toBool()) : std::nullopt; };
+        const auto bold = flag("bold"), outlineOn = flag("outline"), shadowOn = flag("shadow");
+        const auto outlineColor = colorArg(args.value("outline_color")), shadowColor = colorArg(args.value("shadow_color"));
+        std::optional<double> outlineWidth, shadowOpacity, shadowBlur, shadowDistance, shadowAngle, tracking;
+        if (auto v = number(args, "outline_width")) outlineWidth = std::clamp(*v, 1.0, 40.0);
+        if (auto v = number(args, "shadow_opacity")) shadowOpacity = std::clamp(*v, 0.0, 1.0);
+        if (auto v = number(args, "shadow_blur")) shadowBlur = std::clamp(*v, 0.0, 60.0);
+        if (auto v = number(args, "shadow_distance")) shadowDistance = std::clamp(*v, 0.0, 60.0);
+        if (auto v = number(args, "shadow_angle")) { const double r = std::fmod(*v, 360.0); shadowAngle = r < 0 ? r + 360 : r; }
+        if (auto v = number(args, "tracking")) tracking = std::clamp(*v, -50.0, 100.0);
+        const bool outlineSet = outlineOn || outlineColor || outlineWidth;
+        const bool shadowSet = shadowOn || shadowColor || shadowOpacity || shadowBlur || shadowDistance || shadowAngle;
+        if (!font && !color && !words && !size && !bold && !x && !y && !tracking && !outlineSet && !shadowSet)
+            throw MCPToolError{QStringLiteral("Give at least one of text, font, size, bold, color, x, y, tracking, outline…, shadow….")};
+        std::vector<MagicEdit> edits;
+        for (const Uuid& id : ids) {
+            if (words) { MagicEdit e; e.kind = MagicEdit::Kind::type; e.clip = id; e.text = *words; edits.push_back(e); }
+            edits.push_back(MagicEdit::change(id, QStringLiteral("Title style"), [=](Project& q) {
+                auto i = q.index(id);
+                if (!i) return;
+                TextStyle& t = q.clips[*i].text;
+                if (font) t.fontName = *font;
+                if (color) t.color = *color;
+                if (size) t.size = *size;
+                if (bold) t.bold = *bold;
+                if (x) t.x = *x;
+                if (y) t.y = *y;
+                if (tracking) t.tracking = *tracking == 0 ? std::nullopt : tracking;
+                if (outlineSet) {
+                    TextOutline o = t.outline.value_or(TextOutline());
+                    o.on = outlineOn.value_or(true);
+                    if (outlineColor) o.color = *outlineColor;
+                    if (outlineWidth) o.width = *outlineWidth;
+                    t.outline = o;
+                }
+                if (shadowSet) {
+                    TextShadow sh = t.shadow.value_or(TextShadow());
+                    sh.on = shadowOn.value_or(true);
+                    if (shadowColor) sh.color = *shadowColor;
+                    if (shadowOpacity) sh.opacity = *shadowOpacity;
+                    if (shadowBlur) sh.blur = *shadowBlur;
+                    if (shadowDistance) sh.distance = *shadowDistance;
+                    if (shadowAngle) sh.angle = *shadowAngle == 180 ? std::nullopt : shadowAngle;
+                    t.shadow = sh;
+                }
+            }));
+        }
+        perform(edits, m, draft);
+        return jsonOut(clipsJSON(ids, now()));
     }
     if (n == "freeze_frame") {
         const Clip& c = clipArg(args, p);
@@ -1532,9 +1972,11 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         const auto hidden = opt("hidden"), muted = opt("muted"), solo = opt("solo"), locked = opt("locked");
         std::optional<double> gain;
         if (auto g = number(args, "gain_db")) gain = std::clamp(*g, -60.0, 12.0);
-        if (!hidden && !muted && !solo && !locked && !gain) throw MCPToolError{QStringLiteral("Give hidden, muted, solo, locked or gain_db.")};
+        const std::optional<QString> label = args.value("label").isString() ? std::optional<QString>(args.value("label").toString()) : std::nullopt;
+        if (!label && !hidden && !muted && !solo && !locked && !gain) throw MCPToolError{QStringLiteral("Give label, hidden, muted, solo, locked or gain_db.")};
         perform({MagicEdit::change(std::nullopt, QStringLiteral("Track"), [=](Project& q) {
             q.updateTrack(id, [&](Track& t) {
+                if (label) t.rename(*label);
                 if (hidden) t.hidden = *hidden;
                 if (muted) t.muted = *muted;
                 if (solo) t.solo = *solo;
@@ -1543,7 +1985,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             });
         })}, m, draft);
         const Track& t = now().tracks(kind)[size_t(i - 1)];
-        return jsonOut(QJsonObject{{"track", up}, {"hidden", t.hidden}, {"muted", t.muted}, {"solo", t.solo}, {"locked", t.locked}, {"gain_db", r3(t.gainDB)}});
+        return jsonOut(QJsonObject{{"track", up}, {"label", t.name.value_or(QString())}, {"hidden", t.hidden}, {"muted", t.muted}, {"solo", t.solo}, {"locked", t.locked}, {"gain_db", r3(t.gainDB)}});
     }
     if (n == "add_solid") {
         const RGBA color = colorArg(args.value("color")).value_or(RGBA::black());
@@ -1575,7 +2017,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         if (!color) throw MCPToolError{QStringLiteral("color is needed, like #000000.")};
         const Uuid id = c.id;
         const RGBA col = *color;
-        perform({MagicEdit::change(id, QStringLiteral("Colour"), [id, col](Project& q) { if (auto i = q.index(id)) q.clips[*i].color = col; })}, m, draft);
+        perform({MagicEdit::change(id, QStringLiteral("Color"), [id, col](Project& q) { if (auto i = q.index(id)) q.clips[*i].color = col; })}, m, draft);
         return jsonOut(clipsJSON({id}, now()));
     }
     throw MCPToolError{QStringLiteral("No tool called %1.").arg(name)};

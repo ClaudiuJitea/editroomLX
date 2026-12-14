@@ -95,7 +95,7 @@
   {
    "name": "analyze_media",
    "title": "Analyze media",
-   "description": "For a video or photo: its best moments, scored for focus, exposure, colour, faces and steadiness. For music: tempo, beats and where bars start. Done on this Mac; cached.",
+   "description": "For a video or photo: its best moments, scored for focus, exposure, color, faces and steadiness. For music: tempo, beats and where bars start. Done on this Mac; cached.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -433,7 +433,7 @@
   {
    "name": "set_captions",
    "title": "Set captions",
-   "description": "Captions from what's said: a caption track above the video shows the words of each captioned clip in short phrases, timed to the speech, and follows every trim and move of those clips. Give clip_ids to caption those clips' speech (a video's sound is its linked audio clip); with none, every clip of people talking is captioned (sound from video files and voiceover tracks, not music). Also sets the captions' style, and with edit fixes captions: a misheard word, a name spelled right, or a caption taken out. remove: true takes captions off clip_ids, or removes the caption track with none. Returns the captions.",
+   "description": "Captions from what's said: a caption track above the video shows the words of each captioned clip in short phrases, timed to the speech, and follows every trim and move of those clips. Give clip_ids to caption those clips' speech (a video's sound is its linked audio clip); with none, every clip of people talking is captioned (sound from video files and voiceover tracks, not music). Also sets the look every caption shares (font, size, colors, shadow, where they sit, words appearing as they're said), and with edit fixes captions: a misheard word, a name spelled right, or a caption taken out. remove: true takes captions off clip_ids, or removes the caption track with none. Returns the captions.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -450,7 +450,7 @@
      },
      "size": {
       "type": "number",
-      "description": "Text size, 28...140 (default 64)."
+      "description": "Text size, 28...400, in points for a frame 1080 pixels on its shorter side (default 64)."
      },
      "position": {
       "type": "number",
@@ -459,6 +459,70 @@
      "highlight": {
       "type": "boolean",
       "description": "Light up each word as it's said (default true)."
+     },
+     "font": {
+      "type": "string",
+      "description": "A font family on this Mac, or \"system\" (the default)."
+     },
+     "bold": {
+      "type": "boolean",
+      "description": "Bold (default true)."
+     },
+     "tracking": {
+      "type": "number",
+      "description": "Space between letters, as a percentage of the size, -50...100 (default 0)."
+     },
+     "color": {
+      "type": "string",
+      "description": "The words' color, hex (default #FFFFFF)."
+     },
+     "highlight_color": {
+      "type": "string",
+      "description": "The color of the word being said, hex."
+     },
+     "outline": {
+      "type": "boolean",
+      "description": "A dark edge around the letters (default true)."
+     },
+     "outline_color": {
+      "type": "string",
+      "description": "Hex (default #000000)."
+     },
+     "shadow": {
+      "type": "boolean",
+      "description": "A drop shadow, on or off (default off)."
+     },
+     "shadow_color": {
+      "type": "string",
+      "description": "Hex (default #000000; turns the shadow on)."
+     },
+     "shadow_opacity": {
+      "type": "number",
+      "description": "0...1 (default 0.6; turns the shadow on)."
+     },
+     "shadow_blur": {
+      "type": "number",
+      "description": "Softness, 0...60 in the size's points (default 14; turns the shadow on)."
+     },
+     "shadow_distance": {
+      "type": "number",
+      "description": "How far it falls, 0...60 in the size's points (default 5; turns the shadow on)."
+     },
+     "shadow_angle": {
+      "type": "number",
+      "description": "Which way it falls, degrees clockwise from straight up: 90 right, 180 down (default 180; turns the shadow on)."
+     },
+     "align": {
+      "type": "string",
+      "description": "left, center (default) or right."
+     },
+     "x": {
+      "type": "number",
+      "description": "Where they sit across the frame, 0 (left) to 1 (right): the middle of centered captions, the edge of left or right ones (default 0.5, or 0.07 for left and 0.93 for right)."
+     },
+     "reveal": {
+      "type": "boolean",
+      "description": "Each word appears as it's said, instead of the whole caption at once (default false)."
      },
      "hidden": {
       "type": "boolean",
@@ -524,7 +588,7 @@
   {
    "name": "delete_clips",
    "title": "Delete clips",
-   "description": "Deletes clips and anything linked to them.",
+   "description": "Deletes clips and anything linked to them. With ripple, the gap closes on those clips' own tracks only; to take a stretch out of the whole film, on every track at once, use remove_range.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -536,7 +600,7 @@
      },
      "ripple": {
       "type": "boolean",
-      "description": "Close the gap left behind (default false)."
+      "description": "Close the gap left behind on the clips' own tracks (default false)."
      }
     },
     "required": [
@@ -550,9 +614,43 @@
    }
   },
   {
+   "name": "remove_range",
+   "title": "Remove a stretch of time",
+   "description": "Takes the time from start to end out of the sequence and closes the gap on every track (or only the tracks given), so everything after it moves up together and stays in sync, as Ripple Trim does. Clips crossing start or end are cut there. Locked tracks are left alone.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "start": {
+      "type": "number",
+      "description": "Where the stretch starts, in seconds."
+     },
+     "end": {
+      "type": "number",
+      "description": "Where it ends."
+     },
+     "tracks": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Only these tracks (V1, A1…). Default: every track."
+     }
+    },
+    "required": [
+     "start",
+     "end"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
    "name": "set_grade",
-   "title": "Set grade",
-   "description": "Colour for video, photo and title clips. Leave out what shouldn't change.",
+   "title": "Color",
+   "description": "The Color effect (look, exposure, contrast, saturation, temperature, wheels) for video and photo clips; titles and solids have their own color. Leave out what shouldn't change.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -605,6 +703,10 @@
      "enabled": {
       "type": "boolean",
       "description": "false switches the grade off without losing it (not shown or exported); true switches it back on."
+     },
+     "look_expects": {
+      "type": "string",
+      "description": "For Apple Log footage with a .cube look: \"log\" (the default once a .cube is set) gives the look the original Log image, \"rec709\" one already converted, for a LUT made for normal video."
      }
     },
     "required": [
@@ -895,7 +997,7 @@
      },
      "loudness": {
       "type": "number",
-      "description": "Target loudness in LUFS: -14 for YouTube and social, -16 for podcasts, -23 for broadcast. Leave out to keep the levels."
+      "description": "Target loudness in LUFS: -14 for YouTube and social, -16 for podcasts, -23 for broadcast. Peaks are limited to −1 dBTP, as Premiere does; the result says the loudness reached. Leave out to keep the levels."
      },
      "range_only": {
       "type": "boolean",
@@ -1055,6 +1157,60 @@
    }
   },
   {
+   "name": "set_effects",
+   "title": "Hue/saturation, levels, grain, blend mode, mask, green screen and voice isolation",
+   "description": "Effects on a video, photo or solid, and Voice Isolation and the equalizer on sound. voice_isolation (a sound clip, or a video's linked sound): as Final Cut's, keeps the voice and takes out everything else (noise, room, music); amount (0...100, default 100: all of it out); it's made in the background the first time. equalizer (a sound clip, or a video's linked sound): a preset (clearer_voice; background_music for music under talking; fuller; crisper; phone_call; flat), then bass, mid and treble in dB (-12...12) and low_cut (takes out hum, wind and traffic rumble) to adjust it. hue_saturation (video and photos): Photoshop's Hue/Saturation, for all colors (range master) or one range of them. levels (video and photos): black and white points, 0...255. mask: a rectangle on the clip's picture (before set_transform moves and scales it, so it goes with it), corners 100 for fully round (a circle when square), a shadow under it; a rounded mask with a shadow plus a smaller scale makes a picture-in-picture. green_screen: takes the green (or blue) screen out of the picture, showing what's on the tracks below. Give an object to add or change one (leave out what shouldn't change); {\"remove\": true} takes it off.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "clip_id": {
+      "type": "string",
+      "description": "A video, photo or solid clip's id."
+     },
+     "hue_saturation": {
+      "type": "object",
+      "description": "remove (true takes it off), on (boolean), range (master, reds, yellows, greens, cyans, blues or magentas; default master), hue (degrees, -180...180), saturation (-100...100), lightness (-100...100). Each range keeps its own values."
+     },
+     "levels": {
+      "type": "object",
+      "description": "remove (true takes it off), on (boolean), black (0...254: this and darker becomes black), white (1...255: this and brighter becomes white), midtones (on the same 0...255 scale, between black and white: halfway leaves the midtones, nearer black brightens them, nearer white darkens them; it keeps them in proportion if black or white move after). Give black and white first when changing them too."
+     },
+     "mask": {
+      "type": "object",
+      "description": "remove (true takes it off), on (boolean), x and y (its centre, 0...1 from the top left of the frame), width and height (0...1 of the frame), corners (0...100, 100 fully round), feather (soft edge, points for a 1080-pixel-tall frame, 0...200), shadow (0...100, a soft shadow under it; 0 none)."
+     },
+     "blend": {
+      "type": "object",
+      "description": "How the picture combines with the tracks under it, as a Photoshop layer (video, photos and solids): remove (true takes it off), on (boolean), mode (normal, darken, multiply, color_burn, linear_burn, lighten, screen, color_dodge, add, overlay, soft_light, hard_light, difference, exclusion, hue, saturation, color, luminosity; default screen: for light leaks, flares or dust shot on black use screen or add; for grain or texture plates, overlay or soft_light; to darken with a texture, multiply), opacity (0...100, default 100). The clip goes on a track above what it blends with."
+     },
+     "grain": {
+      "type": "object",
+      "description": "Film grain, as in Photoshop or Lightroom, changing every frame (video, photos and solids): remove (true takes it off), on (boolean), amount (0...100, how strong; default 45, fine cinematic grain; 20 to 30 is subtle, 70 and up heavy), size (0...100, how big the grains are; default 30), roughness (0...100, 0 even as fine film grain, 100 uneven with bigger clumps; default 10), chroma (0...100, how much colour is in it, as colour film's dye clouds; 0 is black-and-white film's grain; default 10)."
+     },
+     "green_screen": {
+      "type": "object",
+      "description": "remove (true takes it off), on (boolean), screen (green or blue), threshold (0...100, how much goes; default 40), feather (0...100, how soft the edge; default 10)."
+     },
+     "voice_isolation": {
+      "type": "object",
+      "description": "remove (true takes it off), on (boolean), amount (0...100: how much of everything but the voice is taken out; default 100)."
+     },
+     "equalizer": {
+      "type": "object",
+      "description": "remove (true takes it off), on (boolean), preset (clearer_voice, background_music, fuller, crisper, phone_call, flat; applied first), bass, mid, treble (dB, -12...12), low_cut (boolean)."
+     }
+    },
+    "required": [
+     "clip_id"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
    "name": "set_transform",
    "title": "Position, scale and zoom",
    "description": "Moves and scales a video, photo or solid in the frame, for reframing (keeping a subject in a vertical crop, a picture-in-picture). With zoom, it animates over the clip between the full frame and this scale and framing: pushing in on a moment, or following the action in a screen recording. A title's place is set with set_title_style.",
@@ -1093,7 +1249,11 @@
        "out",
        "off"
       ],
-      "description": "Animate: in (full frame to this framing), in_out (in, hold, back out at the end), out (from this framing back to the full frame), or off (stay at this framing)."
+      "description": "Animate: in (zoom_from/full frame to this framing), in_out (in, hold, back out at the end), out (from this framing back to zoom_from/full frame), or off (stay at this framing)."
+     },
+     "zoom_from": {
+      "type": "number",
+      "description": "Starting scale when animating zoom (default 1.0, full frame)."
      },
      "zoom_seconds": {
       "type": "number",
@@ -1107,9 +1267,69 @@
       "type": "boolean",
       "description": "Eased in and out (the default), or false for an even pace."
      },
+     "x_move": {
+      "type": "string",
+      "enum": [
+       "in",
+       "in_out",
+       "out",
+       "off"
+      ],
+      "description": "Animate X (pan): in (x_from to x), in_out (move and back), out (x back to x_from), or off."
+     },
+     "x_from": {
+      "type": "number",
+      "description": "Starting X offset when animating X (same units as x; default 0). Passing x_from without x_move enables a full-clip linear/eased pan."
+     },
+     "from_focus_x": {
+      "type": "number",
+      "description": "Instead of x_from: starting focus point across the picture (0 left, 0.5 centre, 1 right)."
+     },
+     "x_seconds": {
+      "type": "number",
+      "description": "Duration of the X move in seconds (defaults to the full clip when x_from is given, or a quarter of the clip)."
+     },
+     "x_start": {
+      "type": "number",
+      "description": "Seconds into the clip when the X move starts."
+     },
+     "x_smooth": {
+      "type": "boolean",
+      "description": "Eased X move (default true), or false for constant-speed linear pan."
+     },
+     "y_move": {
+      "type": "string",
+      "enum": [
+       "in",
+       "in_out",
+       "out",
+       "off"
+      ],
+      "description": "Animate Y (tilt): in (y_from to y), in_out (move and back), out (y back to y_from), or off."
+     },
+     "y_from": {
+      "type": "number",
+      "description": "Starting Y offset when animating Y (same units as y; default 0). Passing y_from without y_move enables a full-clip pan/tilt."
+     },
+     "from_focus_y": {
+      "type": "number",
+      "description": "Instead of y_from: starting focus point down the picture (0 top, 0.5 centre, 1 bottom)."
+     },
+     "y_seconds": {
+      "type": "number",
+      "description": "Duration of the Y move in seconds."
+     },
+     "y_start": {
+      "type": "number",
+      "description": "Seconds into the clip when the Y move starts."
+     },
+     "y_smooth": {
+      "type": "boolean",
+      "description": "Eased Y move (default true), or false for constant-speed linear motion."
+     },
      "reset": {
       "type": "boolean",
-      "description": "Back to fitted and centred, with no zoom."
+      "description": "Back to fitted and centred, with no zoom or position animation."
      }
     },
     "required": [
@@ -1125,7 +1345,7 @@
   {
    "name": "set_title_style",
    "title": "Title style",
-   "description": "A title's words and look. Leave out what shouldn't change.",
+   "description": "A title's words and look, or several titles' at once (one undo step). Leave out what shouldn't change.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1133,9 +1353,16 @@
       "type": "string",
       "description": "A title clip's id."
      },
+     "clip_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Several title clips' ids, to style alike (instead of clip_id)."
+     },
      "text": {
       "type": "string",
-      "description": "The words."
+      "description": "The words (each title given gets them)."
      },
      "font": {
       "type": "string",
@@ -1159,11 +1386,49 @@
      "y": {
       "type": "number",
       "description": "Its centre down, 0 (top) to 1 (bottom)."
+     },
+     "outline": {
+      "type": "boolean",
+      "description": "An outline round the letters, on or off."
+     },
+     "outline_color": {
+      "type": "string",
+      "description": "Hex, like #000000 (turns the outline on)."
+     },
+     "outline_width": {
+      "type": "number",
+      "description": "Points, for a 1080-pixel-tall frame (1...40; default 6; turns the outline on)."
+     },
+     "shadow": {
+      "type": "boolean",
+      "description": "A soft drop shadow, on or off (helps light text over bright footage)."
+     },
+     "shadow_color": {
+      "type": "string",
+      "description": "Hex (default #000000; turns the shadow on)."
+     },
+     "shadow_opacity": {
+      "type": "number",
+      "description": "0...1 (default 0.6; turns the shadow on)."
+     },
+     "shadow_blur": {
+      "type": "number",
+      "description": "Softness in points, for a 1080-pixel-tall frame (0...60; default 14; turns the shadow on)."
+     },
+     "shadow_distance": {
+      "type": "number",
+      "description": "How far it falls, in points for a 1080-pixel-tall frame (0...60; default 5; turns the shadow on)."
+     },
+     "shadow_angle": {
+      "type": "number",
+      "description": "Which way it falls, degrees clockwise from straight up: 90 right, 180 down (default 180; turns the shadow on)."
+     },
+     "tracking": {
+      "type": "number",
+      "description": "Space between letters, as a percentage of the size, on top of the font's kerning (-50...100; 0 is the font's own)."
      }
     },
-    "required": [
-     "clip_id"
-    ]
+    "required": []
    },
    "annotations": {
     "readOnlyHint": false,
@@ -1274,13 +1539,17 @@
   {
    "name": "set_track",
    "title": "Set track",
-   "description": "A track's switches and level.",
+   "description": "A track's label, switches and level.",
    "inputSchema": {
     "type": "object",
     "properties": {
      "track": {
       "type": "string",
       "description": "V1, V2… or A1, A2…"
+     },
+     "label": {
+      "type": "string",
+      "description": "The track's label, shown in its header next to V1/A1 (empty clears it)."
      },
      "hidden": {
       "type": "boolean",
@@ -1315,7 +1584,7 @@
   {
    "name": "add_solid",
    "title": "Add solid",
-   "description": "Adds a solid colour (a background, a flash, a colour card).",
+   "description": "Adds a solid color (a background, a flash, a color card).",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1346,8 +1615,8 @@
   },
   {
    "name": "set_solid_color",
-   "title": "Solid colour",
-   "description": "Changes a solid's colour.",
+   "title": "Solid color",
+   "description": "Changes a solid's color.",
    "inputSchema": {
     "type": "object",
     "properties": {

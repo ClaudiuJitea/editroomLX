@@ -1,11 +1,17 @@
 // MCPServer.swift: MCP's Streamable HTTP transport with plain JSON replies, on this computer only
 // (127.0.0.1:47920, or any free port when another copy has it). Local callers by name only and no web
 // pages. `MCPHandler::handshake` also answers for the `--mcp` bridge while Editroom is closed.
+// The connections are read and answered on a thread of their own, so a busy window can't leave an agent
+// hanging: its hello is answered within 3 seconds and a tool it uses within 15, saying the app is busy.
 #pragma once
 #include "ui/Controller.h"
 #include <QDateTime>
 #include <QJsonObject>
 #include <QTcpServer>
+#include <atomic>
+#include <memory>
+
+class QThread;
 
 namespace er {
 
@@ -19,25 +25,32 @@ bool opensEditroom(const QString& method);
 QJsonObject error(const QJsonValue& id, int code, const QString& message);
 }
 
+class MCPNet;
+
 class MCPServer : public QObject {
     Q_OBJECT
 public:
     static constexpr quint16 port = 47920;
     struct Client { QString id, name; QDateTime lastSeen; };
     explicit MCPServer(Controller& c, QObject* parent = nullptr);
+    ~MCPServer() override;
+    /// How long the window has to take a request before it's answered without it: a hello, or a tool.
+    static constexpr int handshakeWaitMs = 3000, toolWaitMs = 15000;
+    /// The answer to a request the window didn't take in time (MCPServer.answerBusy).
+    static QJsonObject busyReply(const QJsonObject& req, int toolWaitSeconds = toolWaitMs / 1000);
     /// Only the tab in front talks to the AI apps.
     void setController(Controller& c) { c_ = &c; }
     bool start();
     void stop();
-    bool running() const { return server_.isListening(); }
-    quint16 listeningPort() const { return server_.serverPort(); }
+    bool running() const { return listening_; }
+    quint16 listeningPort() const { return port_; }
     QString problem() const { return problem_; }
     const std::map<QString, Client>& clients() const { return clients_; }
     static QString displayName(const QString& raw);
     /// One JSON-RPC request (for tests and the HTTP path).
     QJsonObject handle(const QJsonObject& req, const QString& session, const QString& draftToken = {});
     /// "AI Agents" (other apps may connect); off leaves only this copy's own Magic runs.
-    void setEnabled(bool on) { enabled_ = on; }
+    void setEnabled(bool on) { enabled_ = on; enabledNow_ = on; }
     bool enabled() const { return enabled_; }
     QString endpoint() const { return QStringLiteral("http://127.0.0.1:%1/mcp").arg(listeningPort()); }
 
@@ -46,9 +59,16 @@ signals:
     void toolCalled(const QString& tool, const QString& draftToken);
 
 private:
-    void serve(QTcpSocket* s);
+    friend class MCPNet;
+    /// In the window: the checks that need it, keeping track of agents, and running the request. With `answer`
+    /// false the request was already answered as busy, so it's only noted, not run.
+    void respond(quint64 conn, const QJsonObject& req, QString session, const QString& draftToken, bool answer);
     Controller* c_;
-    QTcpServer server_;
+    MCPNet* net_;
+    QThread* thread_;
+    bool listening_ = false;
+    quint16 port_ = 0;
+    std::atomic<bool> enabledNow_{true};
     QString problem_;
     std::map<QString, Client> clients_;
     bool enabled_ = true;

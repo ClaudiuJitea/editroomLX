@@ -298,7 +298,7 @@ void InspectorPanel::captionSection(QVBoxLayout* v) {
         auto* s = new InspectorSection(QStringLiteral("Caption"));
         auto* field = new CaptionTextField(m, picked.front());
         s->add(field);
-        s->add(note(QStringLiteral("Fixed here, a word stays fixed wherever this clip is used. Delete leaves the caption's words out.")));
+        s->add(note(QStringLiteral("Corrections apply wherever this clip is used. Delete removes these words from the captions.")));
         const QString id = picked.front().id();
         onRefresh([this, field, id] {
             for (const auto& b : model().captionBlocks()) if (b.id() == id) { field->setBlock(b); return; }
@@ -1202,12 +1202,11 @@ void InspectorPanel::textTransformSection(QVBoxLayout* v, const Clip& c) {
         m.live([&](Project& p) { if (auto i = p.index(id)) body(p.clips[*i].text); }, false);
     };
     auto done = [this](bool b) { editing(b); if (!b) model().commitLive(); };
-    std::optional<InspectorSection::Action> reset;
-    if (!centred)
-        reset = InspectorSection::Action{QStringLiteral("Reset"), [&m, id] {
-            m.mutate([&](Project& p) { if (auto i = p.index(id)) { p.clips[*i].text.x = 0.5; p.clips[*i].text.y = 0.5; } });
-        }};
-    auto* s = new InspectorSection(QStringLiteral("Transform"), reset, true, !centred);
+    auto* s = new InspectorSection(QStringLiteral("Transform"), std::nullopt, true, !centred);
+    s->setMenu(sectionMenu(QStringLiteral("Title position"), c, {c}, [](Clip& t, const Clip& f) { t.text.x = f.text.x; t.text.y = f.text.y; }, true,
+                           centred ? std::function<void()>() : [&m, id] {
+                               m.mutate([&](Project& p) { if (auto i = p.index(id)) { p.clips[*i].text.x = 0.5; p.clips[*i].text.y = 0.5; } });
+                           }, {}));
     auto* xr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("X"), (c.text.x - 0.5) * w, -w / 2, w / 2, false,
                              std::nullopt, whole, done, [update, w](double val) { update([&](TextStyle& x) { x.x = 0.5 + std::round(val) / w; }); }});
     auto* yr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.and.down")), QStringLiteral("Y"), (c.text.y - 0.5) * h, -h / 2, h / 2, false,

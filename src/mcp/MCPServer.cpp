@@ -7,6 +7,8 @@
 #include <QProcess>
 #include <QTcpSocket>
 #include <QThread>
+#include <QTimer>
+#include <QPointer>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QUuid>
@@ -44,25 +46,170 @@ std::optional<QJsonObject> MCPHandler::handshake(const QJsonObject& req) {
 
 bool MCPHandler::opensEditroom(const QString& method) { return method == QLatin1String("tools/call"); }
 
-MCPServer::MCPServer(Controller& c, QObject* parent) : QObject(parent), c_(&c) {
-    connect(&server_, &QTcpServer::newConnection, this, [this] {
-        while (QTcpSocket* s = server_.nextPendingConnection()) serve(s);
-    });
+/// The connections, on their own thread: reading requests, the checks that need nothing from the window, and
+/// sending every answer.
+class MCPNet : public QObject {
+public:
+    explicit MCPNet(MCPServer* owner) : owner_(owner), server_(new QTcpServer(this)) {
+        connect(server_, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket* s = server_->nextPendingConnection()) serve(s);
+        });
+    }
+    QTcpServer* server() const { return server_; }
+    void send(quint64 id, const QByteArray& status, const QByteArray& b = {}, const std::map<QByteArray, QByteArray>& headers = {}) {
+        auto it = conns_.find(id);
+        if (it == conns_.end()) return;
+        QTcpSocket* s = it->second;
+        conns_.erase(it);
+        if (!s) return;
+        QByteArray head = "HTTP/1.1 " + status + "\r\nContent-Length: " + QByteArray::number(b.size()) + "\r\nConnection: close\r\n";
+        for (const auto& [k, v] : headers) head += k + ": " + v + "\r\n";
+        s->write(head + "\r\n" + b);
+        s->flush();
+        s->disconnectFromHost();
+    }
+    void sendJSON(quint64 id, const QJsonObject& reply, const QString& session) {
+        std::map<QByteArray, QByteArray> headers{{"Content-Type", "application/json"}};
+        if (!session.isEmpty()) headers["Mcp-Session-Id"] = session.toLatin1();
+        send(id, "200 OK", json::write(reply, false), headers);
+    }
+    void closeAll() {
+        server_->close();
+        for (auto& [id, s] : conns_) if (s) s->abort();
+        conns_.clear();
+    }
+
+private:
+    void serve(QTcpSocket* s) {
+        const quint64 id = next_++;
+        conns_[id] = s;
+        auto buf = std::make_shared<QByteArray>();
+        connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+        connect(s, &QObject::destroyed, this, [this, id] { conns_.erase(id); });
+        connect(s, &QTcpSocket::readyRead, this, [this, s, id, buf] {
+            buf->append(s->readAll());
+            const qsizetype end = buf->indexOf("\r\n\r\n");
+            if (end < 0) { if (buf->size() > (32 << 20)) s->close(); return; }
+            const QList<QByteArray> lines = buf->left(end).split('\n');
+            const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
+            if (first.size() < 2) { s->close(); return; }
+            std::map<QByteArray, QByteArray> h;
+            for (qsizetype i = 1; i < lines.size(); ++i) {
+                const qsizetype c = lines[i].indexOf(':');
+                if (c > 0) h[lines[i].left(c).trimmed().toLower()] = lines[i].mid(c + 1).trimmed();
+            }
+            const qsizetype length = h.count("content-length") ? h["content-length"].toLongLong() : 0;
+            if (buf->size() - (end + 4) < length) return; // the body is still coming
+            const QByteArray method = first[0], path = first[1], body = buf->mid(end + 4, length);
+            buf->clear();
+            route(id, method, path, body, h);
+        });
+    }
+
+    void route(quint64 id, const QByteArray& method, const QByteArray& path, const QByteArray& body, std::map<QByteArray, QByteArray>& h) {
+        // Only local callers by name, and no web pages: a page in a browser can't reach in.
+        const QByteArray hostName = h["host"].split(':').value(0);
+        if (hostName != "127.0.0.1" && hostName != "localhost" && hostName != "[::1]") return send(id, "403 Forbidden");
+        if (h.count("origin") && !h["origin"].isEmpty()) {
+            const QString host = QUrl(QString::fromLatin1(h["origin"])).host();
+            if (host != QLatin1String("127.0.0.1") && host != QLatin1String("localhost")) return send(id, "403 Forbidden");
+        }
+        if (!path.startsWith("/mcp")) return send(id, "404 Not Found");
+        // A Magic run's agent works on a hidden draft, named in its address.
+        const QString draftToken = QUrlQuery(QUrl(QString::fromLatin1(path)).query()).queryItemValue(QStringLiteral("draft"));
+        // With AI Agents off, the connection is only open for this copy's own Magic runs (checked again in the window).
+        if (!owner_->enabledNow_ && draftToken.isEmpty()) return send(id, "403 Forbidden");
+        if (method == "DELETE") {
+            const QString session = QString::fromLatin1(h["mcp-session-id"]);
+            MCPServer* owner = owner_;
+            QMetaObject::invokeMethod(owner, [owner, session] { owner->clients_.erase(session); emit owner->clientsChanged(); }, Qt::QueuedConnection);
+            return send(id, "200 OK");
+        }
+        if (method != "POST") return send(id, "405 Method Not Allowed", {}, {{"Allow", "POST, DELETE"}});
+        QJsonParseError pe;
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
+        if (pe.error != QJsonParseError::NoError || !doc.isObject())
+            return send(id, "400 Bad Request", json::write(MCPHandler::error(QJsonValue(), -32700, QStringLiteral("Parse error")), false), {{"Content-Type", "application/json"}});
+        const QJsonObject req = doc.object();
+        const QString rpc = req.value("method").toString();
+        const QString session = rpc == QLatin1String("initialize") ? QUuid::createUuid().toString(QUuid::WithoutBraces).toUpper()
+                                                                  : QString::fromLatin1(h["mcp-session-id"]);
+        // Whichever comes first: the window taking it, or the wait running out (then it's answered here).
+        auto turn = std::make_shared<std::atomic<int>>(0);
+        MCPServer* owner = owner_;
+        QMetaObject::invokeMethod(owner, [owner, id, req, session, draftToken, turn] {
+            int pending = 0;
+            owner->respond(id, req, session, draftToken, turn->compare_exchange_strong(pending, 1));
+        }, Qt::QueuedConnection);
+        QTimer::singleShot(rpc == QLatin1String("tools/call") ? MCPServer::toolWaitMs : MCPServer::handshakeWaitMs, this, [this, id, req, session, turn] {
+            int pending = 0;
+            if (!turn->compare_exchange_strong(pending, 2)) return;
+            if (!req.contains("id")) return send(id, "202 Accepted");
+            std::fprintf(stderr, "EditroomLX MCP: the window didn't take %s in time; answered without it\n", qPrintable(req.value("method").toString()));
+            sendJSON(id, MCPServer::busyReply(req), session);
+        });
+    }
+
+    MCPServer* owner_;
+    QTcpServer* server_;
+    std::map<quint64, QPointer<QTcpSocket>> conns_;
+    quint64 next_ = 1;
+};
+
+QJsonObject MCPServer::busyReply(const QJsonObject& req, int toolWaitSeconds) {
+    const QJsonValue id = req.value("id");
+    if (req.value("method").toString() == QLatin1String("tools/call")) {
+        const QString name = req.value("params").toObject().value("name").toString(QStringLiteral("the tool"));
+        const QString text = QStringLiteral("EditroomLX is busy: its window hasn't responded for %1 seconds, so %2 wasn't run and nothing changed. "
+                                            "Wait a little and try again. If it stays busy, ask the person to check EditroomLX.").arg(toolWaitSeconds).arg(name);
+        return QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", MCPTools::failure(text)}};
+    }
+    if (auto r = MCPHandler::handshake(req)) return *r;
+    return MCPHandler::error(id, -32000, QStringLiteral("EditroomLX is busy: its window isn't responding. Try again in a moment."));
+}
+
+MCPServer::MCPServer(Controller& c, QObject* parent) : QObject(parent), c_(&c), net_(new MCPNet(this)), thread_(new QThread(this)) {
+    // What the hello and the tool list say, read now: the connections' thread answers with them when the window is busy.
+    (void)MCPTools::instructions();
+    (void)MCPTools::definitions();
+    thread_->setObjectName(QStringLiteral("EditroomLX MCP"));
+    net_->moveToThread(thread_);
+    thread_->start();
+}
+
+MCPServer::~MCPServer() {
+    QMetaObject::invokeMethod(net_, [this] { net_->closeAll(); }, Qt::BlockingQueuedConnection);
+    thread_->quit();
+    thread_->wait();
+    delete net_;
 }
 
 bool MCPServer::start() {
-    if (server_.isListening()) return true;
-    // This computer only: never reachable from the network.
-    if (server_.listen(QHostAddress::LocalHost, port)) { problem_.clear(); return true; }
-    if (server_.listen(QHostAddress::LocalHost, 0)) {
-        problem_ = QStringLiteral("Another copy of EditroomLX is answering AI apps; this one only runs its own Magic.");
-        return true;
-    }
-    problem_ = QStringLiteral("Couldn't listen on port %1: %2").arg(port).arg(server_.errorString());
-    return false;
+    if (listening_) return true;
+    bool ok = false, other = false;
+    QString why;
+    QMetaObject::invokeMethod(net_, [&] {
+        QTcpServer* sv = net_->server();
+        // This computer only: never reachable from the network.
+        if (sv->listen(QHostAddress::LocalHost, port)) ok = true;
+        else {
+            why = sv->errorString();
+            if (sv->listen(QHostAddress::LocalHost, 0)) { ok = true; other = true; }
+        }
+        port_ = sv->serverPort();
+    }, Qt::BlockingQueuedConnection);
+    listening_ = ok;
+    if (ok && !other) problem_.clear();
+    else if (ok) problem_ = QStringLiteral("Another copy of EditroomLX is answering AI apps; this one only runs its own Magic.");
+    else problem_ = QStringLiteral("Couldn't listen on port %1: %2").arg(port).arg(why);
+    return ok;
 }
 
-void MCPServer::stop() { server_.close(); }
+void MCPServer::stop() {
+    QMetaObject::invokeMethod(net_, [this] { net_->server()->close(); }, Qt::BlockingQueuedConnection);
+    listening_ = false;
+}
+
 
 QString MCPServer::displayName(const QString& raw) {
     const QString s = raw.toLower();
@@ -96,67 +243,26 @@ QJsonObject MCPServer::handle(const QJsonObject& req, const QString& session, co
     return QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", result}};
 }
 
-void MCPServer::serve(QTcpSocket* s) {
-    auto buf = std::make_shared<QByteArray>();
-    connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
-    connect(s, &QTcpSocket::readyRead, this, [this, s, buf] {
-        buf->append(s->readAll());
-        const qsizetype end = buf->indexOf("\r\n\r\n");
-        if (end < 0) { if (buf->size() > (32 << 20)) s->close(); return; }
-        const QList<QByteArray> lines = buf->left(end).split('\n');
-        const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
-        if (first.size() < 2) { s->close(); return; }
-        std::map<QByteArray, QByteArray> h;
-        for (qsizetype i = 1; i < lines.size(); ++i) {
-            const qsizetype c = lines[i].indexOf(':');
-            if (c > 0) h[lines[i].left(c).trimmed().toLower()] = lines[i].mid(c + 1).trimmed();
-        }
-        const qsizetype length = h.count("content-length") ? h["content-length"].toLongLong() : 0;
-        if (buf->size() - (end + 4) < length) return; // the body is still coming
-        const QByteArray method = first[0], path = first[1], body = buf->mid(end + 4, length);
-        auto send = [s](const QByteArray& status, const QByteArray& b = {}, const std::map<QByteArray, QByteArray>& headers = {}) {
-            QByteArray head = "HTTP/1.1 " + status + "\r\nContent-Length: " + QByteArray::number(b.size()) + "\r\nConnection: close\r\n";
-            for (const auto& [k, v] : headers) head += k + ": " + v + "\r\n";
-            s->write(head + "\r\n" + b);
-            s->flush();
-            s->disconnectFromHost();
-        };
-        // Only local callers by name, and no web pages: a page in a browser can't reach in.
-        const QByteArray hostName = h["host"].split(':').value(0);
-        if (hostName != "127.0.0.1" && hostName != "localhost" && hostName != "[::1]") return send("403 Forbidden");
-        if (h.count("origin") && !h["origin"].isEmpty()) {
-            const QString host = QUrl(QString::fromLatin1(h["origin"])).host();
-            if (host != QLatin1String("127.0.0.1") && host != QLatin1String("localhost")) return send("403 Forbidden");
-        }
-        if (!path.startsWith("/mcp")) return send("404 Not Found");
-        // A Magic run's agent works on a hidden draft, named in its address.
-        const QString draftToken = QUrlQuery(QUrl(QString::fromLatin1(path)).query()).queryItemValue(QStringLiteral("draft"));
-        // With AI Agents off, the connection is only open for this copy's own Magic runs.
-        if (!enabled_ && !(MCPDraft::find(draftToken))) return send("403 Forbidden");
-        if (method == "DELETE") { clients_.erase(QString::fromLatin1(h["mcp-session-id"])); emit clientsChanged(); return send("200 OK"); }
-        if (method != "POST") return send("405 Method Not Allowed", {}, {{"Allow", "POST, DELETE"}});
-        QJsonParseError pe;
-        const QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
-        if (pe.error != QJsonParseError::NoError || !doc.isObject())
-            return send("400 Bad Request", json::write(MCPHandler::error(QJsonValue(), -32700, QStringLiteral("Parse error")), false), {{"Content-Type", "application/json"}});
-        const QJsonObject req = doc.object();
-        QString session = QString::fromLatin1(h["mcp-session-id"]);
-        if (req.value("method").toString() == QLatin1String("initialize")) {
-            session = QUuid::createUuid().toString(QUuid::WithoutBraces).toUpper();
-            const QString client = req.value("params").toObject().value("clientInfo").toObject().value("name").toString(QStringLiteral("Agent"));
-            // Magic's own agent isn't listed as a connected app.
-            if (draftToken.isEmpty()) { clients_[session] = Client{session, displayName(client), QDateTime::currentDateTime()}; emit clientsChanged(); }
-        } else if (!session.isEmpty() && draftToken.isEmpty()) {
-            if (!clients_.count(session)) clients_[session] = Client{session, QStringLiteral("Agent"), {}};
-            clients_[session].lastSeen = QDateTime::currentDateTime();
-        }
-        // Notifications get no reply.
-        if (!req.contains("id")) return send("202 Accepted");
-        const QJsonObject reply = handle(req, session, draftToken);
-        std::map<QByteArray, QByteArray> headers{{"Content-Type", "application/json"}};
-        if (!session.isEmpty()) headers["Mcp-Session-Id"] = session.toLatin1();
-        send("200 OK", json::write(reply, false), headers);
-    });
+void MCPServer::respond(quint64 conn, const QJsonObject& req, QString session, const QString& draftToken, bool answer) {
+    auto send = [this, conn, answer](const QByteArray& status) {
+        if (answer) QMetaObject::invokeMethod(net_, [this, conn, status] { net_->send(conn, status); }, Qt::QueuedConnection);
+    };
+    // With AI Agents off, the connection is only open for this copy's own Magic runs.
+    if (!enabled_ && !MCPDraft::find(draftToken)) return send("403 Forbidden");
+    if (req.value("method").toString() == QLatin1String("initialize")) {
+        const QString client = req.value("params").toObject().value("clientInfo").toObject().value("name").toString(QStringLiteral("Agent"));
+        // Magic's own agent isn't listed as a connected app.
+        if (draftToken.isEmpty()) { clients_[session] = Client{session, displayName(client), QDateTime::currentDateTime()}; emit clientsChanged(); }
+    } else if (!session.isEmpty() && draftToken.isEmpty()) {
+        if (!clients_.count(session)) clients_[session] = Client{session, QStringLiteral("Agent"), {}};
+        clients_[session].lastSeen = QDateTime::currentDateTime();
+    }
+    // Notifications get no reply.
+    if (!req.contains("id")) return send("202 Accepted");
+    // Already answered as busy: nothing is run.
+    if (!answer) return;
+    const QJsonObject reply = handle(req, session, draftToken);
+    QMetaObject::invokeMethod(net_, [this, conn, reply, session] { net_->sendJSON(conn, reply, session); }, Qt::QueuedConnection);
 }
 
 // MARK: Bridge

@@ -5,6 +5,8 @@
 #include "ui/InspectorWidgets.h"
 #include "ui/Widgets.h"
 #include <QMenu>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -30,6 +32,12 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
     setWindowTitle(QStringLiteral("Magic"));
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(18, 16, 18, 16);
+    missing_ = new QLabel;
+    missing_->setWordWrap(true);
+    missing_->setAlignment(Qt::AlignCenter);
+    missing_->setTextFormat(Qt::RichText);
+    missing_->setMinimumHeight(90);
+    v->addWidget(missing_);
     request_ = new MentionField(c_.model());
     request_->setFixedHeight(90);
     v->addWidget(request_);
@@ -44,6 +52,7 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
     auto* foot = new QHBoxLayout;
     ai_ = new MenuField(QString(), 28);
     ai_->setMinimumWidth(170);
+    ai_->setToolTip(QStringLiteral("Which AI and model makes the edit"));
     effort_ = new MenuField(QString(), 28);
     effort_->setMinimumWidth(110);
     connect(ai_->menu(), &QMenu::aboutToShow, this, &MagicPopover::fillAIMenu);
@@ -57,6 +66,7 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
     setMinimumWidth(460);
     connect(static_cast<MentionField*>(request_), &MentionField::submitted, go_, &QPushButton::click);
     connect(go_, &QPushButton::clicked, this, [this] {
+        if (!missingURL_.isEmpty()) { QDesktopServices::openUrl(QUrl(missingURL_)); return; }
         if (agent_.running()) { agent_.stop(); return; }
         note_->clear();
         const QString t = tab();
@@ -189,6 +199,39 @@ void MagicPopover::refresh() {
     const LocalMagic& local = LocalMagic::of(c_);
     status_->setText(!k ? local.status() : agent_.status());
     go_->setText((!k ? local.busy() : agent_.running()) ? QStringLiteral("Stop") : QStringLiteral("Make"));
+    // Not on this computer: what it goes through, and where to get it.
+    missingURL_.clear();
+    if (k && MagicAgent::cli(*k).isEmpty() && !agent_.running()) {
+        QString title, text, button;
+        switch (*k) {
+        case MagicAgent::Kind::claude:
+            title = QStringLiteral("Get Claude Code");
+            text = QStringLiteral("Claude edits for you through Claude Code on this computer. Install it, then come back to connect.");
+            button = QStringLiteral("Download Claude Code");
+            missingURL_ = QStringLiteral("https://claude.com/claude-code");
+            break;
+        case MagicAgent::Kind::chatgpt:
+            title = QStringLiteral("Get Codex");
+            text = QStringLiteral("ChatGPT edits for you through Codex on this computer. Install it, then come back to connect.");
+            button = QStringLiteral("Download Codex");
+            missingURL_ = QStringLiteral("https://developers.openai.com/codex/cli");
+            break;
+        case MagicAgent::Kind::gemini:
+            // Magic runs Antigravity's CLI, a separate install from Google.
+            title = button = QStringLiteral("Get the Antigravity CLI");
+            text = QStringLiteral("Magic runs Gemini with Antigravity's command-line agent and your Antigravity sign-in. Install it once, then come back.");
+            missingURL_ = QStringLiteral("https://antigravity.google/product/antigravity-cli");
+            break;
+        }
+        const QString plan = *k == MagicAgent::Kind::gemini ? QStringLiteral("Google") : MagicAgent::name(*k);
+        missing_->setText(QStringLiteral("<div style='color:%1;font-size:11px'>Uses your %2 plan</div><div style='font-size:14px;font-weight:600'>%3</div>"
+                                         "<div style='color:%1'>%4</div>").arg(Theme::textDim().name(), plan, title.toHtmlEscaped(), text.toHtmlEscaped()));
+        go_->setText(button);
+    }
+    missing_->setVisible(!missingURL_.isEmpty());
+    request_->setVisible(missingURL_.isEmpty());
+    status_->setVisible(missingURL_.isEmpty());
+    effort_->setVisible(k.has_value() && !agent_.effort(*k).isEmpty() && missingURL_.isEmpty());
     ai_->setEnabled(!agent_.running() && !local.busy());
 }
 

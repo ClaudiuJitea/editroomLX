@@ -62,6 +62,34 @@ private slots:
         shot(&d, "settings-shortcuts2");
     }
 
+    void magicPage() {
+        // The AI list: each with its status, a link to connect, and whether Magic offers it; Local too. The last one
+        // offered can't be turned off.
+        auto saved = SettingsDialog::agentApps();
+        SettingsDialog::agentApps() = {
+            {QStringLiteral("Claude"), [] { return true; }, [] { return true; }, [](QString*) { return true; }, [](QString*) { return true; }, {}, {},
+             QStringLiteral("claude"), QStringLiteral("Claude Code"), QStringLiteral("Claude"), {}, {}, {}},
+            {QStringLiteral("ChatGPT"), [] { return true; }, [] { return false; }, [](QString*) { return true; }, [](QString*) { return true; }, {}, {},
+             QStringLiteral("chatgpt"), QStringLiteral("Codex"), QStringLiteral("ChatGPT"), {}, {}, {}},
+            {QStringLiteral("Gemini"), [] { return false; }, [] { return false; }, [](QString*) { return true; }, [](QString*) { return true; }, {}, {},
+             QStringLiteral("gemini"), QStringLiteral("Antigravity"), QStringLiteral("Google"), {}, {}, {}},
+        };
+        QSettings().setValue("magicTabsShown", QStringList{"local"});
+        QSettings().setValue("settingsTab", "magic");
+        SettingsDialog d(*c, *keys);
+        d.show();
+        settle();
+        shot(&d, "settings-magic");
+        // Local alone: its switch is the one that can't be turned off.
+        int on = 0, locked = 0;
+        for (auto* b : d.findChildren<QAbstractButton*>()) if (b->isCheckable() && b->isChecked() && b->size() == QSize(32, 18)) { ++on; if (!b->isEnabled()) ++locked; }
+        QVERIFY(on >= 1);
+        QCOMPARE(locked, 1);
+        QSettings().remove("magicTabsShown");
+        QSettings().setValue("settingsTab", "shortcuts");
+        SettingsDialog::agentApps() = saved;
+    }
+
     void recordShortcut() {
         QSettings().setValue("settingsTab", "shortcuts");
         SettingsDialog d(*c, *keys);

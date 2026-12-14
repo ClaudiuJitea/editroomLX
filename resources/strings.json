@@ -1,5 +1,5 @@
 {
- "mac": "",
+ "mac": "bc3d5ae",
  "strings": {
   "+\\(queue.waiting)": {
    "mac": [
@@ -81,6 +81,11 @@
     "UI/TimelinePanel.swift"
    ]
   },
+  "Add effect": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Add to Media": {
    "mac": [
     "UI/LibraryView.swift"
@@ -91,9 +96,14 @@
     "UI/LibraryView.swift"
    ]
   },
-  "Apple Intelligence": {
+  "Amount": {
    "mac": [
-    "UI/MagicPopover.swift"
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Angle": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Apple Intelligence couldn't read that: \\(error.localizedDescription)": {
@@ -126,7 +136,17 @@
     "UI/LibraryView.swift"
    ]
   },
-  "Bold": {
+  "Black": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Blend": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Blur": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -141,8 +161,12 @@
     "Magic/MagicAgent.swift",
     "Model/EditorModel.swift",
     "UI/ExportSheet.swift",
-    "UI/MagicPopover.swift",
-    "UI/SettingsView.swift"
+    "UI/MagicPopover.swift"
+   ]
+  },
+  "Cancelled": {
+   "mac": [
+    "UI/ExportProgress.swift"
    ]
   },
   "Caption": {
@@ -191,6 +215,11 @@
     "UI/ExportSheet.swift"
    ]
   },
+  "Chroma": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Claude Code isn't installed.": {
    "mac": [
     "MCP/AgentConnect.swift"
@@ -221,12 +250,27 @@
     "App/EditroomApp.swift"
    ]
   },
+  "Clear Name": {
+   "mac": [
+    "UI/TimelinePanel.swift"
+   ]
+  },
   "Click to type a time": {
    "mac": [
     "UI/PreviewView.swift"
    ]
   },
   "Clip": {
+   "mac": [
+    "App/EditroomApp.swift"
+   ]
+  },
+  "Clip properties": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Close": {
    "mac": [
     "App/EditroomApp.swift"
    ]
@@ -243,7 +287,6 @@
   },
   "Close Tab": {
    "mac": [
-    "App/EditroomApp.swift",
     "UI/TabStrip.swift"
    ]
   },
@@ -254,7 +297,7 @@
   },
   "Connect": {
    "mac": [
-    "UI/SettingsView.swift"
+    "UI/MagicPopover.swift"
    ]
   },
   "Connect \\(kind.name)": {
@@ -267,14 +310,14 @@
     "UI/SettingsView.swift"
    ]
   },
-  "Connected apps use your own Claude or ChatGPT plan; no API key needed. Disconnecting stops Editroom answering that app, for Magic and for edits you ask for in the app.": {
+  "Connected": {
    "mac": [
     "UI/SettingsView.swift"
    ]
   },
-  "Continue": {
+  "Connected apps use your own plan with each app; no API key needed. Disconnecting stops Editroom answering that app, for Magic and for edits you ask for in the app.": {
    "mac": [
-    "UI/MagicPopover.swift"
+    "UI/SettingsView.swift"
    ]
   },
   "Contrast": {
@@ -292,6 +335,32 @@
     "UI/SettingsView.swift"
    ]
   },
+  "Copy Properties": {
+   "mac": [
+    "App/EditroomApp.swift",
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Copy \\(title)": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Corners": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Corrections apply wherever this clip is used. Delete removes these words from the captions.": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Couldn't analyse the sound.": {
+   "mac": [
+    "Engine/AudioEnhancer.swift"
+   ]
+  },
   "Couldn't download it: \\(error.localizedDescription)": {
    "mac": [
     "MCP/MediaDownload.swift"
@@ -302,9 +371,20 @@
     "MCP/AgentConnect.swift"
    ]
   },
+  "Couldn't process the sound.": {
+   "mac": [
+    "Engine/AudioEnhancer.swift"
+   ]
+  },
   "Couldn't read the sound.": {
    "mac": [
+    "Engine/AudioEnhancer.swift",
     "Engine/Reverser.swift"
+   ]
+  },
+  "Couldn't update Antigravity's settings.": {
+   "mac": [
+    "MCP/AgentConnect.swift"
    ]
   },
   "Delete": {
@@ -355,9 +435,9 @@
     "Model/EditorModel.swift"
    ]
   },
-  "Disconnect": {
+  "Distance": {
    "mac": [
-    "UI/SettingsView.swift"
+    "UI/InspectorView.swift"
    ]
   },
   "Don't Save": {
@@ -375,7 +455,7 @@
     "UI/TimelinePanel.swift"
    ]
   },
-  "Download \\(kind.name)": {
+  "Download \\(kind.app.title)": {
    "mac": [
     "UI/MagicPopover.swift"
    ]
@@ -386,6 +466,11 @@
    ]
   },
   "Drag to tint \\(title.lowercased()). Double-click to reset.": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Drop Shadow": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -415,6 +500,16 @@
     "UI/SettingsView.swift"
    ]
   },
+  "Editroom-only effects (color grades, voice isolation, equalizers, speed ramps) don't transfer via XML.": {
+   "mac": [
+    "UI/ExportSheet.swift"
+   ]
+  },
+  "Editroom.MCPServer": {
+   "mac": [
+    "MCP/MCPServer.swift"
+   ]
+  },
   "Effort": {
    "mac": [
     "UI/MagicPopover.swift"
@@ -425,6 +520,11 @@
     "UI/SettingsView.swift"
    ]
   },
+  "Equalizer": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Even Out Audio Levels": {
    "mac": [
     "App/EditroomApp.swift"
@@ -433,7 +533,8 @@
   "Export": {
    "mac": [
     "UI/ContentView.swift",
-    "UI/ExportSheet.swift"
+    "UI/ExportSheet.swift",
+    "UI/SettingsView.swift"
    ]
   },
   "Export (\\(ShortcutStore.shared.combos(.export).first?.display ?? ": {
@@ -466,12 +567,27 @@
     "UI/InspectorView.swift"
    ]
   },
+  "FCPXML 1.10 TIMELINE": {
+   "mac": [
+    "UI/ExportSheet.swift"
+   ]
+  },
+  "FCPXML Timeline": {
+   "mac": [
+    "UI/ExportSheet.swift"
+   ]
+  },
   "Fade In": {
    "mac": [
     "UI/InspectorView.swift"
    ]
   },
   "Fade Out": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Feather": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -491,9 +607,14 @@
     "UI/MagicPopover.swift"
    ]
   },
-  "Fixed here, a word stays fixed wherever this clip is used. Delete leaves the caption's words out.": {
+  "Flat": {
    "mac": [
     "UI/InspectorView.swift"
+   ]
+  },
+  "For Final Cut Pro and DaVinci Resolve. References original media files on disk without rendering.": {
+   "mac": [
+    "UI/ExportSheet.swift"
    ]
   },
   "Frame": {
@@ -511,12 +632,17 @@
     "App/EditroomApp.swift"
    ]
   },
-  "Get \\(app.title)": {
+  "From": {
    "mac": [
-    "UI/SettingsView.swift"
+    "UI/InspectorView.swift"
    ]
   },
-  "Get the \\(kind.name) app": {
+  "Get the Antigravity CLI": {
+   "mac": [
+    "UI/MagicPopover.swift"
+   ]
+  },
+  "Get the \\(kind.app.title) app": {
    "mac": [
     "UI/MagicPopover.swift"
    ]
@@ -527,6 +653,16 @@
    ]
   },
   "Grade": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Grain": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Green Screen": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -572,6 +708,16 @@
    ]
   },
   "How long the clip plays with its ramp": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Hue": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Hue/Saturation": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -626,6 +772,16 @@
   "Let AI apps edit in Editroom": {
    "mac": [
     "UI/SettingsView.swift"
+   ]
+  },
+  "Levels": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Lightness": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Listening for what's said in the captioned clips…": {
@@ -689,6 +845,11 @@
     "UI/ExportSheet.swift"
    ]
   },
+  "Magic uses Gemini through Antigravity, with your Google plan. Open Antigravity, sign in there, then try again.": {
+   "mac": [
+    "Magic/MagicAgent.swift"
+   ]
+  },
   "Make it": {
    "mac": [
     "UI/MagicPopover.swift"
@@ -697,6 +858,11 @@
   "Mark": {
    "mac": [
     "App/EditroomApp.swift"
+   ]
+  },
+  "Mask": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Match": {
@@ -725,14 +891,10 @@
     "UI/InspectorView.swift"
    ]
   },
-  "Model": {
-   "mac": [
-    "UI/MagicPopover.swift"
-   ]
-  },
   "Name": {
    "mac": [
-    "UI/TimelineCanvas.swift"
+    "UI/TimelineCanvas.swift",
+    "UI/TimelinePanel.swift"
    ]
   },
   "New": {
@@ -740,19 +902,9 @@
     "App/EditroomApp.swift"
    ]
   },
-  "New Tab": {
-   "mac": [
-    "App/EditroomApp.swift"
-   ]
-  },
-  "New Tab (\\(ShortcutStore.shared.combos(.newTab).first?.display ?? ": {
+  "New Tab (\\(ShortcutStore.shared.combos(.new).first?.display ?? ": {
    "mac": [
     "UI/TabStrip.swift"
-   ]
-  },
-  "No API key needed": {
-   "mac": [
-    "UI/MagicPopover.swift"
    ]
   },
   "No audio": {
@@ -765,11 +917,21 @@
     "UI/InspectorView.swift"
    ]
   },
+  "No speech found": {
+   "mac": [
+    "Model/EditorModel.swift"
+   ]
+  },
   "None": {
    "mac": [
     "UI/InspectorView.swift",
     "UI/SettingsView.swift",
     "UI/TimelinePanel.swift"
+   ]
+  },
+  "None of these clips meet another on their track.": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Not Now": {
@@ -784,7 +946,13 @@
   },
   "OK": {
    "mac": [
+    "App/UpdateDriver.swift",
     "UI/ContentView.swift"
+   ]
+  },
+  "Opacity": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Open": {
@@ -792,14 +960,14 @@
     "UI/LibraryView.swift"
    ]
   },
+  "Open Antigravity": {
+   "mac": [
+    "Magic/MagicAgent.swift"
+   ]
+  },
   "Open Claude": {
    "mac": [
     "UI/MagicPopover.swift"
-   ]
-  },
-  "Open Claude Again": {
-   "mac": [
-    "UI/SettingsView.swift"
    ]
   },
   "Open Claude Code once": {
@@ -822,6 +990,11 @@
     "App/EditroomApp.swift"
    ]
   },
+  "Outline": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Output level, left and right": {
    "mac": [
     "UI/PreviewView.swift"
@@ -830,6 +1003,17 @@
   "Paste Grade": {
    "mac": [
     "App/EditroomApp.swift"
+   ]
+  },
+  "Paste Properties": {
+   "mac": [
+    "App/EditroomApp.swift",
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Paste \\(title)": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Play / Pause (Space)": {
@@ -843,11 +1027,6 @@
    ]
   },
   "Playback": {
-   "mac": [
-    "UI/InspectorView.swift"
-   ]
-  },
-  "Position": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -877,6 +1056,16 @@
     "App/UpdateDriver.swift"
    ]
   },
+  "Remove All Effects": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Remove Effect": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Remove Shortcut": {
    "mac": [
     "UI/SettingsView.swift"
@@ -890,6 +1079,16 @@
   "Replace “\\(url.lastPathComponent)”?": {
    "mac": [
     "UI/ExportSheet.swift"
+   ]
+  },
+  "Reset": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Reset All": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Restore Default (\\(action.defaults.map(\\.display).joined(separator: ": {
@@ -927,12 +1126,22 @@
     "App/EditroomApp.swift"
    ]
   },
+  "Roughness": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "SDR (Rec. 709)": {
    "mac": [
     "UI/InspectorView.swift"
    ]
   },
   "Saturate": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "Saturation": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -993,6 +1202,11 @@
     "UI/SettingsView.swift"
    ]
   },
+  "Shadow": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Shadows": {
    "mac": [
     "UI/InspectorView.swift"
@@ -1013,9 +1227,19 @@
     "App/EditroomApp.swift"
    ]
   },
+  "Show each caption whole, or each word as it's said": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Show in Finder": {
    "mac": [
     "UI/LibraryView.swift"
+   ]
+  },
+  "Shows once the clip is smaller than the frame (Transform) or masked.": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Sign In": {
@@ -1023,7 +1247,17 @@
     "Magic/MagicAgent.swift"
    ]
   },
+  "Sign in to Antigravity": {
+   "mac": [
+    "Magic/MagicAgent.swift"
+   ]
+  },
   "Sign in to \\(kind.name)": {
+   "mac": [
+    "Magic/MagicAgent.swift"
+   ]
+  },
+  "Sign in to \\(kind.name) again": {
    "mac": [
     "Magic/MagicAgent.swift"
    ]
@@ -1174,9 +1408,19 @@
     "UI/InspectorView.swift"
    ]
   },
+  "Title position": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Track level — drag, or click to type": {
    "mac": [
     "UI/TimelinePanel.swift"
+   ]
+  },
+  "Tracking": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Transcription": {
@@ -1204,15 +1448,15 @@
     "UI/InspectorView.swift"
    ]
   },
-  "Try Again": {
-   "mac": [
-    "UI/SettingsView.swift"
-   ]
-  },
   "Undo": {
    "mac": [
     "App/EditroomApp.swift",
     "UI/MagicPopover.swift"
+   ]
+  },
+  "Update Error!": {
+   "mac": [
+    "App/UpdateDriver.swift"
    ]
   },
   "Upscaled from \\(min(p.width, p.height))p": {
@@ -1255,6 +1499,11 @@
     "UI/PreviewView.swift"
    ]
   },
+  "Voice Isolation": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Volume": {
    "mac": [
     "UI/InspectorView.swift"
@@ -1270,14 +1519,29 @@
     "UI/ExportSheet.swift"
    ]
   },
-  "Which \\(kind.name) model makes the edit": {
+  "Which AI and model makes the edit": {
    "mac": [
     "UI/MagicPopover.swift"
+   ]
+  },
+  "Which way the shadow falls: 0° up, 90° right, 180° down": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "White": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Whole timeline": {
    "mac": [
     "UI/ExportSheet.swift"
+   ]
+  },
+  "Width": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Working now:": {
@@ -1310,6 +1574,11 @@
     "Model/EditorModel.swift"
    ]
   },
+  "You’re up to date!": {
+   "mac": [
+    "App/UpdateDriver.swift"
+   ]
+  },
   "Zoom In": {
    "mac": [
     "App/EditroomApp.swift"
@@ -1325,7 +1594,7 @@
     "App/EditroomApp.swift"
    ]
   },
-  "\\(Int((s * 100).rounded()))%": {
+  "\\(Int((working.reduce(0, +) / Double(working.count) * 100).rounded()))%": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -1345,11 +1614,6 @@
     "UI/TabStrip.swift"
    ]
   },
-  "\\(kind.name) is connected": {
-   "mac": [
-    "UI/MagicPopover.swift"
-   ]
-  },
   "\\(language) speech can't be transcribed on this Mac yet. You can choose the speech language in Settings › General.": {
    "mac": [
     "UI/InspectorView.swift"
@@ -1360,7 +1624,22 @@
     "Model/EditorModel.swift"
    ]
   },
+  "\\(name) \\(current) is currently the newest version available.": {
+   "mac": [
+    "App/UpdateDriver.swift"
+   ]
+  },
   "\\(p.width) × \\(p.height)": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "\\(short) of these \\(short == 1 ? ": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
+  "\\(title) options": {
    "mac": [
     "UI/InspectorView.swift"
    ]
@@ -1415,9 +1694,19 @@
     "Magic/LocalAdd.swift"
    ]
   },
+  "editroom.audio-keepalive": {
+   "mac": [
+    "Engine/AudioStream.swift"
+   ]
+  },
   "editroom.audio-stream": {
    "mac": [
     "Engine/AudioStream.swift"
+   ]
+  },
+  "editroom.autosave": {
+   "mac": [
+    "Model/EditorModel.swift"
    ]
   },
   "editroom.compositor": {

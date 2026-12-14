@@ -16,6 +16,7 @@
 #include "mcp/MagicThinking.h"
 #include <QPointer>
 #include "mcp/MCPServer.h"
+#include "model/Effects.h"
 #include "Bench.h"
 #include "SelfTest.h"
 #include "ui/Updates.h"
@@ -72,10 +73,22 @@ static int dumpSchema() {
     c.grade = ColorGrade(); c.grade->look = "Mono"; c.transform = ClipTransform(); c.transform->zoom = ZoomMove();
     c.transitionIn = Transition(); c.freeze = true; c.reversedFrom = ReverseSource(); c.reversed = true; c.ramp = SpeedRamp();
     c.captioned = true;
+    // 1.3.7: the effects, a title's outline, shadow and tracking, a LUT's log input, animated pans, a zoom's start.
+    c.mask = ClipMask(); c.greenScreen = ChromaKey(); c.dropShadow = TextShadow(); c.hueSaturation = HueSaturation();
+    c.levels = LevelsAdjust(); c.grain = FilmGrain(); c.blend = ClipBlend(); c.voiceIsolation = VoiceIsolation(); c.eq = Equalizer();
+    c.text.outline = TextOutline(); c.text.shadow = TextShadow(); c.text.tracking = 5;
+    c.grade->lookIsLog = true;
+    c.transform->xMove = AxisMove(); c.transform->yMove = AxisMove(); c.transform->zoom->from = 1.5;
     p.videoTracks[0].duckUnder = newUuid();
+    p.videoTracks[0].name = QStringLiteral("Main");
     p.clips = {c}; p.assets = {a};
     p.exportName = ""; p.exportDir = ""; p.markers = std::vector<Marker>{Marker()}; p.inPoint = 0; p.outPoint = 1;
     p.magicHistory = std::vector<MagicHistoryEntry>{MagicHistoryEntry()}; p.captions = CaptionTrack();
+    {
+        CaptionStyle& cs = p.captions->style;
+        cs.fontName = QStringLiteral("Inter"); cs.bold = false; cs.tracking = 5; cs.shadow = TextShadow();
+        cs.align = CaptionAlign::left; cs.x = 0.2; cs.reveal = true;
+    }
     CaptionFix fix; fix.merged = true;
     p.captionFixes = std::map<Uuid, std::vector<CaptionFix>>{{newUuid(), {fix}}};
     MediaFolder f; f.relativePath = ""; f.bookmark = QByteArray("x");

@@ -27,6 +27,8 @@ struct ExportResult {
     long long frames = 0;
     /// The finished file's loudness (LUFS), when the export had a loudness target.
     std::optional<double> reachedLUFS;
+    /// Its true peak (dBTP), measured with it.
+    std::optional<double> reachedPeak;
 };
 
 /// Runs one export (blocking). `progress` gets 0…1; `cancel` is checked every frame.
@@ -47,6 +49,7 @@ public:
         QString message;
         /// The finished file's loudness, when it had a target.
         std::optional<double> reached;
+        std::optional<double> reachedPeak;
         QString name() const;
         /// "−14.0 LUFS", and the target when it was missed by more than a little (on near-silent sound, say).
         std::optional<QString> loudnessNote() const;

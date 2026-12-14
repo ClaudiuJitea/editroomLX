@@ -200,7 +200,7 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
                 if (n <= 0) break;
                 m.push(buf.data(), size_t(n));
             }
-            if (auto r = m.finish()) res.reachedLUFS = r->lufs;
+            if (auto r = m.finish()) { res.reachedLUFS = r->lufs; res.reachedPeak = r->truePeakDB; }
         }
     }
     if (progress) progress(1);
@@ -330,6 +330,7 @@ void ExportQueue::startNext() {
                 i.status = res.ok ? Status::done : res.cancelled && !stalled_ ? Status::cancelled : Status::failed;
                 i.message = res.error;
                 i.reached = res.reachedLUFS;
+                i.reachedPeak = res.reachedPeak;
                 if (stalled_ && !res.ok)
                     i.message = QStringLiteral("Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment.");
             }

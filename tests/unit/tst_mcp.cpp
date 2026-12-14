@@ -1,4 +1,4 @@
-// MCP: the handshake and the tool list (the Mac's 43), calling tools on a real project, errors in the
+// MCP: the handshake and the tool list (the Mac's 45), calling tools on a real project, errors in the
 // Mac's words, and the HTTP transport (local only).
 #include "mcp/MCPServer.h"
 #include "engine/Transcripts.h"
@@ -14,6 +14,7 @@
 #include <QTemporaryDir>
 #include <QJsonObject>
 #include <QDir>
+#include <QThread>
 #include <QTest>
 
 using namespace er;
@@ -47,7 +48,7 @@ private slots:
         QCOMPARE(init->value("result").toObject().value("protocolVersion").toString(), QStringLiteral("2025-03-26"));
         QCOMPARE(init->value("result").toObject().value("serverInfo").toObject().value("name").toString(), QStringLiteral("editroom"));
         auto list = MCPHandler::handshake(QJsonObject{{"id", 2}, {"method", "tools/list"}});
-        QCOMPARE(list->value("result").toObject().value("tools").toArray().size(), 43);
+        QCOMPARE(list->value("result").toObject().value("tools").toArray().size(), 45);
         QVERIFY(!MCPHandler::handshake(QJsonObject{{"id", 3}, {"method", "tools/call"}}));
         QCOMPARE(MCPServer::displayName("claude-code"), QStringLiteral("Claude"));
         QCOMPARE(MCPServer::displayName("my_agent"), QStringLiteral("My agent"));
@@ -94,6 +95,63 @@ private slots:
     }
 
     // A Magic run: the agent's edits go to a draft and land as one undo step when it finishes.
+    void newTools() {
+        // 1.3.7: effects, several titles at once, a track's label, animated pans, a range taken out.
+        auto imported = call("import_media", QJsonObject{{"paths", QJsonArray{clip("a_main.mp4")}}});
+        const QString video = result(imported).toObject().value("imported").toArray()[0].toObject().value("id").toString();
+        auto added = result(call("add_clip", QJsonObject{{"asset_id", video}, {"start", 20.0}, {"duration", 2.0}})).toObject().value("added").toArray();
+        const QString vid = added[0].toObject().value("id").toString();
+        const Uuid vu = *json::parseUuid(vid);
+        auto fx = call("set_effects", QJsonObject{{"clip_id", vid}, {"grain", QJsonObject{{"amount", 60}}}, {"blend", QJsonObject{{"mode", "overlay"}}},
+                                                  {"hue_saturation", QJsonObject{{"range", "reds"}, {"saturation", -40}}}, {"equalizer", QJsonObject{{"preset", "clearer_voice"}}}});
+        QVERIFY2(!fx.value("isError").toBool(), qPrintable(json::write(fx, false)));
+        const QJsonObject out = result(fx).toArray().first().toObject();
+        QCOMPARE(out.value("grain").toObject().value("amount").toDouble(), 60.0);
+        QCOMPARE(out.value("blend").toObject().value("mode").toString(), QStringLiteral("overlay"));
+        QCOMPARE(out.value("hue_saturation").toObject().value("ranges").toObject().value("reds").toObject().value("saturation").toDouble(), -40.0);
+        // The equalizer went on the linked sound.
+        const Clip* v = c->model().project().clip(vu);
+        bool soundEq = false;
+        for (const auto& x : c->model().project().clips) if (x.kind == ClipKind::audio && x.linkID == v->linkID && x.eq) soundEq = true;
+        QVERIFY(soundEq);
+        QVERIFY(!call("set_effects", QJsonObject{{"clip_id", vid}, {"grain", QJsonObject{{"remove", true}}}}).value("isError").toBool());
+        QVERIFY(!c->model().project().clip(vu)->grain);
+        QCOMPARE(call("set_effects", QJsonObject{{"clip_id", vid}, {"blend", QJsonObject{{"mode", "glow"}}}}).value("content").toArray()[0].toObject().value("text").toString().left(19),
+                 QStringLiteral("No blend mode glow."));
+        // A pan from the left edge to the middle over the clip.
+        auto pan = result(call("set_transform", QJsonObject{{"clip_id", vid}, {"scale", 1.5}, {"x_from", -0.25}})).toArray().first().toObject();
+        const QJsonObject xm = pan.value("transform").toObject().value("x_move").toObject();
+        QCOMPARE(xm.value("mode").toString(), QStringLiteral("in"));
+        QCOMPARE(xm.value("from").toDouble(), -0.25);
+        QCOMPARE(xm.value("in").toArray()[1].toDouble(), 2.0);
+        // Two titles styled alike, in one step.
+        const QString t1 = result(call("add_title", QJsonObject{{"text", "One"}, {"start", 20.0}})).toObject().value("added").toObject().value("id").toString();
+        const QString t2 = result(call("add_title", QJsonObject{{"text", "Two"}, {"start", 24.0}})).toObject().value("added").toObject().value("id").toString();
+        const int undo = int(c->model().undoDepth());
+        auto styled = call("set_title_style", QJsonObject{{"clip_ids", QJsonArray{t1, t2}}, {"shadow_blur", 20}, {"tracking", 5}});
+        QVERIFY2(!styled.value("isError").toBool(), qPrintable(json::write(styled, false)));
+        QCOMPARE(int(c->model().undoDepth()), undo + 1);
+        for (const auto& t : result(styled).toArray()) {
+            QCOMPARE(t.toObject().value("style").toObject().value("shadow").toObject().value("blur").toDouble(), 20.0);
+            QCOMPARE(t.toObject().value("style").toObject().value("tracking").toDouble(), 5.0);
+        }
+        // Titles and solids aren't graded.
+        QVERIFY(call("set_grade", QJsonObject{{"clip_id", t1}, {"exposure", 1}}).value("content").toArray()[0].toObject().value("text").toString().contains(QStringLiteral("set_title_style")));
+        // A track's label.
+        auto track = result(call("set_track", QJsonObject{{"track", "V1"}, {"label", "Main"}})).toObject();
+        QCOMPARE(track.value("label").toString(), QStringLiteral("Main"));
+        bool labelled = false;
+        for (const auto& t : result(call("get_project", {})).toObject().value("tracks").toArray())
+            if (t.toObject().value("name").toString() == QLatin1String("V1")) labelled = t.toObject().value("label").toString() == QLatin1String("Main");
+        QVERIFY(labelled);
+        // A range out of every track, everything after it moving up.
+        const double end = c->model().project().duration();
+        auto removed = call("remove_range", QJsonObject{{"start", 20.5}, {"end", 21.0}});
+        QVERIFY2(!removed.value("isError").toBool(), qPrintable(json::write(removed, false)));
+        QVERIFY(std::abs(c->model().project().duration() - (end - 0.5)) < 1e-6);
+        QVERIFY(call("remove_range", QJsonObject{{"start", 3.0}, {"end", 2.0}}).value("isError").toBool());
+    }
+
     void magicRun() {
         qputenv("PATH", QByteArray(ER_TEST_DATA "/fake-agents:") + qgetenv("PATH"));
         QVERIFY(server->start());
@@ -190,6 +248,28 @@ private slots:
         connect(&w, &QTcpSocket::readyRead, this, [&] { r2 += w.readAll(); });
         QTRY_VERIFY_WITH_TIMEOUT(r2.contains("\r\n\r\n"), 5000);
         QVERIFY(r2.startsWith("HTTP/1.1 403"));
+    }
+
+    void busyWindow() {
+        // The window stuck (here: asleep) doesn't leave an agent hanging: its hello is answered without it, within
+        // the handshake wait; a tool it uses while stuck is turned down as busy, and isn't run.
+        QVERIFY(server->start());
+        QTcpSocket s;
+        s.connectToHost(QHostAddress::LocalHost, server->listeningPort());
+        QVERIFY(s.waitForConnected(2000));
+        const QByteArray body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}";
+        s.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+        QVERIFY(s.waitForBytesWritten(2000));
+        QThread::msleep(MCPServer::handshakeWaitMs + 800); // the window doesn't run its events meanwhile
+        QByteArray resp;
+        while (s.waitForReadyRead(500)) resp += s.readAll();
+        resp += s.readAll();
+        QVERIFY2(resp.startsWith("HTTP/1.1 200 OK"), resp.constData());
+        QVERIFY(resp.contains("\"serverInfo\""));
+        QCoreApplication::processEvents(); // the window takes it late, and only notes it
+        const QJsonObject busy = MCPServer::busyReply(QJsonObject{{"id", 3}, {"method", "tools/call"}, {"params", QJsonObject{{"name", "add_title"}}}});
+        QVERIFY(busy.value("result").toObject().value("isError").toBool());
+        QVERIFY(busy.value("result").toObject().value("content").toArray().first().toObject().value("text").toString().contains(QStringLiteral("add_title wasn't run")));
     }
 
     /// An agent captions what's said (whisper.cpp's JFK sample), and reads the transcript.
