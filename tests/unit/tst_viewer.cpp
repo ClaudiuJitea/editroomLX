@@ -74,6 +74,64 @@ private slots:
         QVERIFY(std::abs(m().project().clip(title)->text.y - 0.75) < 0.01);
     }
 
+    void dragMoveStart() {
+        // Parked where an X move hasn't started, the drag sets where it starts; the target stays.
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].transform.reset(); });
+        m().toggleAxisMove(EditorModel::TransformAxis::x, {video});
+        m().setSelection({video});
+        m().seek(0);
+        settle();
+        const double target = m().project().clip(video)->transform->x;
+        Viewer* v = panel->viewer();
+        const QRectF pic = v->picture();
+        drag(v, pic.center(), pic.center() + QPointF(pic.width() / 5, 0));
+        settle();
+        const ClipTransform t = *m().project().clip(video)->transform;
+        QVERIFY(t.xMove);
+        QVERIFY2(std::abs(t.xMove->from - 0.2) < 0.01, qPrintable(QString::number(t.xMove->from)));
+        QCOMPARE(t.x, target);
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].transform.reset(); });
+    }
+
+    void dragMask() {
+        // The mask's right edge widens it from its middle; its ring moves it.
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].mask = ClipMask(); });
+        m().setSelection({video});
+        settle();
+        Viewer* v = panel->viewer();
+        const QRectF pic = v->picture();
+        const QPointF right(pic.left() + pic.width() * 0.8, pic.center().y());
+        drag(v, right, right + QPointF(pic.width() * 0.05, 0));
+        settle();
+        ClipMask mk = *m().project().clip(video)->mask;
+        QVERIFY2(std::abs(mk.width - 0.7) < 0.01, qPrintable(QString::number(mk.width)));
+        QCOMPARE(mk.x, 0.5);
+        drag(v, pic.center(), pic.center() + QPointF(0, pic.height() * 0.1));
+        settle();
+        mk = *m().project().clip(video)->mask;
+        QVERIFY2(std::abs(mk.y - 0.6) < 0.01, qPrintable(QString::number(mk.y)));
+        QVERIFY(!m().project().clip(video)->transform);
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].mask.reset(); });
+    }
+
+    void dragCaptions() {
+        // With captions picked and no clip, the drag moves the captions' shared place.
+        m().mutate([&](Project& p) { p.captions = CaptionTrack(); p.clips[*p.index(video)].captioned = true; });
+        m().setSelection({});
+        m().focusCaptions();
+        settle();
+        Viewer* v = panel->viewer();
+        const QRectF pic = v->picture();
+        drag(v, pic.center(), pic.center() + QPointF(pic.width() / 5, -pic.height() / 10));
+        settle();
+        const CaptionStyle& st = m().project().captions->style;
+        QVERIFY(st.x);
+        QVERIFY2(std::abs(*st.x - 0.7) < 0.01, qPrintable(QString::number(*st.x)));
+        QVERIFY2(std::abs(st.y - 0.68) < 0.01, qPrintable(QString::number(st.y)));
+        m().setSelection({});
+        m().mutate([&](Project& p) { p.removeCaptionTrack(); });
+    }
+
     void typeTime() {
         QWidget* field = nullptr;
         for (auto* w : panel->findChildren<QWidget*>()) if (w->toolTip() == QStringLiteral("Click to type a time")) field = w;

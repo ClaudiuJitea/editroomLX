@@ -53,6 +53,19 @@ private:
     Controller& c_;
     QImage frame_;
     std::optional<std::pair<double, double>> moveStart_;
+    /// Parked on the start of an X/Y move when the drag began: the drag sets where that move starts.
+    std::pair<bool, bool> moveEditStart_{false, false};
+    /// The picked clip's mask, to size, move and turn in the viewer while it's stopped.
+    enum class MaskPart { right, left, bottom, top, centre };
+    std::optional<Clip> maskClip() const;
+    /// Where the clip's picture is placed now (scale, and offset in widget pixels), and points on it in the widget.
+    std::tuple<double, double, double> placed(const Clip& c) const;
+    QPointF maskPoint(const Clip& c, double lx, double ly) const;
+    std::vector<std::pair<MaskPart, QPointF>> maskDots(const Clip& c) const;
+    void drawMask(QPainter& p, const Clip& c) const;
+    void dragMask(const Clip& c, QPointF translation);
+    std::optional<MaskPart> maskDrag_;
+    std::optional<ClipMask> maskStart_;
     QPointF press_;
     bool dragging_ = false;
     bool promptHover_ = false;

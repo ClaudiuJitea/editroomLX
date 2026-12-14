@@ -126,7 +126,7 @@ void Viewer::updatePresenting() {
     QRectF shown = pic;
     if (panel && panel->zoom()) shown = pic.intersected(QRectF(visibleRegion().boundingRect()));
     const bool wanted = allowed && isVisible() && !overlay && !shown.isEmpty() && shown.width() >= 8 && shown.height() >= 8
-                     && !c_.model().project().clips.empty() && !c_.sourcePreview().current();
+                     && !c_.model().project().clips.empty() && !c_.sourcePreview().current() && !maskClip();
     if (wanted && !present_ && c_.engine().presentInstance()) {
         vulkan_ = std::make_unique<QVulkanInstance>();
         vulkan_->setVkInstance(reinterpret_cast<VkInstance>(c_.engine().presentInstance()));
@@ -160,6 +160,10 @@ Viewer::Viewer(Controller& c, QWidget* parent) : QWidget(parent), c_(c) {
     connect(&c_.sourcePreview(), &SourcePreview::changed, this, [this] { updatePresenting(); update(); });
     connect(&c_.model(), &EditorModel::changed, this, [this] { updatePresenting(); update(); });
     connect(&c_.model(), &EditorModel::viewerOnlyChanged, this, [this] { updatePresenting(); update(); });
+    // The mask's handles follow the selection, the playhead (a moving clip) and playback (hidden while playing).
+    connect(&c_.model(), &EditorModel::selectionChanged, this, [this] { updatePresenting(); update(); });
+    connect(&c_.model(), &EditorModel::playingChanged, this, [this] { updatePresenting(); update(); });
+    connect(&c_.model(), &EditorModel::playheadChanged, this, [this] { if (maskClip()) update(); });
 }
 
 QRectF Viewer::picture() const {
@@ -183,6 +187,104 @@ std::optional<Clip> Viewer::target() const {
     std::vector<Clip> visual;
     for (const auto& id : m.selection()) if (const Clip* cl = m.project().clip(id); cl && cl->kind != ClipKind::audio) visual.push_back(*cl);
     return visual.size() == 1 ? std::optional<Clip>(visual.front()) : std::nullopt;
+}
+
+std::optional<Clip> Viewer::maskClip() const {
+    const auto c = target();
+    if (!c || !c->isTransformable() || !c->mask || !c->mask->on) return std::nullopt;
+    if (c_.model().isPlaying() || c_.sourcePreview().current()) return std::nullopt;
+    return c;
+}
+
+std::tuple<double, double, double> Viewer::placed(const Clip& c) const {
+    const QRectF r = picture();
+    if (!c.transform) return {1, 0, 0};
+    const auto t = c.transform->at(c_.model().playhead() - c.start);
+    if (!t) return {1, 0, 0};
+    return {t->scale, t->x * r.width(), t->y * r.height()};
+}
+
+/// A point in the mask's own frame (unturned, from its centre, at the picture's size) where it shows in the viewer.
+QPointF Viewer::maskPoint(const Clip& c, double lx, double ly) const {
+    const QRectF r = picture();
+    const ClipMask& m = *c.mask;
+    const auto [k, dx, dy] = placed(c);
+    const double a = m.rotation * M_PI / 180;
+    const double rx = lx * std::cos(a) - ly * std::sin(a), ry = lx * std::sin(a) + ly * std::cos(a);
+    const QPointF centre(r.left() + r.width() / 2 + (m.x * r.width() - r.width() / 2) * k + dx,
+                         r.top() + r.height() / 2 + (m.y * r.height() - r.height() / 2) * k + dy);
+    return centre + QPointF(rx * k, ry * k);
+}
+
+std::vector<std::pair<Viewer::MaskPart, QPointF>> Viewer::maskDots(const Clip& c) const {
+    const QRectF r = picture();
+    const double hw = c.mask->width * r.width() / 2, hh = c.mask->height * r.height() / 2;
+    return {{MaskPart::right, maskPoint(c, hw, 0)}, {MaskPart::left, maskPoint(c, -hw, 0)},
+            {MaskPart::bottom, maskPoint(c, 0, hh)}, {MaskPart::top, maskPoint(c, 0, -hh)},
+            {MaskPart::centre, maskPoint(c, 0, 0)}};
+}
+
+/// Its outline (solid snapping yellow when a perfect square), a dot on each edge to size it, a ring to move it.
+void Viewer::drawMask(QPainter& p, const Clip& c) const {
+    const QRectF r = picture();
+    const double hw = c.mask->width * r.width() / 2, hh = c.mask->height * r.height() / 2;
+    const bool square = std::abs(hw - hh) < 0.25;
+    QPolygonF corners({maskPoint(c, -hw, -hh), maskPoint(c, hw, -hh), maskPoint(c, hw, hh), maskPoint(c, -hw, hh)});
+    QPen pen(square ? Theme::snap() : QColor(255, 255, 255, 230), square ? 1.5 : 1);
+    if (!square) pen.setDashPattern({4, 3});
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    p.drawPolygon(corners);
+    for (const auto& [part, at] : maskDots(c)) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 90));
+        if (part == MaskPart::centre) {
+            p.drawEllipse(at, 7.5, 7.5);
+            p.setPen(QPen(Qt::white, 2));
+            p.setBrush(Qt::NoBrush);
+            p.drawEllipse(at, 5.5, 5.5);
+        } else {
+            p.drawRoundedRect(QRectF(at.x() - 5.5, at.y() - 5.5, 11, 11), 3, 3);
+            p.setBrush(square ? Theme::snap() : QColor(Qt::white));
+            p.drawRoundedRect(QRectF(at.x() - 4.5, at.y() - 4.5, 9, 9), 2, 2);
+        }
+    }
+}
+
+void Viewer::dragMask(const Clip& c, QPointF d) {
+    if (!maskStart_ || !maskDrag_) return;
+    const QRectF r = picture();
+    const double w = r.width(), h = r.height();
+    const ClipMask s = *maskStart_;
+    const double k = std::get<0>(placed(c));
+    const MaskPart part = *maskDrag_;
+    ClipMask n = s;
+    if (part == MaskPart::centre) {
+        n.x = s.x + d.x() / k / w;
+        n.y = s.y + d.y() / k / h;
+    } else {
+        // The drag in the mask's own (unturned) frame; both edges move, from its middle.
+        const double a = s.rotation * M_PI / 180;
+        const double lx = (d.x() * std::cos(a) + d.y() * std::sin(a)) / k;
+        const double ly = (-d.x() * std::sin(a) + d.y() * std::cos(a)) / k;
+        const double dx = part == MaskPart::right ? 1 : part == MaskPart::left ? -1 : 0;
+        const double dy = part == MaskPart::bottom ? 1 : part == MaskPart::top ? -1 : 0;
+        // Within 6 points on screen of a square, it's a square (so 100% corners makes a circle).
+        if (dx != 0) {
+            double nw = std::clamp(s.width + 2 * lx * dx / w, 0.02, 2.0);
+            const double sq = s.height * h / w;
+            if (std::abs(nw - sq) * w * k < 6) nw = sq;
+            n.width = nw;
+        }
+        if (dy != 0) {
+            double nh = std::clamp(s.height + 2 * ly * dy / h, 0.02, 2.0);
+            const double sq = s.width * w / h;
+            if (std::abs(nh - sq) * h * k < 6) nh = sq;
+            n.height = nh;
+        }
+    }
+    const Uuid id = c.id;
+    c_.model().live([&](Project& p) { if (auto i = p.index(id); i && p.clips[*i].mask) p.clips[*i].mask = n; }, false);
 }
 
 QRectF Viewer::promptRect() const {
@@ -295,11 +397,28 @@ void Viewer::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
     // Nothing on the timeline yet: say how to start, and take a click as "import".
     if (proj.clips.empty() && !s) drawEmptyPrompt(p, r);
+    if (const auto mc = maskClip()) {
+        p.save();
+        p.setClipRect(r.adjusted(-12, -12, 12, 12));
+        drawMask(p, *mc);
+        p.restore();
+    }
 }
 
 void Viewer::mousePressEvent(QMouseEvent* e) {
     press_ = e->position();
     dragging_ = false;
+    maskDrag_.reset();
+    maskStart_.reset();
+    // A mask's handle, before the picture under it.
+    if (const auto mc = maskClip(); mc && e->button() == Qt::LeftButton) {
+        for (const auto& [part, at] : maskDots(*mc))
+            if (std::abs(e->position().x() - at.x()) <= 11 && std::abs(e->position().y() - at.y()) <= 11) {
+                maskDrag_ = part;
+                maskStart_ = *mc->mask;
+                break;
+            }
+    }
 }
 
 void Viewer::mouseMoveEvent(QMouseEvent* e) {
@@ -311,11 +430,28 @@ void Viewer::mouseMoveEvent(QMouseEvent* e) {
     }
     if (!dragging_ && (e->position() - press_).manhattanLength() < 2) return;
     dragging_ = true;
+    if (maskDrag_) {
+        if (auto mc = target()) dragMask(*mc, e->position() - press_);
+        return;
+    }
     auto c = target();
-    if (!c) return;
     const QRectF pic = picture();
     const double w = pic.width(), h = pic.height();
     const QPointF tr = e->position() - press_;
+    // Picked captions: all of them move together, as they share one place.
+    if (!c && (m.captionsFocused() || !m.captionSelection().empty()) && m.project().captions) {
+        const CaptionStyle& style = m.project().captions->style;
+        if (!moveStart_) moveStart_ = std::make_pair(style.across(), style.y);
+        const double width = m.project().width, height = m.project().height;
+        const double nx = std::round(std::clamp(moveStart_->first + tr.x() / w, 0.0, 1.0) * width) / width;
+        const double ny = std::round(std::clamp(moveStart_->second + tr.y() / h, 0.1, 0.95) * height) / height;
+        m.setCaptionStyle([&](CaptionStyle& cs) {
+            cs.x = std::abs(nx - CaptionStyle::restingAcross(cs.alignment())) * width < 0.5 ? std::nullopt : std::optional<double>(nx);
+            cs.y = ny;
+        }, true);
+        return;
+    }
+    if (!c) return;
     if (c->kind == ClipKind::text) {
         if (!moveStart_) moveStart_ = std::make_pair(c->text.x, c->text.y);
         const double nx = std::clamp(moveStart_->first + tr.x() / w, 0.0, 1.0);
@@ -324,9 +460,22 @@ void Viewer::mouseMoveEvent(QMouseEvent* e) {
         m.live([&](Project& p) { if (auto i = p.index(id)) { p.clips[*i].text.x = nx; p.clips[*i].text.y = ny; } }, false);
     } else if (c->isTransformable()) {
         const ClipTransform tf = c->transform.value_or(ClipTransform());
-        // A zooming clip: framed on the picture all the way in.
-        if (!moveStart_ && tf.zoom) m.showZoomed(c->id);
-        if (!moveStart_) moveStart_ = tf.zoomedOffset();
+        if (!moveStart_) {
+            const double u = m.playhead() - c->start;
+            auto parked = [&](const std::optional<AxisMove>& mv) {
+                return mv && u >= -1e-3 && u <= c->duration + 1e-3 && mv->amount(u) <= 0.001;
+            };
+            moveEditStart_ = {parked(tf.xMove), parked(tf.yMove)};
+            // Parked on the start of an X/Y move, the drag sets where it starts; otherwise it's shown at the zoomed
+            // (or target) framing and sets that.
+            if (!moveEditStart_.first && !moveEditStart_.second) {
+                if (tf.zoom) m.showZoomed(c->id);
+                else if (tf.xMove) m.showAxisTarget(c->id, EditorModel::TransformAxis::x);
+                else if (tf.yMove) m.showAxisTarget(c->id, EditorModel::TransformAxis::y);
+            }
+            const auto zo = tf.zoomedOffset();
+            moveStart_ = std::make_pair(moveEditStart_.first ? tf.xMove->from : zo.first, moveEditStart_.second ? tf.yMove->from : zo.second);
+        }
         double nx = moveStart_->first + tr.x() / w;
         double ny = moveStart_->second + tr.y() / h;
         // Snap back to centre within a few points.
@@ -344,8 +493,9 @@ void Viewer::mouseMoveEvent(QMouseEvent* e) {
             auto i = p.index(id);
             if (!i) return;
             ClipTransform t = p.clips[*i].transform.value_or(ClipTransform());
-            t.x = std::round(nx * width) / width;
-            t.y = std::round(ny * height) / height;
+            const double rx = std::round(nx * width) / width, ry = std::round(ny * height) / height;
+            if (moveEditStart_.first && t.xMove) t.xMove->from = rx; else t.x = rx;
+            if (moveEditStart_.second && t.yMove) t.yMove->from = ry; else t.y = ry;
             if (t.isIdentity()) p.clips[*i].transform.reset(); else p.clips[*i].transform = t;
         }, false);
     }
@@ -353,8 +503,11 @@ void Viewer::mouseMoveEvent(QMouseEvent* e) {
 
 void Viewer::mouseReleaseEvent(QMouseEvent* e) {
     EditorModel& m = c_.model();
+    maskDrag_.reset();
+    maskStart_.reset();
     if (dragging_) {
         moveStart_.reset();
+        moveEditStart_ = {false, false};
         m.commitLive();
     } else if (m.project().clips.empty() && m.project().assets.empty() && promptRect().contains(e->position())) {
         c_.showImportPanel();
