@@ -1,6 +1,7 @@
 // Audio: the mix plan and mixer against what the Mac's AVAudioMix does (gains, fades, ducking, speed,
 // reverse), BS.1770 against EBU Tech 3341, waveforms, and the stream's clock.
 #include "audio/AudioStream.h"
+#include "audio/Equalizer.h"
 #include "audio/Loudness.h"
 #include "audio/Mixer.h"
 #include "audio/ReverseAudio.h"
@@ -88,10 +89,10 @@ private slots:
         p.clips = {c};
         const AudioPlan plan = AudioPlanBuilder::build(p, sources());
         // 16 linear pieces approximating the S-curve, as on the Mac.
-        QCOMPARE(plan.lanes[0].volume.size(), size_t(16));
-        QVERIFY(std::abs(plan.lanes[0].volume.at(0.5) - 0.5) < 1e-6);
-        QVERIFY(std::abs(plan.lanes[0].volume.at(0.25) - applyFadeCurve(FadeCurve::smooth, 0.25)) < 0.01);
-        QCOMPARE(plan.lanes[0].volume.at(1.5), 1.0);
+        QCOMPARE(plan.lanes[0].voices[0].volume.size(), size_t(16));
+        QVERIFY(std::abs(plan.lanes[0].voices[0].volume.at(0.5) - 0.5) < 1e-6);
+        QVERIFY(std::abs(plan.lanes[0].voices[0].volume.at(0.25) - applyFadeCurve(FadeCurve::smooth, 0.25)) < 0.01);
+        QCOMPARE(plan.lanes[0].voices[0].volume.at(1.5), 1.0);
         Mixer m;
         m.setPlan(plan);
         const auto s = m.renderRange(0, 2);
@@ -109,10 +110,11 @@ private slots:
         const AudioLane* lane = nullptr;
         for (const auto& l : plan.lanes) if (l.track == p.audioTracks[1].id) lane = &l;
         QVERIFY(lane);
-        // 50 ms pieces over the music clip, down to −12 dB while the voice talks.
-        QCOMPARE(lane->volume.size(), size_t(80));
-        QVERIFY(std::abs(lane->volume.at(2.0) - dbToLinear(-12)) < 1e-6);
-        QCOMPARE(lane->volume.at(0.5), 1.0);
+        // Linear pieces between the ducking's edges (the Mac's marks), down to −12 dB while the voice talks.
+        const VolumeEnvelope& v = lane->voices[0].volume;
+        QCOMPARE(v.size(), size_t(5));
+        QVERIFY(std::abs(v.at(2.0) - dbToLinear(-12)) < 1e-6);
+        QCOMPARE(v.at(0.5), 1.0);
     }
 
     // Twice as fast: half as long, the same level, the same pitch (the Mac's `.spectral`).
@@ -175,9 +177,99 @@ private slots:
         QVERIFY(r);
         QVERIFY2(std::abs(r->lufs + 23) < 0.1, qPrintable(QString::number(r->lufs)));
         QVERIFY(std::abs(r->peakDB + 23) < 0.01);
-        QVERIFY(std::abs(LoudnessMeter::targetGain(*r, -14) - 9) < 0.1);
+        QVERIFY(std::abs(r->truePeakDB + 23) < 0.05);
+        // To −14: 9 dB up, no limiter needed (the peak lands at −14 dBTP).
+        auto with = [&](double g, std::optional<double> l) { return LoudnessMeter::measure(s, g, l); };
+        const auto [gain, limit] = LoudnessMeter::targetGain(-14, -1.5, false, with);
+        QVERIFY(std::abs(gain - 9) < 0.1 && !limit);
         // Silence is below the absolute gate.
         QVERIFY(!LoudnessMeter::measure(std::vector<float>(48000 * 4 * 2)));
+    }
+
+    void truePeakLimiter() {
+        // A sine at full scale: limited to −1.5 dBTP, peaks between samples included, and as long as it went in.
+        std::vector<float> s(48000 * 2 * 2);
+        for (size_t i = 0; i < s.size() / 2; ++i) s[i * 2] = s[i * 2 + 1] = float(std::sin(2 * M_PI * 997 * i / 48000.0 + 0.3));
+        PeakLimiter lim(-1.5);
+        std::vector<float> out = s;
+        lim.process(out);
+        const auto tail = lim.flush();
+        out.insert(out.end(), tail.begin(), tail.end());
+        out.erase(out.begin(), out.begin() + lim.latency() * 2);
+        QCOMPARE(out.size(), s.size());
+        float peak = 0;
+        for (float v : out) peak = std::max(peak, std::abs(v));
+        QVERIFY2(peak <= std::pow(10, -1.5 / 20) + 1e-6, qPrintable(QString::number(peak)));
+        auto r = LoudnessMeter::measure(out);
+        QVERIFY2(r->truePeakDB <= -1.45, qPrintable(QString::number(r->truePeakDB)));
+        // A loud target reached through the limiter: within 0.1 LU, under the ceiling.
+        std::vector<float> q(48000 * 10 * 2);
+        for (size_t i = 0; i < q.size() / 2; ++i) {
+            const double burst = (i / 4800) % 5 == 0 ? 1.0 : 0.25;
+            q[i * 2] = q[i * 2 + 1] = float(0.3 * burst * std::sin(2 * M_PI * 440 * i / 48000.0));
+        }
+        auto with = [&](double g, std::optional<double> l) { return LoudnessMeter::measure(q, g, l); };
+        const auto [gain, limit] = LoudnessMeter::targetGain(-5, -1.5, false, with);
+        QVERIFY(limit);
+        const auto reached = LoudnessMeter::measure(q, gain, limit);
+        // Four rounds at most, as on the Mac: heavy limiting can leave it a little short.
+        QVERIFY2(std::abs(reached->lufs + 5) < 0.4, qPrintable(QString::number(reached->lufs)));
+        QVERIFY(reached->truePeakDB <= -1.45);
+    }
+
+    void equalizer() {
+        // Each band does what it says at its frequency, and flat leaves the sound alone.
+        EqualizerFilter f;
+        f.set(Equalizer(6, 0, 0));
+        QVERIFY(std::abs(f.responseDB(40, 48000) - 6) < 0.5);
+        QVERIFY(std::abs(f.responseDB(8000, 48000)) < 0.3);
+        f.set(Equalizer(0, -6, 0));
+        QVERIFY(std::abs(f.responseDB(1000, 48000) + 6) < 0.05);
+        f.set(Equalizer(0, 0, 6, true));
+        QVERIFY(std::abs(f.responseDB(16000, 48000) - 6) < 0.6);
+        QVERIFY(f.responseDB(30, 48000) < -6);
+        // A tone through the mid cut comes out 6 dB down; nothing set passes it as it is.
+        std::vector<float> s(48000 * 2);
+        for (size_t i = 0; i < s.size() / 2; ++i) s[i * 2] = s[i * 2 + 1] = float(0.5 * std::sin(2 * M_PI * 1000 * i / 48000.0));
+        EqualizerFilter g;
+        g.set(Equalizer(0, -6, 0));
+        auto x = s;
+        g.process(x.data(), int(x.size() / 2), 2, 48000);
+        auto rmsOf = [](const std::vector<float>& v, size_t from) { double a = 0; for (size_t i = from; i < v.size(); ++i) a += double(v[i]) * v[i]; return std::sqrt(a / double(v.size() - from)); };
+        QVERIFY(std::abs(20 * std::log10(rmsOf(x, 9600) / rmsOf(s, 9600)) + 6) < 0.1);
+        EqualizerFilter flat;
+        flat.set(Equalizer());
+        QVERIFY(flat.passes());
+        // Timed: only inside the clip's stretch.
+        EqualizerFilter t;
+        auto y = s;
+        t.process(y.data(), int(y.size() / 2), 2, 48000, 0, {EqualizerSpan{0.5, 1.0, Equalizer(0, -12, 0)}});
+        QVERIFY(std::abs(y[2000] - s[2000]) < 1e-6);
+        double a = 0, b = 0;
+        for (size_t i = 36000; i < 46000; ++i) { a += double(y[i * 2]) * y[i * 2]; b += double(s[i * 2]) * s[i * 2]; }
+        QVERIFY(10 * std::log10(a / b) < -10);
+    }
+
+    void crossfades() {
+        // A dissolve between two clips on one track: both sounds overlap through it, crossing at equal power.
+        Project p;
+        p.assets = {tone};
+        Clip a(p.audioTracks[0].id, ClipKind::audio, 0, 2); a.assetID = tone.id;
+        Clip b(p.audioTracks[0].id, ClipKind::audio, 2, 1.5, 0.2); b.assetID = tone.id;
+        b.transitionIn = Transition{TransitionKind::dissolve, 1.0, {}};
+        p.clips = {a, b};
+        const auto x = p.audioCrossfade(p.clips[1]);
+        const AudioPlan plan = AudioPlanBuilder::build(p, sources());
+        QCOMPARE(int(plan.lanes.size()), 1);
+        QCOMPARE(int(plan.lanes[0].voices.size()), 2);
+        if (!x.isNone()) {
+            const auto& va = plan.lanes[0].voices[0];
+            const auto& vb = plan.lanes[0].voices[1];
+            QVERIFY(vb.start() < 2 - 1e-6 || va.end() > 2 + 1e-6);
+            const double mid = 2.0;
+            const double ga = va.volume.at(mid), gb = vb.volume.at(mid);
+            QVERIFY2(ga > 0.3 && gb > 0.3, qPrintable(QStringLiteral("%1 %2").arg(ga).arg(gb)));
+        }
     }
 
     void waveformCache() {

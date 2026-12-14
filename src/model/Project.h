@@ -294,6 +294,8 @@ struct Project {
     bool usesEqualizer() const;
     /// The equalizers that change the sound, by audio track, in timeline order.
     std::map<Uuid, std::vector<EqualizerSpan>> equalizerSpans() const;
+    /// Each audio track's level as the player applies it: its gain, or 0 when it isn't heard (muted, or another soloed).
+    std::map<Uuid, double> trackLevels() const;
     std::optional<size_t> index(const Uuid& id) const;
     const std::vector<Track>& tracks(TrackKind kind) const { return kind == TrackKind::video ? videoTracks : audioTracks; }
     std::optional<size_t> trackIndex(const Uuid& id, TrackKind kind) const;

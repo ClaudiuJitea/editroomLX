@@ -18,7 +18,8 @@ public:
     QString deviceName() const;
 
     void setPlan(const AudioPlan& plan);
-    void setAudible(const std::map<Uuid, bool>& audible);
+    /// Each track's level: its gain, or 0 when muted or another is soloed (heard at once).
+    void setTrackLevels(const std::map<Uuid, double>& levels);
     void setLoop(std::optional<std::pair<double, double>> span);
     void play(double from);
     void pause();

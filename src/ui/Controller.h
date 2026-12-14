@@ -94,7 +94,7 @@ public:
     /// Downloads the speech model with its progress showing (Settings, or the offer).
     void downloadSpeechModel();
     void setLoopSpan(std::optional<Range> span) override;
-    void setAudible(const std::map<Uuid, bool>& audible) override;
+    void setTrackLevels(const std::map<Uuid, double>& levels) override;
     std::optional<Transcript> transcript(const Uuid& asset) const override;
     void prepareReversedAudio(const Uuid& asset) override;
     void scrubSound(double t) override;

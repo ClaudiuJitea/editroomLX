@@ -700,6 +700,12 @@ bool Project::usesEqualizer() const {
     return std::any_of(clips.begin(), clips.end(), [](const Clip& c) { return c.kind == ClipKind::audio && c.eq && c.eq->active(); });
 }
 
+std::map<Uuid, double> Project::trackLevels() const {
+    std::map<Uuid, double> out;
+    for (const auto& t : audioTracks) out[t.id] = isAudible(t) ? dbToLinear(t.gainDB) : 0.0;
+    return out;
+}
+
 std::map<Uuid, std::vector<EqualizerSpan>> Project::equalizerSpans() const {
     std::map<Uuid, std::vector<EqualizerSpan>> out;
     for (const auto& c : clips)

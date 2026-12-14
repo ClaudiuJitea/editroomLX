@@ -447,10 +447,8 @@ void EditorModel::didChange() {
         captionSelection_ = valid;
     }
     if (!project_.captions) captionsFocused_ = false;
-    // Muting and soloing are heard at once, not after the rebuild.
-    std::map<Uuid, bool> audible;
-    for (const auto& t : project_.audioTracks) audible[t.id] = project_.isAudible(t);
-    host_->setAudible(audible);
+    // Muting, soloing and track gain are heard at once, not after the rebuild.
+    host_->setTrackLevels(project_.trackLevels());
     // A track locked (by its lock, undo or an AI app): its clips are let go of, so nothing on it can be changed from
     // the inspector either. Clips on locked tracks can't be picked in the first place.
     IdSet valid;

@@ -40,7 +40,7 @@ public:
     double duration() const { return duration_; }
     bool isEmpty() const { return duration_ <= 0; }
     void setLoopSpan(std::optional<Range> span);
-    void setAudible(const std::map<Uuid, bool>& audible);
+    void setTrackLevels(const std::map<Uuid, double>& levels);
     /// The time of the frame showing now.
     double shownTime() const { return shownTime_; }
     QString rendererName() const;

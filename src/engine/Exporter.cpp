@@ -1,6 +1,7 @@
 #include "Exporter.h"
 #include "MediaWriter.h"
 #include "audio/Loudness.h"
+#include "audio/Equalizer.h"
 #include "audio/Mixer.h"
 #include "rendering/CpuRenderer.h"
 #include <QFileInfo>
@@ -24,20 +25,36 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
 
     // Sound (reversed clips' sound made first, waveforms read for ducking).
     AudioPlan audio;
+    // A loudness target's gain, put on the samples as they're written, and the true-peak limiter's ceiling.
+    double audioGainDB = 0;
+    std::optional<double> limitDB;
     if (wantsAudio) {
         audio = AudioPlanBuilder::build(project, sound.sources(true));
+        bool equalized = false;
+        for (const auto& l : audio.lanes) equalized = equalized || !l.equalizer.empty();
+        const double ceiling = LoudnessMeter::ceiling(wav);
+        // An equalizer can lift peaks past full, so sound that goes through one always goes through the limiter too.
+        if (equalized) limitDB = ceiling;
         if (settings.loudness && !audio.isEmpty()) {
-            // Measure the mix first, then export with every track turned by the same amount, kept 1 dB
-            // under full scale so the result can't clip.
-            Mixer meter;
-            meter.setPlan(audio);
-            const auto mix = meter.renderRange(0, project.duration());
+            // As Premiere does: every track turned by the same amount to reach the target, and where that takes peaks
+            // over the ceiling, a true-peak limiter on the way out keeps them under it. The mix is read a stretch at a
+            // time (never all at once), each round from the start.
+            const double total = project.duration();
+            auto measureWith = [&](double gainDB, std::optional<double> limit) -> std::optional<LoudnessMeter::Result> {
+                Mixer meter;
+                meter.setPlan(audio);
+                LoudnessMeter::Meter m(gainDB, limit);
+                for (double t = 0; t < total; t += 10) {
+                    if (cancel) return std::nullopt;
+                    const auto mix = meter.renderRange(t, std::min(total, t + 10));
+                    m.push(mix.data(), mix.size() / 2);
+                }
+                return m.finish();
+            };
+            const auto [g, l] = LoudnessMeter::targetGain(*settings.loudness, ceiling, equalized, measureWith);
             if (cancel) { res.cancelled = true; return res; }
-            if (auto r = LoudnessMeter::measure(mix)) {
-                const double gain = LoudnessMeter::targetGain(*r, *settings.loudness);
-                for (auto& t : project.audioTracks) t.gainDB += gain;
-                audio = AudioPlanBuilder::build(project, sound.sources(true));
-            }
+            audioGainDB = g;
+            limitDB = l;
         }
     }
     if (wav && audio.isEmpty()) { res.error = QStringLiteral("There's no audio on the timeline."); return res; }
@@ -90,16 +107,40 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
     auto provider = media.provider(std::max(limit, std::max(plan ? plan->canvasW : 0, plan ? plan->canvasH : 0)), true);
     long long audioFrames = 0;
     const long long totalAudio = (long long)std::llround(duration * 48000);
+    const float audioGain = float(std::pow(10.0, audioGainDB / 20));
+    std::optional<PeakLimiter> limiter;
+    if (limitDB) limiter.emplace(*limitDB);
+    // Frames through the limiter, and frames handed to the writer: the first `latency` out are it filling up.
+    long long limitedFrames = 0, emitted = 0;
     auto writeAudioUntil = [&](double t) {
         const long long until = std::min(totalAudio, (long long)std::llround(t * 48000));
         while (audioFrames < until && !audio.isEmpty()) {
             const int n = int(std::min<long long>(4800, until - audioFrames));
             std::vector<float> buf;
             mixer.render(double(audioFrames) / 48000, n, buf);
-            if (!writer->writeAudio(buf.data(), n)) return false;
             audioFrames += n;
+            if (audioGain != 1) for (float& v : buf) v *= audioGain;
+            if (!limiter) {
+                if (!writer->writeAudio(buf.data(), n)) return false;
+                emitted += n;
+                continue;
+            }
+            limiter->process(buf.data(), size_t(n));
+            const long long skip = std::max<long long>(0, limiter->latency() - limitedFrames);
+            limitedFrames += n;
+            if (skip >= n) continue;
+            if (!writer->writeAudio(buf.data() + skip * 2, int(n - skip))) return false;
+            emitted += n - skip;
         }
         return true;
+    };
+    // The limiter's last frames: as many come out as went in.
+    auto writeLimiterTail = [&]() {
+        if (!limiter || limitedFrames == 0) return true;
+        const auto rest = limiter->flush();
+        const long long owed = std::min<long long>((long long)rest.size() / 2, std::max<long long>(0, limitedFrames - emitted));
+        if (owed <= 0) return true;
+        return writer->writeAudio(rest.data() + rest.size() - size_t(owed) * 2, int(owed));
     };
     // The next frame is described (its pictures decoded) while this one renders and encodes.
     auto describe = [&](long long k) { return describeFrame(*plan, double(k) * frameSeconds, provider); };
@@ -135,6 +176,7 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
         if (!writeAudioUntil(double(audioFrames + 48000) / 48000)) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
         if (wav && progress) progress(double(audioFrames) / std::max<long long>(1, totalAudio));
     }
+    if (!writeLimiterTail()) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
     if (!writer->finish()) { res.error = QStringLiteral("Couldn't finish the file."); return res; }
     if (progress) progress(1);
     res.ok = true;

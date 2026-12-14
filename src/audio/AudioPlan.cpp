@@ -183,28 +183,41 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
     plan.duration = project.duration();
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](double v) { uint64_t b; std::memcpy(&b, &v, 8); h ^= b; h *= 1099511628211ull; };
+    const bool hasTransitions = std::any_of(project.clips.begin(), project.clips.end(), [](const Clip& c) { return c.transitionIn.has_value(); });
+    const auto equalizers = project.equalizerSpans();
     for (const auto& track : project.audioTracks) {
         const bool audible = keepAllTracks || project.isAudible(track);
         if (!audible) continue;
         AudioLane lane;
         lane.track = track.id;
-        const double trackGain = dbToLinear(track.gainDB);
+        if (auto it = equalizers.find(track.id); it != equalizers.end()) lane.equalizer = it->second;
+        for (const auto& e : lane.equalizer) { mix(e.start); mix(e.end); mix(e.eq.bass); mix(e.eq.mid); mix(e.eq.treble); mix(e.eq.cutRumble ? 1 : 0); }
+        // The player turns the track up or down itself, live.
+        const double trackGain = keepAllTracks ? 1.0 : dbToLinear(track.gainDB);
         // Ducking under another track: the level follows that track's sound.
-        std::optional<std::vector<std::pair<double, double>>> duckSpans;
+        std::vector<std::pair<double, double>> spans;
         if (track.duckUnder) {
             const Track* v = project.track(*track.duckUnder);
-            if (v && project.isAudible(*v)) duckSpans = AudioLevels::activity(*track.duckUnder, project, media);
+            if (v && project.isAudible(*v)) spans = AudioLevels::activity(*track.duckUnder, project, media);
         }
         const double duckLow = dbToLinear(track.duckDB);
         std::vector<Clip> clips;
         for (const auto& c : project.clips) if (c.trackID == track.id && c.kind == ClipKind::audio) clips.push_back(c);
         std::stable_sort(clips.begin(), clips.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
-        double cursor = 0;
         for (Clip clip : clips) {
             const auto range = clip.speedRange();
             if (!(range.second <= 32) || !(range.first >= 1.0 / 32) || !clip.assetID || !media.sound) continue;
             auto snd = media.sound(*clip.assetID);
             if (!snd) continue;
+            // A transition's crossfade: the sound starts early and runs on, fading against its neighbour's.
+            const AudioCrossfade x = hasTransitions ? project.audioCrossfade(clip) : AudioCrossfade();
+            const Clip edges = clip;
+            if (x.leadIn > 0 || x.tailOut > 0) {
+                clip.start -= x.leadIn;
+                clip.sourceStart = edges.sourceTime(clip.start);
+                clip.duration += x.leadIn + x.tailOut;
+            }
+            mix(x.leadIn); mix(x.tailOut);
             AudioVoice voice;
             voice.clip = clip.id;
             voice.asset = *clip.assetID;
@@ -224,31 +237,56 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
                 re = r->second;
                 mix(-2);
             }
+            double cursor = 0;
             if (!insert(clip, rs, re, voice, cursor)) continue;
             for (const auto& p : voice.pieces) { mix(p.t0); mix(p.t1); mix(p.s0); mix(p.s1); }
             const double gain = float(trackGain * dbToLinear(clip.gainDB));
-            if (duckSpans && !duckSpans->empty()) {
-                // Fades and ducking together, as short linear pieces every 50ms.
-                const double step = 0.05;
-                double t0 = clip.start;
-                auto level = [&](double t) { return float(gain * clip.fadeGain(t) * AudioLevels::duckGain(t, *duckSpans, duckLow)); };
-                while (t0 < clip.end() - 1e-6) {
-                    const double t1 = std::min(clip.end(), t0 + step);
-                    lane.volume.ramp(time(t0), time(t1), level(t0), level(t1));
-                    t0 = t1;
+            if (!spans.empty() || !x.isNone()) {
+                // Fades, crossfades and ducking together, as linear pieces between marks: the clip's ends, its fades
+                // (each 50 ms, or whole when linear), a crossfade's every 1/60 s, and each duck's edges.
+                std::vector<double> marks{clip.start, clip.end()};
+                auto addSteps = [&](double a, double b, double step) {
+                    const double lo = std::max(clip.start, a), hi = std::min(clip.end(), b);
+                    if (!(hi > lo + 1e-4)) return;
+                    for (double t = lo; t < hi - 1e-4; t += step) marks.push_back(t);
+                    marks.push_back(hi);
+                };
+                if (edges.fadeIn > 0) addSteps(edges.start, edges.start + edges.fadeIn, edges.inCurve() == FadeCurve::linear ? edges.fadeIn : 0.05);
+                if (edges.fadeOut > 0) addSteps(edges.end() - edges.fadeOut, edges.end(), edges.outCurve() == FadeCurve::linear ? edges.fadeOut : 0.05);
+                if (x.fadeIn) addSteps(x.fadeIn->start, x.fadeIn->end, 1.0 / 60);
+                if (x.fadeOut) addSteps(x.fadeOut->start, x.fadeOut->end, 1.0 / 60);
+                std::vector<std::pair<double, double>> relevant;
+                for (const auto& sp : spans)
+                    if (sp.second + 0.5 > clip.start && sp.first - 0.15 < clip.end()) relevant.push_back(sp);
+                for (const auto& sp : relevant)
+                    for (double pt : {sp.first - 0.15, sp.first, sp.second, sp.second + 0.5})
+                        if (pt > clip.start && pt < clip.end()) marks.push_back(pt);
+                std::sort(marks.begin(), marks.end());
+                std::vector<double> pts;
+                for (double m : marks) if (pts.empty() || m - pts.back() >= 1e-4) pts.push_back(m);
+                if (!pts.empty() && clip.end() - pts.back() < 1e-4) pts.back() = clip.end(); else if (pts.empty() || pts.back() != clip.end()) pts.push_back(clip.end());
+                auto level = [&](double t) {
+                    const double own = edges.fadeGain(std::min(std::max(t, edges.start), edges.end()));
+                    const double duck = relevant.empty() ? 1.0 : AudioLevels::duckGain(t, relevant, duckLow);
+                    return float(gain * own * x.gain(t) * duck);
+                };
+                for (size_t i = 0; i + 1 < pts.size(); ++i) {
+                    const double r0 = time(pts[i]), r1 = time(pts[i + 1]);
+                    if (!(r1 > r0)) continue;
+                    voice.volume.ramp(r0, r1, level(pts[i]), level(pts[i + 1]));
                 }
             } else {
                 const double start = time(clip.start), end = time(clip.end());
                 const double fi = std::min(time(clip.fadeIn), end - start);
                 const double fo = std::min(time(clip.fadeOut), end - start - fi);
-                if (fi > 0) fadeRamp(lane.volume, start, fi, gain, clip.inCurve(), true);
-                else lane.volume.set(start, gain);
-                if (fo > 0) fadeRamp(lane.volume, end - fo, fo, gain, clip.outCurve(), false);
+                if (fi > 0) fadeRamp(voice.volume, start, fi, gain, clip.inCurve(), true);
+                else voice.volume.set(start, gain);
+                if (fo > 0) fadeRamp(voice.volume, end - fo, fo, gain, clip.outCurve(), false);
             }
+            voice.volume.finish();
             lane.voices.push_back(std::move(voice));
         }
         if (lane.voices.empty()) continue;
-        lane.volume.finish();
         plan.lanes.push_back(std::move(lane));
     }
     plan.signature = h;

@@ -246,8 +246,8 @@ private slots:
         const auto samples = dec->readRange(0, 3);
         auto r = LoudnessMeter::measure(samples);
         QVERIFY(r);
-        // The tone peaks at −18 dBFS: −14 LUFS would need more than −1 dBFS of peak, so the peak limit wins.
-        QVERIFY2(std::abs(r->peakDB + 1) < 0.1 || std::abs(r->lufs + 14) < 0.3, qPrintable(QString("%1 LUFS, %2 dB").arg(r->lufs).arg(r->peakDB)));
+        // The target is reached in full (a true-peak limiter keeps the peaks under −1.1 dBTP for WAV).
+        QVERIFY2(std::abs(r->lufs + 14) < 0.5 && r->truePeakDB < -1.0, qPrintable(QString("%1 LUFS, %2 dBTP").arg(r->lufs).arg(r->truePeakDB)));
     }
 
     void cancelled() {

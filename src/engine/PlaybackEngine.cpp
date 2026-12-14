@@ -120,9 +120,7 @@ void PlaybackEngine::rebuild(const Project& project, double playhead) {
     auto plan = CompositionBuilder::build(project, media_, o);
     const AudioPlan audio = AudioPlanBuilder::build(project, sound_.sources(false), true);
     audio_.setPlan(audio);
-    std::map<Uuid, bool> audible;
-    for (const auto& t : project.audioTracks) audible[t.id] = project.isAudible(t);
-    audio_.setAudible(audible);
+    audio_.setTrackLevels(project.trackLevels());
     {
         std::lock_guard g(lock_);
         plan_ = plan ? std::make_shared<const RenderPlan>(std::move(*plan)) : nullptr;
@@ -197,7 +195,7 @@ void PlaybackEngine::setLoopSpan(std::optional<Range> span) {
     loop_ = span;
 }
 
-void PlaybackEngine::setAudible(const std::map<Uuid, bool>& audible) { audio_.setAudible(audible); }
+void PlaybackEngine::setTrackLevels(const std::map<Uuid, double>& levels) { audio_.setTrackLevels(levels); }
 
 void PlaybackEngine::renderLoop() {
     std::unique_lock g(lock_);

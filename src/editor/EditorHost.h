@@ -22,7 +22,8 @@ public:
     virtual bool showScrubFrame(double /*t*/) { return false; }
     virtual void endScrubFrames() {}
     virtual void setLoopSpan(std::optional<Range>) {}
-    virtual void setAudible(const std::map<Uuid, bool>&) {}
+    /// Each audio track's level (its gain; 0 when muted or another is soloed), heard at once.
+    virtual void setTrackLevels(const std::map<Uuid, double>&) {}
     virtual void scrubSound(double /*t*/) {}
     /// Audio scrubbing turned on or off: the scrub mix is made (or let go) ahead of the first scrub.
     virtual void audioScrubChanged(bool /*on*/) {}

@@ -38,6 +38,9 @@ struct AudioVoice {
     QString path;
     bool reversed = false;
     std::vector<AudioPiece> pieces;
+    /// Its level over time: gain, fades, a transition's crossfade and ducking (each clip its own, so clips crossing
+    /// in a transition can overlap on one track, as the Mac's extra composition tracks let them).
+    VolumeEnvelope volume;
     double start() const { return pieces.empty() ? 0 : pieces.front().t0; }
     double end() const { return pieces.empty() ? 0 : pieces.back().t1; }
 };
@@ -45,7 +48,8 @@ struct AudioVoice {
 struct AudioLane {
     Uuid track;
     std::vector<AudioVoice> voices;
-    VolumeEnvelope volume;
+    /// The track's equalizers, in timeline order (empty: none changes the sound).
+    std::vector<EqualizerSpan> equalizer;
 };
 
 struct AudioPlan {
@@ -79,8 +83,8 @@ std::optional<double> peakDB(const Clip& c, const std::vector<float>& peaks, dou
 namespace AudioPlanBuilder {
 /// The composition's time grid (CompositionBuilder.timescale): times are rounded to 1/60000 s.
 double quantize(double seconds);
-/// `keepAllTracks` (the player): muted and unsoloed tracks keep their lane at their own level; the
-/// player silences them itself, at once.
+/// `keepAllTracks` (the player): every track keeps its lane, without its track gain; the player applies the
+/// track's gain, mute and solo itself, at once.
 AudioPlan build(const Project& project, const AudioSources& media, bool keepAllTracks = false);
 }
 

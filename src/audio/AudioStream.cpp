@@ -327,9 +327,9 @@ void AudioStream::setPlan(const AudioPlan& plan) {
     }
 }
 
-void AudioStream::setAudible(const std::map<Uuid, bool>& audible) {
+void AudioStream::setTrackLevels(const std::map<Uuid, double>& levels) {
     std::lock_guard g(d->lock);
-    for (const auto& [id, on] : audible) d->laneVolume[id] = on ? 1.0f : 0.0f;
+    for (const auto& [id, v] : levels) d->laneVolume[id] = float(v);
 }
 
 void AudioStream::setLoop(std::optional<std::pair<double, double>> span) {

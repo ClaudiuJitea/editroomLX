@@ -1,4 +1,5 @@
 #include "Mixer.h"
+#include "Equalizer.h"
 #include "media/Decoder.h"
 #include <cmath>
 #include <cstring>
@@ -114,25 +115,42 @@ struct Mixer::Impl {
     std::vector<std::vector<std::unique_ptr<VoiceState>>> voices; // by lane
     std::mutex lock;
 
+    /// Each lane's equalizer, carried on from one block to the next (reset when the next block isn't the next).
+    std::vector<std::unique_ptr<EqualizerFilter>> filters;
+    std::vector<int64_t> filterNext;
+
     void renderLane(size_t li, int64_t f0, int frames, float* l, float* r) {
         const AudioLane& lane = plan.lanes[li];
         std::vector<float> vl(static_cast<size_t>(frames)), vr(static_cast<size_t>(frames));
+        std::vector<float> ol(static_cast<size_t>(frames)), orr(static_cast<size_t>(frames));
         const double t0 = double(f0) / rate, t1 = double(f0 + frames) / rate;
         for (size_t vi = 0; vi < lane.voices.size(); ++vi) {
             const AudioVoice& v = lane.voices[vi];
             if (v.end() <= t0 || v.start() >= t1) continue;
-            // The voice's own part of this block.
+            // The voice's own part of this block, at its own level.
             const int64_t a = std::max<int64_t>(f0, int64_t(std::ceil(v.start() * rate - 1e-6)));
             const int64_t b = std::min<int64_t>(f0 + frames, int64_t(std::ceil(v.end() * rate - 1e-6)));
             if (b <= a) continue;
-            voices[li][vi]->render(a, int(b - a), rate, vl.data() + (a - f0), vr.data() + (a - f0));
+            const int n = int(b - a);
+            std::fill(vl.begin(), vl.begin() + n, 0.0f);
+            std::fill(vr.begin(), vr.begin() + n, 0.0f);
+            voices[li][vi]->render(a, n, rate, vl.data(), vr.data());
+            for (int i = 0; i < n; ++i) {
+                const float g = float(v.volume.at(double(a + i) / rate));
+                ol[size_t(a - f0 + i)] += vl[size_t(i)] * g;
+                orr[size_t(a - f0 + i)] += vr[size_t(i)] * g;
+            }
         }
-        // The lane's volume, sample by sample.
-        for (int i = 0; i < frames; ++i) {
-            const float g = float(lane.volume.at(double(f0 + i) / rate));
-            l[i] += vl[size_t(i)] * g;
-            r[i] += vr[size_t(i)] * g;
+        if (!lane.equalizer.empty() && li < filters.size()) {
+            // The track's equalizers, each clip's stretch with its own.
+            if (filterNext[li] != f0) filters[li]->reset();
+            std::vector<float> st(size_t(frames) * 2);
+            for (int i = 0; i < frames; ++i) { st[size_t(i) * 2] = ol[size_t(i)]; st[size_t(i) * 2 + 1] = orr[size_t(i)]; }
+            filters[li]->process(st.data(), frames, 2, rate, t0, lane.equalizer);
+            for (int i = 0; i < frames; ++i) { ol[size_t(i)] = st[size_t(i) * 2]; orr[size_t(i)] = st[size_t(i) * 2 + 1]; }
+            filterNext[li] = f0 + frames;
         }
+        for (int i = 0; i < frames; ++i) { l[i] += ol[size_t(i)]; r[i] += orr[size_t(i)]; }
     }
 };
 
@@ -175,6 +193,9 @@ void Mixer::setPlan(const AudioPlan& plan) {
         }
         d->voices.push_back(std::move(vs));
     }
+    d->filters.clear();
+    for (size_t i = 0; i < d->plan.lanes.size(); ++i) d->filters.push_back(std::make_unique<EqualizerFilter>());
+    d->filterNext.assign(d->plan.lanes.size(), -1);
 }
 
 const AudioPlan& Mixer::plan() const { return d->plan; }

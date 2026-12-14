@@ -251,7 +251,7 @@ void Controller::pause() { engine_->pause(); }
 double Controller::currentTime() const { return engine_->currentTime(); }
 bool Controller::engineEmpty() const { return engine_->isEmpty(); }
 void Controller::setLoopSpan(std::optional<Range> span) { engine_->setLoopSpan(span); }
-void Controller::setAudible(const std::map<Uuid, bool>& audible) { engine_->setAudible(audible); }
+void Controller::setTrackLevels(const std::map<Uuid, double>& levels) { engine_->setTrackLevels(levels); }
 std::optional<Transcript> Controller::transcript(const Uuid& asset) const { return media_.transcript(asset); }
 void Controller::prepareReversedAudio(const Uuid& asset) { sound_->prepareReversed(asset); }
 

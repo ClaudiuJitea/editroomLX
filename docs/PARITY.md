@@ -21,6 +21,7 @@ Mac baseline: `editroom@5f31e48` (1.1.2, build 16). Last sync: [SYNC-2026-11-28-
 | Area | Mac | LX now |
 |---|---|---|
 | HDR in the viewer (1.1) | An HDR project's frames are shown with the screen's headroom (EDR) | Shown as SDR: SDR white at white, brighter highlights clipped, as on a screen with no headroom. Presenting HLG to an HDR screen needs an HDR swapchain (`VK_EXT_swapchain_colorspace` with the Wayland colour-management protocol, KDE Plasma 6 and GNOME 48+) and an HDR screen to check it on. The export is HDR. |
+| Voice Isolation (1.3) | Apple's `AUSoundIsolation` splits a clip's sound into the voice (then polished) and the rest, mixed by the effect's sliders | The setting is kept in the project and round-trips, but the clip plays its own sound. Linux has no system voice isolation; RNNoise (BSD) or DeepFilterNet (MIT/Apache) would need vendoring and a check against the Mac's results. |
 | Flatpak | — | `packaging/flatpak/com.wonderassembly.EditroomLX.yml` is written but not built here (no `flatpak-builder`; it needs the KDE 6.10 SDK from Flathub, a few GB): `flatpak install --user flathub org.flatpak.Builder org.kde.Sdk//6.10 org.kde.Platform//6.10`, then `flatpak run org.flatpak.Builder --user --install build-flatpak packaging/flatpak/com.wonderassembly.EditroomLX.yml`. |
 
 Done since the last sync, and no longer pending: Magic's cursor show (its outlines now sit on tracks the coming edit
@@ -92,6 +93,9 @@ see below).
 | Video with alpha (1.3) | AVFoundation reads tracks with an alpha channel as BGRA | FFmpeg formats with alpha (ProRes 4444, QuickTime Animation, PNG in MOV, …) are read as premultiplied RGBA | VP8/VP9 alpha in WebM is kept in side data that FFmpeg's own decoders drop, so those clips play opaque. |
 | Log thumbnails (1.3) | The timeline's filmstrips follow a Log clip's Exposure/Temperature (`Camera.onRec709`) | Filmstrips show the plain Log conversion; the viewer and export use the clip's camera settings | Pending: the thumbnails are made before the grade is known. |
 | Letter spacing (1.3) | AppKit `.tracking` | `QFont::setLetterSpacing` (absolute), with the layout adding it itself, because Qt's metrics leave it out | Same spacing. Glyph shapes differ by font engine, as before. |
+| Speed changes' pitch (1.3) | Steady speeds up to 2× use AVFoundation's `.timeDomain` pitch (clearer speech than `.spectral`); ramps and faster speeds `.spectral` | Signalsmith Stretch for every speed change, as before | Signalsmith keeps speech clear at these speeds without the phasiness that moved the Mac off `.spectral`. One method means fewer differences between a ramp and a steady speed. |
+| Equalizer (1.3) | Accelerate's `vDSP_biquadm`, coefficients glided with `SetTargets` | The same RBJ coefficients and four sections in a row, run in double precision, glided to new settings by the same fraction per sample | Same filters and timing. Applied per track in the mixer (playback and export alike). |
+| Export loudness (1.3) | Gain on the samples to reach the target, a look-ahead true-peak limiter (−1.1 dBTP WAV, −1.5 dBTP compressed) when needed, up to four rounds of re-measuring | The same: Limiter.swift's detector and limiter ported, and the same rounds | The mix is measured a stretch at a time (10 s), never held whole in memory. |
 
 ## Licences to confirm
 
