@@ -12,6 +12,7 @@
 #include <QMouseEvent>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QLabel>
 #include <QTest>
 #include <cmath>
 
@@ -174,6 +175,32 @@ private slots:
             Clip& v = p.clips[*p.index(video)];
             v.mask.reset(); v.levels.reset(); v.blend.reset(); v.grain.reset(); v.greenScreen.reset(); v.hueSaturation.reset();
         });
+        settle();
+    }
+
+    void transitionsForSeveral() {
+        // Two clips that meet: one Transitions section for both, its In and Out on every cut either side; a change goes
+        // to each. Two that don't meet anything: it says so.
+        const Project& p = m().project();
+        Clip a(p.videoTracks[0].id, ClipKind::solid, 10, 2), b(p.videoTracks[0].id, ClipKind::solid, 12, 2), d(p.videoTracks[0].id, ClipKind::solid, 14, 2);
+        Clip lone(p.videoTracks[0].id, ClipKind::solid, 30, 2);
+        m().mutate([&](Project& q) { q.clips.push_back(a); q.clips.push_back(b); q.clips.push_back(d); q.clips.push_back(lone); });
+        m().setSelection({a.id, b.id});
+        settle();
+        QVERIFY(section("Transitions"));
+        // In: into b (from a); Out: into b (from a) and into d (from b), b counted once.
+        m().setTransitions(IdSet{b.id, d.id}, [](std::optional<Transition>& t) { t = Transition(); });
+        settle();
+        QVERIFY(clip(b.id).transitionIn && clip(d.id).transitionIn);
+        m().setSelection({lone.id, text});
+        settle();
+        auto* s = section("Transitions");
+        QVERIFY(s);
+        bool said = false;
+        for (auto* l : s->findChildren<QLabel*>()) said = said || l->text() == QLatin1String("None of these clips meet another on their track.");
+        QVERIFY(said);
+        m().mutate([&](Project& q) { std::erase_if(q.clips, [&](const Clip& x) { return x.id == a.id || x.id == b.id || x.id == d.id || x.id == lone.id; }); });
+        m().setSelection({});
         settle();
     }
 

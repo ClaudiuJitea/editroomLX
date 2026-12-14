@@ -550,10 +550,42 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
         const bool ramped = !sourced.empty() && sourced.front().isRamped();
         IdSet audioIDs;
         for (const auto& a : audio) audioIDs.insert(a.id);
-        std::optional<InspectorSection::Action> reset;
+        auto* s = new InspectorSection(QStringLiteral("Playback"), std::nullopt, false, offSpeed || ramped || offGain);
+        // Copy takes the speed and the volume (from one clip and its sound); Paste gives each to the clips that have it.
         // Like the other sections: Reset puts the whole section back (speed, ramp and volume).
-        if (offSpeed || ramped || offGain) reset = InspectorSection::Action{QStringLiteral("Reset"), [&m, audioIDs] { m.resetPlayback(audioIDs); }};
-        auto* s = new InspectorSection(QStringLiteral("Playback"), reset, false, offSpeed || ramped || offGain);
+        {
+            std::set<Uuid> groups;
+            for (const auto& c : selected()) groups.insert(c.linkID.value_or(c.id));
+            const bool single = groups.size() == 1;
+            const std::optional<Clip> speedSource = sourced.empty() ? std::nullopt : std::optional<Clip>(sourced.front());
+            const std::optional<Clip> volumeSource = audio.empty() ? std::nullopt : std::optional<Clip>(audio.front());
+            IdSet speedIDs;
+            for (const auto& c : sourced) speedIDs.insert(c.id);
+            speedIDs = m.project().unlocked(speedIDs);
+            const IdSet volumeIDs = m.project().unlocked(audioIDs);
+            const bool resettable = offSpeed || ramped || offGain;
+            s->setMenu([this, single, speedSource, volumeSource, speedIDs, volumeIDs, audioIDs, resettable](QMenu* menu) {
+                EditorModel& em = model();
+                addMenuAction(menu, QStringLiteral("Copy"), single ? std::function<void()>([&em, speedSource, volumeSource] {
+                    if (speedSource) em.sectionCopies[QStringLiteral("Playback")] = *speedSource; else em.sectionCopies.erase(QStringLiteral("Playback"));
+                    if (volumeSource) em.sectionCopies[QStringLiteral("Playback volume")] = *volumeSource; else em.sectionCopies.erase(QStringLiteral("Playback volume"));
+                }) : nullptr);
+                std::optional<Clip> speedFrom, volumeFrom;
+                if (auto it = em.sectionCopies.find(QStringLiteral("Playback")); it != em.sectionCopies.end()) speedFrom = it->second;
+                if (auto it = em.sectionCopies.find(QStringLiteral("Playback volume")); it != em.sectionCopies.end()) volumeFrom = it->second;
+                const bool canPaste = (speedFrom && !speedIDs.empty()) || (volumeFrom && !volumeIDs.empty());
+                addMenuAction(menu, QStringLiteral("Paste"), canPaste ? std::function<void()>([&em, speedFrom, volumeFrom, speedIDs, volumeIDs] {
+                    const bool sticky = em.sticky();
+                    const IdSet group = em.project().linked(speedIDs);
+                    em.mutate([&](Project& p) {
+                        if (speedFrom && !group.empty()) p.retime(group, sticky, [sp = speedFrom->speed](Clip& c) { c.speed = sp; c.ramp.reset(); });
+                        if (volumeFrom) for (auto& c : p.clips) if (volumeIDs.count(c.id)) c.gainDB = volumeFrom->gainDB;
+                    });
+                }) : nullptr);
+                menu->addSeparator();
+                addMenuAction(menu, QStringLiteral("Reset"), resettable ? std::function<void()>([&em, audioIDs] { em.resetPlayback(audioIDs); }) : nullptr);
+            });
+        }
         if (!audio.empty()) {
             const Uuid first = audio.front().id;
             auto* vol = new ParamRow({RowIcon::symbol(QStringLiteral("speaker.wave.2")), QStringLiteral("Volume"), audio.front().gainDB, -60, 12,
@@ -635,7 +667,7 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
     for (const auto& c : visual) if (c.isTransformable()) movable.push_back(c);
     if (!movable.empty()) transformSection(v, movable);
     else if (visual.size() == 1 && visual.front().kind == ClipKind::text) textTransformSection(v, visual.front());
-    if (visual.size() == 1) transitionSection(v, visual.front());
+    if (!visual.empty()) transitionSection(v, visual);
     if (!visual.empty()) fadeSection(v, audio.empty() ? QStringLiteral("Fade") : QStringLiteral("Video fade"), visual);
     if (!audio.empty()) fadeSection(v, visual.empty() ? QStringLiteral("Fade") : QStringLiteral("Audio fade"), audio);
     // Only footage is graded, once Grade is added: a title's or a solid's colour is set directly.
@@ -707,12 +739,12 @@ void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& c
         const Clip* c = findClip(model().project(), fid);
         return c ? c->transform.value_or(ClipTransform()) : ClipTransform();
     };
-    std::optional<InspectorSection::Action> reset;
-    if (!tf.isIdentity())
-        reset = InspectorSection::Action{QStringLiteral("Reset"), [&m, ids] {
-            m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.transform.reset(); });
-        }};
-    auto* s = new InspectorSection(QStringLiteral("Transform"), reset, true, !tf.isIdentity());
+    auto* s = new InspectorSection(QStringLiteral("Transform"), std::nullopt, true, !tf.isIdentity());
+    s->setMenu(sectionMenu(QStringLiteral("Transform"), clips.size() == 1 ? std::optional<Clip>(clips.front()) : std::nullopt, clips,
+                           [](Clip& t, const Clip& f) { t.transform = f.transform; }, true,
+                           tf.isIdentity() ? std::function<void()>() : [&m, ids] {
+                               m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.transform.reset(); });
+                           }, {}));
     QWidget* zoomButton = nullptr;
     if (single)
         zoomButton = new RampButton(tf.zoom.has_value(),
@@ -812,32 +844,53 @@ void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& c
 }
 
 /// Transitions on the cuts either side of a clip: In blends from the clip before, Out into the clip after.
-void InspectorPanel::transitionSection(QVBoxLayout* v, const Clip& c) {
+/// The cuts into and out of the picked clips. With several, a change goes to every such cut (the first one's
+/// settings shown); a clip with nothing touching it on that side is passed over.
+void InspectorPanel::transitionSection(QVBoxLayout* v, const std::vector<Clip>& clips) {
     const Project& p = model().project();
-    const Clip* before = p.previousTouching(c);
-    const Clip* after = p.nextTouching(c);
-    if (!before && !after) return;
-    const bool marked = (before && c.transitionIn) || (after && after->transitionIn);
-    auto* s = new InspectorSection(QStringLiteral("Transitions"), std::nullopt, true, marked);
-    if (before) transitionRows(s, QStringLiteral("In"), c.id, before->id);
-    if (after) transitionRows(s, QStringLiteral("Out"), after->id, c.id);
-    v->addWidget(s);
+    // Into each picked clip (from the clip before it), and into the clip after each.
+    std::vector<Cut> ins, outs;
+    IdSet seen;
+    bool marked = false;
+    for (const auto& c : clips)
+        if (const Clip* before = p.previousTouching(c)) { ins.push_back({c.id, before->id}); marked = marked || c.transitionIn; }
+    for (const auto& c : clips)
+        if (const Clip* after = p.nextTouching(c); after && seen.insert(after->id).second) { outs.push_back({after->id, c.id}); marked = marked || after->transitionIn; }
+    if (!ins.empty() || !outs.empty()) {
+        auto* s = new InspectorSection(QStringLiteral("Transitions"), std::nullopt, true, marked);
+        if (!ins.empty()) transitionRows(s, QStringLiteral("In"), ins);
+        if (!outs.empty()) transitionRows(s, QStringLiteral("Out"), outs);
+        v->addWidget(s);
+    } else if (clips.size() > 1) {
+        auto* s = new InspectorSection(QStringLiteral("Transitions"), std::nullopt, true);
+        s->add(note(QStringLiteral("None of these clips meet another on their track."), 10.5));
+        v->addWidget(s);
+    }
 }
 
-void InspectorPanel::transitionRows(InspectorSection* s, const QString& label, const Uuid& into, const Uuid& from) {
+void InspectorPanel::transitionRows(InspectorSection* s, const QString& label, const std::vector<Cut>& cuts) {
     EditorModel& m = model();
+    const Uuid into = cuts.front().into, from = cuts.front().from;
     const Clip* clip = findClip(m.project(), into);
     if (!clip) return;
+    IdSet all;
+    for (const auto& cut : cuts) all.insert(cut.into);
+    const IdSet ids = m.project().unlocked(all);
     const std::optional<Transition> t = clip->transitionIn;
     auto* menu = new MenuField(t ? transitionKindLabel(t->kind) : QStringLiteral("None"), 26);
-    menu->menu()->addAction(QStringLiteral("None"), this, [&m, into] { m.setTransition(into, std::nullopt); });
+    menu->menu()->addAction(QStringLiteral("None"), this, [&m, ids] { m.setTransitions(ids, [](std::optional<Transition>& tr) { tr.reset(); }); });
     menu->menu()->addSeparator();
     for (auto kind : {TransitionKind::dissolve, TransitionKind::dipToBlack, TransitionKind::wipe}) {
-        menu->menu()->addAction(transitionKindLabel(kind), this, [&m, into, kind] {
+        menu->menu()->addAction(transitionKindLabel(kind), this, [&m, ids, into, kind] {
+            // The first's length for all, or each keeps its own if it has one.
             const Clip* x = findClip(m.project(), into);
-            Transition n = x && x->transitionIn ? *x->transitionIn : Transition();
-            n.kind = kind;
-            m.setTransition(into, n);
+            const std::optional<double> length = x && x->transitionIn ? std::optional<double>(x->transitionIn->duration) : std::nullopt;
+            m.setTransitions(ids, [length, kind](std::optional<Transition>& tr) {
+                Transition n = tr.value_or(Transition());
+                if (length && !tr) n.duration = *length;
+                n.kind = kind;
+                tr = n;
+            });
         });
     }
     s->add(labelledRow(RowIcon::symbol(label == QStringLiteral("In") ? QStringLiteral("arrow.right.to.line") : QStringLiteral("arrow.right.to.line.compact")),
@@ -848,23 +901,39 @@ void InspectorPanel::transitionRows(InspectorSection* s, const QString& label, c
     });
     if (!t) return;
     auto* length = new ParamRow({RowIcon::symbol(QStringLiteral("timer")), QStringLiteral("Length"), t->duration, 0.1, 5, false, std::nullopt, seconds2,
-                                 [this](bool b) { editing(b); if (!b) model().commitLive(); },
-                                 [&m, into](double val) {
+                                 [this, ids](bool b) {
+                                     editing(b);
+                                     if (b) return;
+                                     model().commitLive();
+                                     model().makeRoomForTransitions(ids);
+                                 },
+                                 [&m, ids](double val) {
                                      m.live([&](Project& p) {
-                                         if (auto i = p.index(into); i && p.clips[*i].transitionIn) p.clips[*i].transitionIn->duration = std::round(val * 100) / 100;
+                                         for (auto& x : p.clips) if (ids.count(x.id) && x.transitionIn) x.transitionIn->duration = std::round(val * 100) / 100;
                                      }, false);
                                  }});
     s->add(length);
     auto* shortened = note(QString(), 10, 26);
     s->add(shortened);
-    onRefresh([this, length, shortened, into, from] {
+    onRefresh([this, length, shortened, into, from, cuts] {
         const Project& q = model().project();
         const Clip* x = findClip(q, into);
         const Clip* a = findClip(q, from);
         if (!x || !x->transitionIn || !a) { shortened->hide(); return; }
         length->setValue(x->transitionIn->duration);
-        const auto span = q.transitionSpan(*a, *x);
-        const double actual = span ? span->end - span->start : 0;
+        auto got = [&q](const Clip& f, const Clip& i) { const auto span = q.transitionSpan(f, i); return span ? span->end - span->start : 0.0; };
+        if (cuts.size() > 1) {
+            int shorter = 0;
+            for (const auto& cut : cuts) {
+                const Clip* ci = findClip(q, cut.into);
+                const Clip* cf = findClip(q, cut.from);
+                if (ci && cf && ci->transitionIn && got(*cf, *ci) < ci->transitionIn->duration - 0.01) ++shorter;
+            }
+            shortened->setText(QStringLiteral("%1 of these %2 shorter: no more media beyond the cut.").arg(shorter).arg(shorter == 1 ? QStringLiteral("is") : QStringLiteral("are")));
+            shortened->setVisible(shorter > 0);
+            return;
+        }
+        const double actual = got(*a, *x);
         if (actual < x->transitionIn->duration - 0.01) {
             shortened->setText(actual > 0 ? QString::asprintf("Shortened to %.2fs: no more media beyond the cut.", actual)
                                           : QStringLiteral("Needs media beyond the cut to blend; try Dip to Black."));
@@ -883,6 +952,17 @@ void InspectorPanel::fadeSection(QVBoxLayout* v, const QString& title, const std
     const Uuid fid = first.id;
     const double maxFade = std::max(0.1, std::min(first.duration, 10.0));
     auto* s = new InspectorSection(title, std::nullopt, true, first.fadeIn > 0 || first.fadeOut > 0);
+    s->setMenu(sectionMenu(title, clips.size() == 1 ? std::optional<Clip>(first) : std::nullopt, clips,
+                           [](Clip& t, const Clip& f) {
+                               // As long as it fits: a fade is never longer than its clip.
+                               t.fadeIn = std::min(f.fadeIn, t.duration);
+                               t.fadeOut = std::min(f.fadeOut, t.duration);
+                               t.fadeInCurve = f.fadeInCurve;
+                               t.fadeOutCurve = f.fadeOutCurve;
+                           }, true,
+                           first.fadeIn > 0 || first.fadeOut > 0 ? std::function<void()>([&m, ids] {
+                               m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) { x.fadeIn = 0; x.fadeOut = 0; } });
+                           }) : std::function<void()>(), {}));
     auto* inCurve = new CurveMenu(first.inCurve(), true, first.fadeIn > 0, [&m, ids](FadeCurve curve) {
         m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.fadeInCurve = curve; });
     });

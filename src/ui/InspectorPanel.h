@@ -46,8 +46,10 @@ private:
     void toggleRamp(const Clip& clip, const IdSet& ids);
     void applySpeed(double speed, const IdSet& ids);
     void transformSection(QVBoxLayout* v, const std::vector<Clip>& clips);
-    void transitionSection(QVBoxLayout* v, const Clip& c);
-    void transitionRows(InspectorSection* s, const QString& label, const Uuid& into, const Uuid& from);
+    /// A cut: the clip a transition goes into, and the clip it comes from.
+    struct Cut { Uuid into, from; };
+    void transitionSection(QVBoxLayout* v, const std::vector<Clip>& clips);
+    void transitionRows(InspectorSection* s, const QString& label, const std::vector<Cut>& cuts);
     void fadeSection(QVBoxLayout* v, const QString& title, const std::vector<Clip>& clips);
     void colorSection(QVBoxLayout* v, const std::vector<Clip>& clips);
     std::optional<QString> chooseCube();
