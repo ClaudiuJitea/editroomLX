@@ -9,6 +9,10 @@
 #include <functional>
 #include <optional>
 
+class QLineEdit;
+
+class QLabel;
+
 namespace er {
 
 /// A tint wheel: drag the puck toward a colour to push that tonal range toward it. Double-click resets.
@@ -50,8 +54,8 @@ private:
     bool moved_ = false;
 };
 
-/// Beside the Speed field (and Scale's): turns the clip's speed ramp (or zoom) on or off. A small ramp curve,
-/// lit like an active fade curve when on.
+/// Beside the Speed field (and Scale's, X's and Y's): turns the clip's speed ramp (or zoom, or X/Y move) on or off.
+/// A keyframe diamond, filled and lit while on.
 class RampButton : public QAbstractButton {
     Q_OBJECT
 public:
@@ -63,6 +67,27 @@ protected:
     void leaveEvent(QEvent*) override { update(); }
 private:
     bool on_;
+};
+
+/// A graph's From (or To) value, typed: along the bottom of the ramp, zoom and X/Y graphs. Return or leaving the
+/// field sets it; Escape puts back what it was.
+class GraphField : public QWidget {
+    Q_OBJECT
+public:
+    GraphField(const QString& label, int fieldWidth, std::function<void(const QString&)> commit, QWidget* parent = nullptr);
+    void setLabel(const QString& label);
+    /// What it shows, unless it's being typed in.
+    void setValue(const QString& text);
+    bool editing() const;
+protected:
+    void paintEvent(QPaintEvent*) override;
+    bool eventFilter(QObject* o, QEvent* e) override;
+private:
+    QLabel* label_;
+    QLineEdit* edit_;
+    QString shown_;
+    bool cancelled_ = false;
+    std::function<void(const QString&)> commit_;
 };
 
 /// A ramp's or zoom's shape picked by name (In, In/Out, Out), along the bottom of its graph.
@@ -134,8 +159,6 @@ public:
     /// A shape set in one go (the In and In/Out buttons).
     std::function<void(const Shape&)> onSet;
 
-    /// The shape last picked, which new ramps start in (In until another is picked).
-    static Mode lastMode();
     /// Timeline time of a point `f` of the way across a clip's footage.
     static double time(double f, const Clip& clip);
     static constexpr int graphHeight = 76;
@@ -146,8 +169,11 @@ protected:
     void mouseReleaseEvent(QMouseEvent*) override;
     void leaveEvent(QEvent*) override { if (!dragging_) unsetCursor(); }
 private:
-    enum class Part { inStart, inEnd, outStart, outEnd, line };
+    enum class Part { inStart, inEnd, outStart, outEnd, line, startLine, endLine };
+    enum class Axis { horizontal, vertical };
     Shape shape() const;
+    void commitFrom(const QString& text);
+    void layoutRow();
     Mode mode(const Shape& s) const { return dragging_ ? draggingMode_ : (s.isTwoPoint() ? Mode::rampIn : Mode::inOut); }
     QRectF graph() const;
     double y(double v, double h) const;
@@ -164,7 +190,11 @@ private:
     std::optional<Part> dragging_;
     std::optional<Shape> drawn_;
     Mode draggingMode_ = Mode::rampIn;
+    /// Which way the drag goes, decided by its first few pixels (lines only ever go up and down).
+    std::optional<Axis> dragAxis_;
+    QPointF pressAt_;
     ShapeLabels* modes_;
+    GraphField* from_;
 };
 
 /// The zoom on Scale, drawn like the speed ramp: across is the clip, up is the scale, from the full frame (100%)
@@ -190,14 +220,19 @@ protected:
     void mouseReleaseEvent(QMouseEvent*) override;
     void leaveEvent(QEvent*) override { if (!dragging_) unsetCursor(); }
 private:
-    enum class Part { p1, p2, p3, p4, line };
+    enum class Part { p1, p2, p3, p4, startLine, line };
+    enum class Axis { horizontal, vertical };
     /// The graph's height in fixed steps: 300%, then 500%, then 1000%.
     static double step(double scale);
     double length() const { return std::max(clip_.duration, 1e-6); }
-    double top() const { return dragTop_.value_or(std::max(step(scale_), keptTop_)); }
+    /// The scales at the bottom and top: from 100% (lower when the zoom starts or ends smaller), to the next step.
+    std::pair<double, double> bounds() const;
     QRectF graph() const;
     double y(double v, double h) const;
-    double scaleAt(double y, double h) const;
+    double scaleFromY(double y, double h) const;
+    std::vector<std::pair<double, double>> startSpans(const ZoomMove& z) const;
+    void commitFrom(const QString& text);
+    void layoutRow();
     double x(double t, double w) const;
     double time(Part part, const ZoomMove& z) const;
     std::vector<std::pair<Part, QPointF>> dots(const ZoomMove& z, double s, double w, double h) const;
@@ -211,12 +246,70 @@ private:
     double fps_;
     std::optional<Part> dragging_;
     std::optional<std::pair<ZoomMove, double>> drawn_;
-    /// The top of the graph while a drag is under way, so it doesn't rescale under the pointer.
-    std::optional<double> dragTop_;
+    /// The graph's bounds while a drag is under way, so it doesn't rescale under the pointer.
+    std::optional<std::pair<double, double>> dragBounds_;
     /// The highest top shown for this clip: the graph steps up when a zoom needs more room, never back down.
     double keptTop_ = 0;
+    std::optional<Axis> dragAxis_;
+    QPointF pressAt_;
     ShapeLabels* modes_;
     EaseButtons* ease_;
+    GraphField* from_;
+};
+
+/// An animated move on X or Y, drawn like the zoom: across is the clip, up is the position (-reach...+reach, with a
+/// dashed centre line at 0). The dots set when each move runs (left and right) and where it starts and ends (up and
+/// down); either flat line drags its position up or down; From sets the starting pixel exactly, to match the clip
+/// next to it.
+class AxisGraph : public QWidget {
+    Q_OBJECT
+public:
+    /// `target` is the clip's x or y (as zoomedOffset gives it), `reach` half the graph's height in the same units,
+    /// `dimension` the frame's width (X) or height (Y) in pixels, `sign` -1 when zoomed in (so right and down count up).
+    AxisGraph(const Clip& clip, const AxisMove& move, double target, double reach, double dimension, double sign, double fps, QWidget* parent = nullptr);
+    void set(const Clip& clip, const AxisMove& move, double target, double reach, double sign);
+    bool dragging() const { return dragging_.has_value(); }
+
+    std::function<void(bool)> onEditing;
+    /// Mid-drag: the move, the target, and the time into the clip of the point held.
+    std::function<void(const AxisMove&, double, std::optional<double>)> onChange;
+    /// A change made in one go (the shapes, the easing, a typed From).
+    std::function<void(const AxisMove&)> onSet;
+    static constexpr int graphHeight = 76;
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void leaveEvent(QEvent*) override { if (!dragging_) unsetCursor(); }
+private:
+    enum class Part { p1, p2, p3, p4, startLine, endLine };
+    enum class Axis { horizontal, vertical };
+    double length() const { return std::max(clip_.duration, 1e-6); }
+    double span() const { return std::max(reach_, 0.05); }
+    QRectF graph() const;
+    double y(double v, double h) const;
+    double offset(double y, double h) const;
+    double x(double t, double w) const;
+    QString display(double v) const;
+    std::vector<std::pair<Part, QPointF>> dots(const AxisMove& m, double end, double w, double h) const;
+    std::vector<std::pair<double, double>> startSpans(const AxisMove& m) const;
+    std::pair<double, double> endSpan(const AxisMove& m) const;
+    double focusTime(Part part, const AxisMove& m) const;
+    QPainterPath curve(const AxisMove& m, double end, double w, double h) const;
+    std::optional<Part> hit(QPointF p, const AxisMove& m, double end, double w, double h) const;
+    void commitFrom(const QString& text);
+    void layoutRow();
+    Clip clip_;
+    AxisMove move_;
+    double target_, reach_, dimension_, sign_, fps_;
+    std::optional<Part> dragging_;
+    std::optional<Axis> dragAxis_;
+    QPointF pressAt_;
+    std::optional<std::pair<AxisMove, double>> drawn_;
+    ShapeLabels* modes_;
+    EaseButtons* ease_;
+    GraphField* from_;
 };
 
 /// Levels' graph (LevelsHistogram): the picture's brightness under three lines, black, white and the fainter middle,

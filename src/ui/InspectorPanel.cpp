@@ -694,9 +694,8 @@ void InspectorPanel::toggleRamp(const Clip& clip, const IdSet& ids) {
         m.mutate([&](Project& p) { p.retime(group, sticky, [](Clip& c) { c.ramp.reset(); }); });
     } else {
         const double mid = std::abs(clip.speed - 1) < 0.001 ? 0.5 : clip.speed;
-        // In the shape last picked on the graph: easing in and back out, or just in (2-point).
-        const bool in = SpeedRampGraph::lastMode() == SpeedRampGraph::Mode::rampIn;
-        const double p1 = 0.3, p2 = in ? 0.6 : 0.4, p3 = in ? 1.0 : 0.6, p4 = in ? 1.0 : 0.7;
+        // A new ramp always starts as In (easing into the speed); the graph switches it to In/Out.
+        const double p1 = 0.3, p2 = 0.6, p3 = 1.0, p4 = 1.0;
         m.mutate([&](Project& p) { p.setRamp(group, mid, p1, p2, p3, p4, 1, 1, sticky); });
     }
 }
