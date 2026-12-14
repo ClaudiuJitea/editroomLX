@@ -98,13 +98,19 @@ private slots:
     void gradeWheels() {
         m().setSelection({video});
         settle();
+        // No Grade until it's added (the + at the top: Grade).
+        QVERIFY(!section("Grade"));
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].grade = ColorGrade(); });
+        settle();
         auto* grade = section("Grade");
         QVERIFY(grade);
-        // Folded by default; open it as a person would, by clicking its header.
+        // Open as it's added; folding it is remembered.
+        QVERIFY(!grade->collapsed());
+        click(grade->findChild<QWidget*>(QStringLiteral("sectionHeader")), QPointF(20, 8));
         QVERIFY(grade->collapsed());
+        QVERIFY(QSettings().value("inspector.collapsed.Grade").isValid());
         click(grade->findChild<QWidget*>(QStringLiteral("sectionHeader")), QPointF(20, 8));
         QVERIFY(!grade->collapsed());
-        QVERIFY(QSettings().value("inspector.collapsed.Grade").isValid());
         settle();
         auto* shadows = find<ColorWheel>();
         QVERIFY(shadows);
@@ -117,13 +123,58 @@ private slots:
         QCOMPARE(clip(video).grade->shadows.y, 0.0);
         QCOMPARE(m().undoDepth(), before + 1);
         shot("inspector-grade");
-        // Double-click puts it back to neutral (and the grade goes when nothing else is set). The section was
-        // rebuilt when the grade changed (its Reset link appeared), so the wheel is found again.
+        // Double-click puts it back to neutral; the grade stays on the clip until it's removed.
         shadows = find<ColorWheel>();
         QVERIFY(shadows);
         QTest::mouseDClick(shadows, Qt::LeftButton, Qt::NoModifier, centre.toPoint());
         settle();
-        QVERIFY(!clip(video).grade);
+        QVERIFY(clip(video).grade && clip(video).grade->isNeutral());
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].grade.reset(); });
+        settle();
+    }
+
+    void effects() {
+        // Added effects show as sections; a slider changes every picked clip that has the effect, as one step;
+        // the eye turns one off, keeping its settings.
+        m().setSelection({video});
+        m().mutate([&](Project& p) {
+            Clip& v = p.clips[*p.index(video)];
+            v.mask = ClipMask();
+            v.levels = LevelsAdjust();
+            v.blend = ClipBlend();
+            v.grain = FilmGrain();
+            v.greenScreen = ChromaKey();
+            v.hueSaturation = HueSaturation();
+        });
+        settle();
+        for (const char* t : {"Mask", "Levels", "Blend", "Grain", "Green Screen", "Hue/Saturation"}) QVERIFY2(section(QLatin1String(t)), t);
+        QVERIFY(!section("Equalizer"));
+        // Levels' black line, dragged from on it to a quarter of the way.
+        auto* graph = find<LevelsGraph>();
+        QVERIFY(graph);
+        const size_t before = m().undoDepth();
+        drag(graph, QPointF(1, 30), QPointF(graph->width() / 4.0, 30));
+        settle();
+        QVERIFY(clip(video).levels->black > 50 && clip(video).levels->black < 80);
+        QCOMPARE(m().undoDepth(), before + 1);
+        shot("inspector-effects");
+        // Green Screen's Blue.
+        auto* seg = section("Green Screen")->findChild<Segments*>();
+        QVERIFY(seg);
+        click(seg, QPointF(seg->width() * 0.75, 10));
+        settle();
+        QVERIFY(clip(video).greenScreen->blue);
+        // The eye beside Mask's title.
+        auto* eye = section("Mask")->findChild<CaptionEye*>();
+        QVERIFY(eye);
+        eye->click();
+        settle();
+        QVERIFY(clip(video).mask && !clip(video).mask->on);
+        m().mutate([&](Project& p) {
+            Clip& v = p.clips[*p.index(video)];
+            v.mask.reset(); v.levels.reset(); v.blend.reset(); v.grain.reset(); v.greenScreen.reset(); v.hueSaturation.reset();
+        });
+        settle();
     }
 
     void typedValue() {

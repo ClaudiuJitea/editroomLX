@@ -5,6 +5,7 @@
 #include "Theme.h"
 #include "model/ColorGrade.h"
 #include <QFileDialog>
+#include <QMenu>
 #include <QFileInfo>
 #include <QGraphicsOpacityEffect>
 #include <QHBoxLayout>
@@ -77,6 +78,11 @@ InspectorPanel::InspectorPanel(Controller& c, QWidget* parent) : QWidget(parent)
     headerTitle_->setFont(Theme::font(13, 600));
     headerTitle_->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(Theme::text().name()));
     h->addWidget(headerTitle_, 1);
+    // The + (add an effect, or paste one) and the ⋮ (the picked clips' properties as a whole).
+    addButton_ = new GlyphMenuButton(GlyphMenuButton::Glyph::plus, QStringLiteral("Add effect"), [this](QMenu* m) { fillAddEffect(m); }, header_);
+    propsButton_ = new GlyphMenuButton(GlyphMenuButton::Glyph::ellipsisVertical, QStringLiteral("Clip properties"), [this](QMenu* m) { fillProperties(m); }, header_);
+    h->addWidget(addButton_);
+    h->addWidget(propsButton_);
     v->addWidget(header_);
     scroll_ = new QScrollArea;
     scroll_->setFrameShape(QFrame::NoFrame);
@@ -88,6 +94,8 @@ InspectorPanel::InspectorPanel(Controller& c, QWidget* parent) : QWidget(parent)
         const auto clips = selected();
         headerTitle_->setText(title(clips));
         icon->set(headerSymbol(clips));
+        propsButton_->setVisible(!clips.empty());
+        addButton_->setVisible(!clips.empty() && addButton_->hasItems());
     });
     connect(&model(), &EditorModel::selectionChanged, this, &InspectorPanel::changed);
     connect(&model(), &EditorModel::changed, this, &InspectorPanel::changed);
@@ -197,7 +205,21 @@ QByteArray InspectorPanel::signature() const {
         add(before ? before->id.toByteArray() : "-");
         add(after ? after->id.toByteArray() + (after->transitionIn ? "t" : "-") : "-");
         add(c.transitionIn ? "t" : "-");
+        // The added effects, and whether each is on (an effect that's off is shown faded).
+        auto fx = [&](bool has, bool on) { add(!has ? "-" : on ? "1" : "0"); };
+        fx(c.grade.has_value(), true);
+        fx(c.hueSaturation.has_value(), c.hueSaturation && c.hueSaturation->on);
+        fx(c.levels.has_value(), c.levels && c.levels->on);
+        fx(c.grain.has_value(), c.grain && c.grain->on);
+        fx(c.mask.has_value(), c.mask && c.mask->on);
+        fx(c.greenScreen.has_value(), c.greenScreen && c.greenScreen->on);
+        fx(c.dropShadow.has_value(), c.dropShadow && c.dropShadow->on);
+        fx(c.blend.has_value(), c.blend && c.blend->on);
+        fx(c.voiceIsolation.has_value(), c.voiceIsolation && c.voiceIsolation->on);
+        fx(c.eq.has_value(), c.eq && c.eq->on);
+        add(c.dropShadow && !c.mask && (!c.transform || (c.transform->scale >= 0.999 && !c.transform->zoom)) ? "full" : "-");
     }
+    add(QByteArray::number(int(hueRange_)));
     return k;
 }
 
@@ -240,6 +262,16 @@ void InspectorPanel::rebuild() {
     scroll_->setWidget(body_);
     scroll_->verticalScrollBar()->setValue(scrolled);
     for (const auto& f : refreshers_) f();
+    if (!reveal_.isEmpty()) {
+        // A section just added: scrolled into view once it's laid out.
+        const QString t = reveal_;
+        reveal_.clear();
+        QTimer::singleShot(0, this, [this, t] {
+            for (auto* s : body_->findChildren<InspectorSection*>())
+                if (s->property("title").toString() == t) { scroll_->ensureWidgetVisible(s, 0, 40); break; }
+        });
+    }
+    addButton_->setVisible(!clips.empty() && addButton_->hasItems());
 }
 
 // MARK: Captions
@@ -487,7 +519,18 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
     if (visual.size() == 1) transitionSection(v, visual.front());
     if (!visual.empty()) fadeSection(v, audio.empty() ? QStringLiteral("Fade") : QStringLiteral("Video fade"), visual);
     if (!audio.empty()) fadeSection(v, visual.empty() ? QStringLiteral("Fade") : QStringLiteral("Audio fade"), audio);
-    if (!visual.empty()) colorSection(v, visual);
+    // Only footage is graded, once Grade is added: a title's or a solid's colour is set directly.
+    std::vector<Clip> graded;
+    for (const auto& c : visual) if ((c.kind == ClipKind::video || c.kind == ClipKind::image) && c.grade) graded.push_back(c);
+    if (!graded.empty()) colorSection(v, graded);
+    // Added effects, for pictures that can have them (a title has its own look).
+    const bool pictures = !visual.empty() && std::all_of(visual.begin(), visual.end(), [](const Clip& c) { return c.isTransformable(); });
+    if (pictures) {
+        effectSections(v, visual);
+        blendSection(v, visual);
+    }
+    if (!audio.empty()) voiceIsolationSection(v, audio);
+    if (!audio.empty()) equalizerSection(v, audio);
 }
 
 /// The ramp button: on, a starter ramp (100%, easing into the speed in the middle of the clip, back to 100%;
@@ -766,7 +809,8 @@ void InspectorPanel::colorSection(QVBoxLayout* v, const std::vector<Clip>& clips
             // Changing a grade that's off turns it on, so it isn't adjusted blind.
             g.off = false;
             body(g);
-            if (g.isNeutral()) x.grade.reset(); else x.grade = g;
+            // Kept even untouched: it's on the clip until it's removed.
+            x.grade = g;
         }
     };
     auto live = [&m, apply](std::function<void(ColorGrade&)> body) { m.live([&](Project& p) { apply(p, body); }, false); };
@@ -776,25 +820,22 @@ void InspectorPanel::colorSection(QVBoxLayout* v, const std::vector<Clip>& clips
         const Clip* c = findClip(model().project(), fid);
         return c && c->grade ? *c->grade : ColorGrade();
     };
-    std::optional<InspectorSection::Action> reset;
-    if (!grade.isNeutral()) reset = InspectorSection::Action{QStringLiteral("Reset"), [once] { once([](ColorGrade& g) { g = ColorGrade(); }); }};
-    auto* s = new InspectorSection(QStringLiteral("Grade"), reset, true, !grade.isNeutral());
-    bool graded = false, off = false;
-    for (const auto& c : clips) {
-        if (c.grade && !c.grade->isNeutral()) graded = true;
-        if (c.grade && c.grade->off) off = true;
-    }
+    auto* s = new InspectorSection(QStringLiteral("Grade"));
+    s->setMenu(sectionMenu(QStringLiteral("Grade"), clips.size() == 1 ? std::optional<Clip>(clips.front()) : std::nullopt, clips,
+                           [](Clip& t, const Clip& f) { if (f.grade) t.grade = f.grade; }, true,
+                           grade.isNeutral() ? std::function<void()>() : [once] { once([](ColorGrade& g) { g = ColorGrade(); }); },
+                           [&m, ids] { m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.grade.reset(); }); }));
+    bool off = false;
+    for (const auto& c : clips) if (c.grade && c.grade->off) off = true;
     // The eye: the grade off (kept, but not shown or exported) or on again, for every picked clip that has one.
-    if (graded) {
-        s->setAccessory(new GradeEye(off, [&m, ids, off] {
-            m.mutate([&](Project& p) {
-                for (auto& x : p.clips) {
-                    if (!ids.count(x.id) || !x.grade || x.grade->isNeutral()) continue;
-                    x.grade->off = !off;
-                }
-            });
-        }));
-    }
+    s->setAccessory(new CaptionEye(!off, [&m, ids, off] {
+        m.mutate([&](Project& p) {
+            for (auto& x : p.clips) {
+                if (!ids.count(x.id) || !x.grade) continue;
+                x.grade->off = !off;
+            }
+        });
+    }));
 
     auto* wheels = new QWidget;
     auto* wh = new QHBoxLayout(wheels);

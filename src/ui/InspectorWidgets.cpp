@@ -1,4 +1,6 @@
 #include "InspectorWidgets.h"
+#include <QMouseEvent>
+#include <QMenu>
 #include "Symbols.h"
 #include "Theme.h"
 #include "editor/EditorModel.h"
@@ -142,6 +144,7 @@ InspectorSection::InspectorSection(const QString& title, std::optional<Action> a
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(10);
     auto* top = new QHBoxLayout;
+    top_ = top;
     top->setContentsMargins(0, 0, 0, 0);
     top->setSpacing(6);
     header_ = new SectionHeader(this);
@@ -162,6 +165,105 @@ InspectorSection::InspectorSection(const QString& title, std::optional<Action> a
 }
 
 void InspectorSection::add(QWidget* w) { body_->addWidget(w); }
+
+void InspectorSection::setMenu(std::function<void(QMenu*)> fill) {
+    if (menu_) { top_->removeWidget(menu_); menu_->deleteLater(); }
+    menu_ = new GlyphMenuButton(GlyphMenuButton::Glyph::ellipsis, title_, std::move(fill), this);
+    menu_->setFixedSize(22, 18);
+    top_->addWidget(menu_);
+}
+
+// MARK: GlyphMenuButton
+
+GlyphMenuButton::GlyphMenuButton(Glyph g, const QString& tip, std::function<void(QMenu*)> fill, QWidget* parent)
+    : QAbstractButton(parent), glyph_(g), fill_(std::move(fill)) {
+    setToolTip(tip);
+    setCursor(Qt::ArrowCursor);
+    setFixedSize(24, 24);
+    connect(this, &QAbstractButton::clicked, this, [this] {
+        QMenu menu(this);
+        fill_(&menu);
+        if (menu.isEmpty()) return;
+        menu.exec(mapToGlobal(QPoint(0, height() + 2)));
+    });
+}
+
+bool GlyphMenuButton::hasItems() const {
+    QMenu menu;
+    fill_(&menu);
+    return !menu.isEmpty();
+}
+
+void GlyphMenuButton::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const bool hover = underMouse() || isDown();
+    if (hover) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(Theme::ink(0.1));
+        p.drawRoundedRect(QRectF(rect()), 7, 7);
+    }
+    const QColor c = hover ? Theme::text() : Theme::textDim();
+    const QPointF m = QRectF(rect()).center();
+    if (glyph_ == Glyph::plus) {
+        p.setPen(QPen(c, 1.6, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(m.x() - 5, m.y()), QPointF(m.x() + 5, m.y()));
+        p.drawLine(QPointF(m.x(), m.y() - 5), QPointF(m.x(), m.y() + 5));
+        return;
+    }
+    p.setPen(Qt::NoPen);
+    p.setBrush(c);
+    for (int k = -1; k <= 1; ++k) {
+        const QPointF d = glyph_ == Glyph::ellipsis ? QPointF(k * 4.5, 0) : QPointF(0, k * 4.5);
+        p.drawEllipse(m + d, 1.5, 1.5);
+    }
+}
+
+QAction* addMenuAction(QMenu* menu, const QString& title, std::function<void()> run) {
+    QAction* a = menu->addAction(title);
+    a->setEnabled(bool(run));
+    if (run) QObject::connect(a, &QAction::triggered, menu, [run] { QTimer::singleShot(0, qApp, run); });
+    return a;
+}
+
+// MARK: Segments
+
+Segments::Segments(const QStringList& options, int selected, std::function<void(int)> pick, QWidget* parent)
+    : QWidget(parent), options_(options), selected_(selected), pick_(std::move(pick)) {
+    setFixedHeight(26);
+    setMinimumWidth(150);
+    setCursor(Qt::ArrowCursor);
+}
+
+void Segments::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(Qt::NoPen);
+    p.setBrush(Theme::field());
+    p.drawRoundedRect(QRectF(rect()), 7, 7);
+    const int n = std::max<int>(1, int(options_.size()));
+    const double w = (width() - 4.0) / n;
+    p.setFont(Theme::font(11.5, 500));
+    for (int i = 0; i < n; ++i) {
+        const QRectF r(2 + i * w, 2, w, height() - 4);
+        if (i == selected_) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(Theme::raised());
+            p.drawRoundedRect(r, 5.5, 5.5);
+        }
+        p.setPen(i == selected_ ? Theme::text() : Theme::textDim());
+        p.drawText(r, Qt::AlignCenter, options_.value(i));
+    }
+}
+
+void Segments::mousePressEvent(QMouseEvent* e) {
+    const int n = std::max<int>(1, int(options_.size()));
+    const int i = std::clamp(int(e->position().x() / std::max(1.0, width() / double(n))), 0, n - 1);
+    if (i == selected_) return;
+    selected_ = i;
+    update();
+    if (pick_) QTimer::singleShot(0, this, [this, i] { pick_(i); });
+}
 
 void InspectorSection::setAccessory(QWidget* w) {
     accessory_ = w;
@@ -322,7 +424,7 @@ ParamRow::ParamRow(Spec spec, QWidget* parent) : QWidget(parent), s_(std::move(s
     h->addWidget(new RowIconView(s_.icon));
     auto* label = new QLabel(s_.label);
     label->setFont(Theme::font(11.5));
-    label->setFixedWidth(rowLabelWidth());
+    label->setFixedWidth(s_.labelWidth > 0 ? s_.labelWidth : rowLabelWidth());
     label->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(Theme::text().name()));
     h->addWidget(label);
     slider_ = new ThinSlider;

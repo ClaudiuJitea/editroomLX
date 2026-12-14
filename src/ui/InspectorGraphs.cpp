@@ -1,4 +1,5 @@
 #include "InspectorGraphs.h"
+#include <QImage>
 #include "ExportDialog.h"
 #include "Theme.h"
 #include <QConicalGradient>
@@ -865,6 +866,101 @@ void ZoomGraph::mouseReleaseEvent(QMouseEvent*) {
     dragTop_.reset();
     update();
     if (onEditing) onEditing(false);
+}
+
+// MARK: LevelsGraph
+
+LevelsGraph::LevelsGraph(std::function<void(std::optional<double>, std::optional<double>)> onChange, std::function<void(double)> onMid,
+                         std::function<void()> onEnd, QWidget* parent)
+    : QWidget(parent), onChange_(std::move(onChange)), onMid_(std::move(onMid)), onEnd_(std::move(onEnd)) {
+    setFixedHeight(64);
+    setMouseTracking(true);
+}
+
+void LevelsGraph::set(double black, double white, double mid) {
+    black_ = black; white_ = white; mid_ = mid;
+    update();
+}
+
+std::vector<double> LevelsGraph::histogram(const QImage& image) {
+    if (image.isNull()) return {};
+    const int w = 96, h = std::max(1, int(double(w) * image.height() / std::max(1, image.width())));
+    const QImage small = image.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX8888);
+    std::vector<double> bins(64, 0.0);
+    for (int y = 0; y < small.height(); ++y) {
+        const uchar* row = small.constScanLine(y);
+        for (int x = 0; x < small.width(); ++x) {
+            const double l = 0.2126 * row[x * 4] + 0.7152 * row[x * 4 + 1] + 0.0722 * row[x * 4 + 2];
+            bins[std::min(63, int(l / 4))] += 1;
+        }
+    }
+    return bins;
+}
+
+void LevelsGraph::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const double w = width(), h = height();
+    QPainterPath clip;
+    clip.addRoundedRect(QRectF(rect()), 7, 7);
+    p.setClipPath(clip);
+    p.fillRect(rect(), Theme::field());
+    const double top = bins_.empty() ? 0 : *std::max_element(bins_.begin(), bins_.end());
+    if (top > 0) {
+        QPainterPath path;
+        path.moveTo(0, h);
+        for (size_t i = 0; i < bins_.size(); ++i) {
+            const double x = w * double(i) / double(bins_.size() - 1);
+            // Square-rooted, so the quieter tones still show beside a tall peak.
+            path.lineTo(x, h - h * 0.92 * std::sqrt(bins_[i] / top));
+        }
+        path.lineTo(w, h);
+        path.closeSubpath();
+        p.fillPath(path, Theme::ink(0.32));
+    }
+    const double bx = w * black_ / 255, wx = w * white_ / 255, mx = w * mid_ / 255;
+    p.fillRect(QRectF(0, 0, bx, h), QColor(0, 0, 0, 102));
+    p.fillRect(QRectF(wx, 0, w - wx, h), QColor(0, 0, 0, 102));
+    p.fillRect(QRectF(bx - 0.5, 0, 1, h), Theme::textDim());
+    p.fillRect(QRectF(wx - 0.5, 0, 1, h), Theme::textDim());
+    QColor faint = Theme::textDim();
+    faint.setAlphaF(faint.alphaF() * 0.55);
+    p.fillRect(QRectF(mx - 0.5, 0, 1, h), faint);
+}
+
+std::optional<int> LevelsGraph::line(double x) const {
+    const double w = std::max(1, width());
+    const double d[3] = {std::abs(x - w * black_ / 255), std::abs(x - w * white_ / 255), std::abs(x - w * mid_ / 255)};
+    int i = 0;
+    for (int k = 1; k < 3; ++k) if (d[k] < d[i]) i = k;
+    if (d[i] > 6) return std::nullopt;
+    return i;
+}
+
+void LevelsGraph::mousePressEvent(QMouseEvent* e) {
+    // Only from on a line, as its handle.
+    grabbed_ = line(e->position().x());
+    mouseMoveEvent(e);
+}
+
+void LevelsGraph::mouseMoveEvent(QMouseEvent* e) {
+    if (!grabbed_) {
+        setCursor(line(e->position().x()) ? Qt::SizeHorCursor : Qt::ArrowCursor);
+        return;
+    }
+    if (!(e->buttons() & Qt::LeftButton)) return;
+    const double exact = std::clamp(e->position().x() / std::max(1, width()), 0.0, 1.0) * 255;
+    const double v = std::round(exact);
+    switch (*grabbed_) {
+    case 0: onChange_(std::min(v, 254.0), std::nullopt); break;
+    case 1: onChange_(std::nullopt, std::max(v, 1.0)); break;
+    default: onMid_(exact); break;
+    }
+}
+
+void LevelsGraph::mouseReleaseEvent(QMouseEvent*) {
+    if (grabbed_ && onEnd_) onEnd_();
+    grabbed_.reset();
 }
 
 } // namespace er

@@ -289,6 +289,7 @@ public:
         std::optional<LevelsAdjust> levels;
         bool isEmpty() const { return !color && !hueSaturation && !levels; }
     };
+    const std::optional<GradeCopy>& copiedGrade() const { return copiedGrade_; }
     // Copy and paste properties (Edit › Copy Properties ⌥⌘C / Paste Properties ⌥⌘V)
     struct PropertiesCopy { std::optional<Clip> picture, sound; };
     const std::optional<PropertiesCopy>& copiedProperties() const { return copiedProperties_; }

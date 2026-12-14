@@ -14,10 +14,12 @@
 class QVBoxLayout;
 class QScrollArea;
 class QLabel;
+class QMenu;
 
 namespace er {
 
 class InspectorSection;
+class GlyphMenuButton;
 
 class InspectorPanel : public QWidget {
     Q_OBJECT
@@ -52,6 +54,25 @@ private:
     void textSection(QVBoxLayout* v, const Clip& c);
     void textTransformSection(QVBoxLayout* v, const Clip& c);
 
+    // Added effects (InspectorEffects.cpp): their sections, the + that adds them, and the ⋮ for the clips as a whole.
+    void effectSections(QVBoxLayout* v, const std::vector<Clip>& clips);
+    void blendSection(QVBoxLayout* v, const std::vector<Clip>& clips);
+    void voiceIsolationSection(QVBoxLayout* v, const std::vector<Clip>& clips);
+    void equalizerSection(QVBoxLayout* v, const std::vector<Clip>& clips);
+    void fillAddEffect(QMenu* menu);
+    void fillProperties(QMenu* menu);
+    /// A section's ⋯: Copy takes the section's values from `source`; Paste gives `targets` the values copied last under
+    /// `key` (one undo step, unlocked clips only); Reset and Remove when given.
+    std::function<void(QMenu*)> sectionMenu(const QString& key, std::optional<Clip> source, const std::vector<Clip>& targets,
+                                            std::function<void(Clip&, const Clip&)> apply, bool resettable,
+                                            std::function<void()> reset, std::function<void()> remove);
+    /// A row of numbers for an effect, kept showing the first clip's value.
+    QWidget* effectRow(const Uuid& fid, const IdSet& ids, const QString& icon, const QString& label, double lo, double hi,
+                       std::function<QString(double)> format, std::function<double(const Clip&)> get,
+                       std::function<void(Clip&, double)> set, std::optional<double> step = std::nullopt);
+    void liveEffect(const IdSet& ids, const std::function<void(Clip&)>& body);
+    void effect(const IdSet& ids, const std::function<void(Clip&)>& body);
+
     /// A drag or nudge began or ended: the panel isn't rebuilt while one is under way.
     void editing(bool began);
     /// Called after every change to keep the rows showing the model's values.
@@ -73,6 +94,12 @@ private:
     std::optional<std::vector<Clip>> speedOrigin_, rampOrigin_;
     /// Where the playhead was before a ramp or zoom dot's drag moved it to the dot; put back when the drag ends.
     std::optional<double> rampPlayhead_, zoomPlayhead_;
+    /// The colours Hue/Saturation's sliders change.
+    HueSaturation::Range hueRange_ = HueSaturation::Range::master;
+    GlyphMenuButton* addButton_ = nullptr;
+    GlyphMenuButton* propsButton_ = nullptr;
+    /// A section just added: opened and scrolled to once it's built.
+    QString reveal_;
 };
 
 } // namespace er

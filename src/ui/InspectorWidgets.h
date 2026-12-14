@@ -16,6 +16,7 @@
 class QVBoxLayout;
 class QHBoxLayout;
 class QLabel;
+class QMenu;
 
 namespace er {
 
@@ -35,6 +36,8 @@ public:
     bool collapsed() const { return collapsed_; }
     /// Beside the title (Grade's before/after eye); the rest of the header row still folds and unfolds.
     void setAccessory(QWidget* w);
+    /// The ⋯ at the right of the header (SectionMenu: Copy, Paste, Reset, Remove), filled as it opens.
+    void setMenu(std::function<void(QMenu*)> fill);
 private:
     void toggle();
     void sync();
@@ -45,9 +48,50 @@ private:
     QWidget* content_;
     QVBoxLayout* body_;
     QAbstractButton* action_ = nullptr;
+    QAbstractButton* menu_ = nullptr;
+    QHBoxLayout* top_ = nullptr;
     bool collapsed_;
     bool marked_;
     friend class SectionHeader;
+};
+
+/// A quiet 24 px glyph (the Inspector's +, a section's ⋯, the clip properties' ⋮) whose menu is filled as it opens;
+/// hidden while there's nothing in it.
+class GlyphMenuButton : public QAbstractButton {
+    Q_OBJECT
+public:
+    enum class Glyph { plus, ellipsis, ellipsisVertical };
+    GlyphMenuButton(Glyph g, const QString& tip, std::function<void(QMenu*)> fill, QWidget* parent = nullptr);
+    QSize sizeHint() const override { return {24, 24}; }
+    /// Whether opening it would show anything.
+    bool hasItems() const;
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void enterEvent(QEnterEvent*) override { update(); }
+    void leaveEvent(QEvent*) override { update(); }
+private:
+    Glyph glyph_;
+    std::function<void(QMenu*)> fill_;
+};
+
+/// A menu item that runs after the menu has closed (so a change that rebuilds the Inspector doesn't pull the menu
+/// from under itself); disabled when there's nothing to run.
+QAction* addMenuAction(QMenu* menu, const QString& title, std::function<void()> run);
+
+/// A choice of a few, side by side in one field, the picked one raised (Segments: Green/Blue, Off/On).
+class Segments : public QWidget {
+    Q_OBJECT
+public:
+    Segments(const QStringList& options, int selected, std::function<void(int)> pick, QWidget* parent = nullptr);
+    void setSelected(int i) { selected_ = i; update(); }
+    QSize sizeHint() const override { return {150, 26}; }
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+private:
+    QStringList options_;
+    int selected_;
+    std::function<void(int)> pick_;
 };
 
 /// Slim slider: a 2 px track, filled in the text colour, and a 13 px knob. Normalised 0…1.
@@ -129,6 +173,8 @@ public:
         std::function<void(double)> onChange;
         QWidget* trailing = nullptr;
         QWidget* inside = nullptr;
+        /// Wider than usual for a long name (Saturation, Roughness: 66).
+        int labelWidth = -1;
     };
     explicit ParamRow(Spec spec, QWidget* parent = nullptr);
     /// A new value from the model (the field keeps what's being typed in it).

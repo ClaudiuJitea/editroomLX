@@ -219,4 +219,32 @@ private:
     EaseButtons* ease_;
 };
 
+/// Levels' graph (LevelsHistogram): the picture's brightness under three lines, black, white and the fainter middle,
+/// each dragged from on it (the resize cursor shows over them); what's outside black and white is shaded.
+class LevelsGraph : public QWidget {
+    Q_OBJECT
+public:
+    /// `onChange` gets a new black or white point (the other unset), 0...255; `onMid` where the middle line went.
+    LevelsGraph(std::function<void(std::optional<double>, std::optional<double>)> onChange, std::function<void(double)> onMid,
+                std::function<void()> onEnd, QWidget* parent = nullptr);
+    void set(double black, double white, double mid);
+    void setBins(std::vector<double> bins) { bins_ = std::move(bins); update(); }
+    /// 64 bins of brightness (Rec. 709 weights), from a 96-wide copy of the picture.
+    static std::vector<double> histogram(const QImage& image);
+    QSize sizeHint() const override { return {200, 64}; }
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+private:
+    std::optional<int> line(double x) const;
+    std::function<void(std::optional<double>, std::optional<double>)> onChange_;
+    std::function<void(double)> onMid_;
+    std::function<void()> onEnd_;
+    std::vector<double> bins_;
+    double black_ = 0, white_ = 255, mid_ = 127.5;
+    std::optional<int> grabbed_;
+};
+
 } // namespace er

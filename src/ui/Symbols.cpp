@@ -1,4 +1,5 @@
 #include "Symbols.h"
+#include <QHash>
 #include <QPainterPath>
 #include <QPixmap>
 #include <cmath>
@@ -482,9 +483,26 @@ QPainterPath lineIcon(const QString& name) {
 
 } // namespace
 
-bool has(const QString& name) { return table().count(name) > 0 || lineIconNames().count(name) > 0; }
+/// The effects' row icons (Mac 1.3.x) drawn as the nearest symbol LX has.
+QString nearestSymbol(const QString& wanted) {
+    static const QHash<QString, QString> nearest = {
+        {"paintpalette", "drop"}, {"swatchpalette", "drop"}, {"drop.halffull", "drop"},
+        {"circle.bottomhalf.filled", "circle.lefthalf.filled"}, {"circle.grid.2x2", "circle.dotted"},
+        {"aqi.high", "circle.dotted"}, {"aqi.medium", "circle.dotted"}, {"square.dashed", "square.stack"},
+        {"shadow", "square.stack"}, {"rectangle.inset.filled", "rectangle.on.rectangle"},
+        {"slider.horizontal.3", "arrow.left.and.right"}, {"square.2.layers.3d", "square.stack"},
+        {"speaker.wave.1", "speaker.wave.2"}, {"speaker.wave.3", "speaker.wave.2"},
+        {"waveform.path.badge.minus", "waveform"}, {"angle", "arrow.right"}};
+    return nearest.value(wanted, wanted);
+}
 
-void draw(QPainter& p, const QString& name, QPointF centre, double size, const QColor& color, int weight) {
+bool has(const QString& wanted) {
+    const QString name = nearestSymbol(wanted);
+    return table().count(name) > 0 || lineIconNames().count(name) > 0;
+}
+
+void draw(QPainter& p, const QString& wanted, QPointF centre, double size, const QColor& color, int weight) {
+    const QString name = nearestSymbol(wanted);
     if (lineIconNames().count(name)) {
         // Glyph: a line icon in a square 1.2 times the symbol size, stroked at 1.3.
         const double side = size * 1.2;
