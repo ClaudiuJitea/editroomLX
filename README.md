@@ -115,5 +115,5 @@ and the `.room` format come from the Mac app. Thank you to the Editroom authors 
 
 Also built with [Qt](https://www.qt.io), [FFmpeg](https://ffmpeg.org), [whisper.cpp](https://github.com/ggml-org/whisper.cpp),
 [ONNX Runtime](https://onnxruntime.ai), [miniaudio](https://miniaud.io),
-[Signalsmith Stretch](https://signalsmith-audio.co.uk/code/stretch/), [YuNet](https://github.com/opencv/opencv_zoo)
+[Signalsmith Stretch](https://signalsmith-audio.co.uk/code/stretch/), [RNNoise](https://github.com/xiph/rnnoise), [YuNet](https://github.com/opencv/opencv_zoo)
 and the [Inter](https://rsms.me/inter/) typeface.

@@ -1,14 +1,17 @@
 // Audio: the mix plan and mixer against what the Mac's AVAudioMix does (gains, fades, ducking, speed,
 // reverse), BS.1770 against EBU Tech 3341, waveforms, and the stream's clock.
+#include "audio/AudioEnhancer.h"
 #include "audio/AudioStream.h"
 #include "audio/Equalizer.h"
 #include "audio/Loudness.h"
 #include "audio/Mixer.h"
 #include "audio/ReverseAudio.h"
 #include "audio/Waveform.h"
+#include "media/Decoder.h"
 #include "media/MediaStore.h"
 #include <QFile>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTest>
 #include <cmath>
 #include <thread>
@@ -326,6 +329,114 @@ private slots:
         }
         qunsetenv("EDITROOM_SINK_LATENCY");
     }
+    // Voice Isolation (SelfTest's VOICE ISOLATION check): speech with a bed of noise around and under it, split into
+    // the voice and everything else. Both are as long as the file and in time with it; the voice keeps the speech (as
+    // loud as the original) and leaves the noise; everything else holds the noise and little of the speech. Then the
+    // mix plan plays the two at the effect's shares in place of the file's own sound.
+    void voiceIsolation() {
+        const QString speech = QStringLiteral(ER_TEST_DATA "/../third_party/whisper.cpp/samples/jfk.wav");
+        if (!QFile::exists(speech)) QSKIP("No speech sample (third_party/whisper.cpp/samples/jfk.wav)");
+        QTemporaryDir dir;
+        // 12 s: a second of noise, the speech (11 s), noise under all of it.
+        auto dec = AudioDecoder::open(speech, 48000);
+        QVERIFY(dec);
+        const auto words = dec->readRange(0, 11);
+        const size_t frames = 12 * 48000;
+        std::vector<float> mix(frames * 2, 0.0f);
+        uint32_t seed = 12345;
+        for (size_t i = 0; i < frames; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            const float noise = (float(seed >> 8) / float(1 << 24) - 0.5f) * 0.07f;
+            const size_t w = i >= 48000 ? (i - 48000) * 2 : SIZE_MAX;
+            for (int c = 0; c < 2; ++c) mix[i * 2 + size_t(c)] = noise + (w != SIZE_MAX && w + 1 < words.size() ? words[w + size_t(c)] : 0.0f);
+        }
+        const QString noisy = dir.filePath(QStringLiteral("noisy.wav"));
+        {
+            QFile f(noisy);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QByteArray h;
+            auto u32 = [&](uint32_t v) { h.append(reinterpret_cast<const char*>(&v), 4); };
+            auto u16 = [&](uint16_t v) { h.append(reinterpret_cast<const char*>(&v), 2); };
+            h.append("RIFF"); u32(36 + uint32_t(frames * 4)); h.append("WAVE");
+            h.append("fmt "); u32(16); u16(1); u16(2); u32(48000); u32(48000 * 4); u16(4); u16(16);
+            h.append("data"); u32(uint32_t(frames * 4));
+            f.write(h);
+            std::vector<int16_t> pcm(mix.size());
+            for (size_t i = 0; i < mix.size(); ++i) pcm[i] = int16_t(std::lround(std::clamp(mix[i], -1.0f, 1.0f) * 32767));
+            f.write(reinterpret_cast<const char*>(pcm.data()), qint64(pcm.size() * 2));
+        }
+        const AudioEnhancer::Stems stems{dir.filePath(QStringLiteral("v-voice.wav")), dir.filePath(QStringLiteral("v-rest.wav"))};
+        double last = -1;
+        bool rising = true;
+        QString error;
+        QVERIFY2(AudioEnhancer::render(noisy, stems, [&](double p) { rising = rising && p >= last; last = p; }, nullptr, &error), qPrintable(error));
+        QVERIFY(AudioEnhancer::ready(stems) && rising && last == 1);
+        QVERIFY(!QFile::exists(stems.voice + QStringLiteral(".part")));
+        QVERIFY(std::abs(*AudioEnhancer::length(stems) - 12) < 0.002);
+        auto read = [](const QString& path) { return AudioDecoder::open(path, 48000)->readRange(0, 12); };
+        const auto original = read(noisy), voice = read(stems.voice), rest = read(stems.rest);
+        QCOMPARE(voice.size(), frames * 2);
+        QCOMPARE(rest.size(), frames * 2);
+        auto db = [](double a, double b) { return 20 * std::log10(a / b); };
+        const size_t q0 = 4800 * 2, q1 = 43200 * 2, s0 = 72000 * 2, s1 = 528000 * 2;
+        const double quietVoice = db(rms(voice, q0, q1), rms(original, q0, q1));
+        const double quietRest = db(rms(rest, q0, q1), rms(original, q0, q1));
+        const double speakingVoice = db(rms(voice, s0, s1), rms(original, s0, s1));
+        const double speakingRest = db(rms(rest, s0, s1), rms(original, s0, s1));
+        const int lag = AudioEnhancer::offset(voice.data(), original.data(), qint64(frames), 480);
+        qInfo("VOICE ISOLATION noise in the voice %.1f dB, in the rest %.1f dB; speech in the voice %.1f dB, in the rest %.1f dB; lag %d",
+              quietVoice, quietRest, speakingVoice, speakingRest, lag);
+        QVERIFY(quietVoice < -15);
+        QVERIFY(std::abs(quietRest) < 1);
+        QVERIFY(std::abs(speakingVoice) < 3);
+        QVERIFY(speakingRest < -6);
+        QVERIFY(std::abs(lag) <= 2);
+
+        // The mix plan: the voice alone at Amount 100, everything else at its share below it, the file itself when off
+        // or not made yet.
+        const MediaAsset asset = *media.importFile(noisy);
+        bool made = true;
+        AudioSources src = sources();
+        src.isolated = [&](const Uuid&) -> std::optional<std::pair<std::pair<QString, QString>, double>> {
+            if (!made) return std::nullopt;
+            return std::make_pair(std::make_pair(stems.voice, stems.rest), 12.0);
+        };
+        auto plan = [&](std::optional<VoiceIsolation> e) {
+            Project p;
+            p.assets = {asset};
+            Clip c(p.audioTracks[0].id, ClipKind::audio, 0, 4); c.assetID = asset.id; c.sourceStart = 2; c.voiceIsolation = e;
+            p.clips = {c};
+            return AudioPlanBuilder::build(p, src);
+        };
+        VoiceIsolation full, part, off;
+        part.amount = 40;
+        off.on = false;
+        auto a = plan(full);
+        QCOMPARE(a.lanes.size(), size_t(1));
+        QCOMPARE(a.lanes[0].voices.size(), size_t(1));
+        QCOMPARE(a.lanes[0].voices[0].path, stems.voice);
+        QCOMPARE(a.lanes[0].voices[0].pieces[0].s0, 2.0);
+        auto b = plan(part);
+        QCOMPARE(b.lanes[0].voices.size(), size_t(2));
+        QCOMPARE(b.lanes[0].voices[1].path, stems.rest);
+        QVERIFY(std::abs(b.lanes[0].voices[1].volume.at(1) - 0.6 * b.lanes[0].voices[0].volume.at(1)) < 1e-6);
+        QVERIFY(a.signature != b.signature);
+        QCOMPARE(plan(off).lanes[0].voices[0].path, media.soundPath(asset.id));
+        QCOMPARE(plan(std::nullopt).lanes[0].voices[0].path, media.soundPath(asset.id));
+        made = false;
+        const auto waiting = plan(full);
+        QCOMPARE(waiting.lanes[0].voices.size(), size_t(1));
+        QCOMPARE(waiting.lanes[0].voices[0].path, media.soundPath(asset.id));
+        QVERIFY(waiting.signature != a.signature);
+        // Played: the voice stem's sound, where the clip's source time says.
+        made = true;
+        Mixer m;
+        m.setPlan(plan(full));
+        const auto heard = m.renderRange(0.5, 1.5);
+        const std::vector<float> want(voice.begin() + 2 * 48000 * 5 / 2, voice.begin() + 2 * 48000 * 7 / 2);
+        QVERIFY(std::abs(db(rms(heard), rms(want))) < 0.5);
+    }
+
 };
 
 QTEST_MAIN(TestAudio)

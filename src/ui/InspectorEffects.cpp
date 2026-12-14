@@ -8,6 +8,8 @@
 #include "InspectorWidgets.h"
 #include "Theme.h"
 #include "Thumbnails.h"
+#include "Controller.h"
+#include "engine/Sound.h"
 #include <QGraphicsOpacityEffect>
 #include <QLabel>
 #include <QMenu>
@@ -422,8 +424,19 @@ void InspectorPanel::voiceIsolationSection(QVBoxLayout* v, const std::vector<Cli
     rows->addWidget(effectRow(c.id, ids, QStringLiteral("waveform"), QStringLiteral("Amount"), 0, 100, percent,
                               [](const Clip& x) { return x.voiceIsolation ? x.voiceIsolation->amount : 0.0; },
                               [](Clip& x, double val) { if (x.voiceIsolation) x.voiceIsolation->amount = std::round(val); }));
-    // LX has no voice separation yet (PARITY.md): the setting is kept and the clip plays its own sound.
-    rows->addWidget(note(QStringLiteral("Kept with the project; on Linux the clip plays its own sound for now.")));
+    // While the files' sound is being split: a spinner and how far along, beside the title.
+    std::set<Uuid> files;
+    for (const auto& x : have) if (x.assetID) files.insert(*x.assetID);
+    SoundStore* sound = &c_.sound();
+    auto* status = new EnhanceStatus([sound, files]() -> std::optional<double> {
+        double sum = 0;
+        int n = 0;
+        for (const auto& f : files) if (auto p = sound->isolationProgress(f)) { sum += *p; ++n; }
+        if (n == 0) return std::nullopt;
+        return sum / n;
+    });
+    s->setStatus(status);
+    connect(sound, &SoundStore::isolationProgressed, status, [status, files](const QUuid& f) { if (files.count(f)) status->refresh(); });
     v->addWidget(s);
 }
 

@@ -395,12 +395,13 @@ void MainWindow::showAbout() {
     // Links in the text's own colour, underlined, not the system blue.
     const QString link = QStringLiteral("<a style=\"color:%1;\" href=\"%2\">%3</a>");
     const QString col = Theme::textDim().name();
-    auto* credits = new QLabel(QStringLiteral("Uses %1, licensed under the %2<br>%3 (OFL), %4 (MIT-0), %5 (MIT)")
+    auto* credits = new QLabel(QStringLiteral("Uses %1, licensed under the %2<br>%3 (OFL), %4 (MIT-0), %5 (MIT), %6 (BSD)")
                                    .arg(link.arg(col, QStringLiteral("https://ffmpeg.org"), QStringLiteral("FFmpeg")),
                                         link.arg(col, QStringLiteral("https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html"), QStringLiteral("LGPL 2.1")),
                                         link.arg(col, QStringLiteral("https://rsms.me/inter/"), QStringLiteral("Inter")),
                                         link.arg(col, QStringLiteral("https://miniaud.io"), QStringLiteral("miniaudio")),
-                                        link.arg(col, QStringLiteral("https://signalsmith-audio.co.uk/code/stretch/"), QStringLiteral("Signalsmith Stretch"))));
+                                        link.arg(col, QStringLiteral("https://signalsmith-audio.co.uk/code/stretch/"), QStringLiteral("Signalsmith Stretch")),
+                                        link.arg(col, QStringLiteral("https://github.com/xiph/rnnoise"), QStringLiteral("RNNoise"))));
     credits->setFont(Theme::font(11));
     credits->setAlignment(Qt::AlignCenter);
     credits->setWordWrap(true);

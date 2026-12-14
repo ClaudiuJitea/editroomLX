@@ -272,10 +272,19 @@ void InspectorSection::setAccessory(QWidget* w) {
     placeAccessory();
 }
 
+void InspectorSection::setStatus(QWidget* w) {
+    status_ = w;
+    w->setParent(header_);
+    placeAccessory();
+}
+
 void InspectorSection::placeAccessory() {
-    if (!accessory_) return;
-    const double x = static_cast<SectionHeader*>(header_)->titleEnd() + 6;
-    accessory_->setGeometry(int(std::round(x)), 0, accessory_->sizeHint().width(), header_->height());
+    double x = static_cast<SectionHeader*>(header_)->titleEnd() + 6;
+    if (status_) {
+        status_->setGeometry(int(std::round(x)), 0, status_->sizeHint().width(), header_->height());
+        if (status_->isVisible()) x += status_->sizeHint().width() + 6;
+    }
+    if (accessory_) accessory_->setGeometry(int(std::round(x)), 0, accessory_->sizeHint().width(), header_->height());
 }
 void InspectorSection::add(QLayout* l) { body_->addLayout(l); }
 
@@ -990,6 +999,53 @@ QWidget* labelledRow(const RowIcon& icon, const QString& label, std::initializer
     if (labelWidth <= 0) h->addStretch(1);
     for (QWidget* w : right) h->addWidget(w, labelWidth > 0 ? 1 : 0);
     return row;
+}
+
+} // namespace er
+
+namespace er {
+
+EnhanceStatus::EnhanceStatus(std::function<std::optional<double>()> progress, QWidget* parent)
+    : QWidget(parent), progress_(std::move(progress)), spin_(new QTimer(this)) {
+    setAttribute(Qt::WA_TransparentForMouseEvents);
+    spin_->setInterval(50);
+    connect(spin_, &QTimer::timeout, this, [this] { angle_ = (angle_ + 30) % 360; update(); });
+    refresh();
+}
+
+QSize EnhanceStatus::sizeHint() const {
+    QFont f = font();
+    f.setPixelSize(10);
+    return {4 + 10 + 5 + QFontMetrics(f).horizontalAdvance(QStringLiteral("100%")), 16};
+}
+
+void EnhanceStatus::refresh() {
+    const auto p = progress_ ? progress_() : std::nullopt;
+    const bool was = shown_.has_value();
+    shown_ = p;
+    setVisible(p.has_value());
+    if (p) { if (!spin_->isActive()) spin_->start(); } else spin_->stop();
+    if (was != p.has_value())
+        for (QWidget* w = parentWidget(); w; w = w->parentWidget())
+            if (auto* s = qobject_cast<InspectorSection*>(w)) { s->placeAccessory(); break; }
+    update();
+}
+
+void EnhanceStatus::paintEvent(QPaintEvent*) {
+    if (!shown_) return;
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor c = Theme::textFaint();
+    const QRectF ring(4.5, height() / 2.0 - 4.5, 9, 9);
+    p.setPen(QPen(c, 1.4, Qt::SolidLine, Qt::RoundCap));
+    p.drawArc(ring, -angle_ * 16, 270 * 16);
+    QFont f = font();
+    f.setPixelSize(10);
+    f.setFeature(QFont::Tag("tnum"), 1);
+    p.setFont(f);
+    p.setPen(c);
+    p.drawText(QRectF(4 + 10 + 5, 0, width() - 19, height()), Qt::AlignVCenter | Qt::AlignLeft,
+               QString::number(qint64(std::round(*shown_ * 100))) + u'%');
 }
 
 } // namespace er

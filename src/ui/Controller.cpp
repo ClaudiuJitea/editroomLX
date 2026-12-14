@@ -34,6 +34,7 @@ Controller::Controller(QObject* parent) : QObject(parent) {
     // Waveforms and reversed sound arriving change what's heard (ducking, reversed clips): rebuild.
     connect(sound_.get(), &SoundStore::waveformReady, model_.get(), [this] { model_->setNeedsRebuild(); });
     connect(sound_.get(), &SoundStore::reversedReady, model_.get(), [this] { model_->setNeedsRebuild(); });
+    connect(sound_.get(), &SoundStore::isolatedReady, model_.get(), [this] { model_->setNeedsRebuild(); });
     connect(&media_, &MediaStore::stillLoaded, model_.get(), [this] { model_->setNeedsRebuild(); });
     tick_.setInterval(16);
     connect(&tick_, &QTimer::timeout, this, &Controller::tick);
@@ -133,7 +134,7 @@ void Controller::tick() {
 }
 
 /// The scrub mix, made again when the edit's audio changes (what's heard: the audio tracks, the sound clips,
-/// and which files' sound and reversed sound are ready).
+/// and which files' sound, reversed sound and Voice Isolation stems are ready).
 void Controller::prepareScrubber() {
     const Project& p = model_->project();
     Project audio;
@@ -144,7 +145,11 @@ void Controller::prepareScrubber() {
     for (const auto& a : p.assets) {
         if (a.kind == MediaKind::image) continue;
         const MediaRuntime* rt = media_.runtime(a.id);
-        print.append(a.id.toString() + (rt ? u'1' : u'0') + (sound_->reversed(a.id) ? u'1' : u'0'));
+        const bool isolates = std::any_of(audio.clips.begin(), audio.clips.end(), [&](const Clip& c) {
+            return c.assetID == a.id && c.voiceIsolation && c.voiceIsolation->on;
+        });
+        print.append(a.id.toString() + (rt ? u'1' : u'0') + (sound_->reversed(a.id) ? u'1' : u'0') +
+                     (isolates && !sound_->isolationProgress(a.id) && sound_->isolated(a.id) ? u'1' : u'0'));
     }
     scrubber_.prepare(p, sound_->sources(), qHash(QJsonDocument(print).toJson(QJsonDocument::Compact)));
 }

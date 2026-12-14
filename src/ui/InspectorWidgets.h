@@ -10,6 +10,7 @@
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QWidget>
+#include <QTimer>
 #include <functional>
 #include <optional>
 
@@ -36,13 +37,17 @@ public:
     bool collapsed() const { return collapsed_; }
     /// Beside the title (Grade's before/after eye); the rest of the header row still folds and unfolds.
     void setAccessory(QWidget* w);
+    /// Right after the title, before the accessory (Voice Isolation's progress); shown and hidden as it likes.
+    void setStatus(QWidget* w);
+    /// Places the accessory again (after the status changed width or was shown or hidden).
+    void placeAccessory();
     /// The ⋯ at the right of the header (SectionMenu: Copy, Paste, Reset, Remove), filled as it opens.
     void setMenu(std::function<void(QMenu*)> fill);
 private:
     void toggle();
     void sync();
-    void placeAccessory();
     QWidget* accessory_ = nullptr;
+    QWidget* status_ = nullptr;
     QString title_;
     QWidget* header_;
     QWidget* content_;
@@ -303,6 +308,23 @@ protected:
     void leaveEvent(QEvent*) override { update(); }
 private:
     bool hidden_;
+};
+
+/// While a file's sound is being split for Voice Isolation: a small spinner and how far along (InspectorView's
+/// EnhanceStatus). `progress` gives the files' average (nullopt: none is being made), asked again on `refresh()`.
+class EnhanceStatus : public QWidget {
+    Q_OBJECT
+public:
+    explicit EnhanceStatus(std::function<std::optional<double>()> progress, QWidget* parent = nullptr);
+    QSize sizeHint() const override;
+    void refresh();
+protected:
+    void paintEvent(QPaintEvent*) override;
+private:
+    std::function<std::optional<double>()> progress_;
+    std::optional<double> shown_;
+    QTimer* spin_;
+    int angle_ = 0;
 };
 
 class CaptionEye : public QAbstractButton {

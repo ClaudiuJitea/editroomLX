@@ -18,6 +18,8 @@ public:
     void ramp(double t0, double t1, double v0, double v1) { events_.push_back({t0, t1, v0, v1}); }
     /// Sorts the events (call once, after building).
     void finish();
+    /// Every level times `k` (Voice Isolation's share of a stem).
+    void scale(double k) { for (auto& e : events_) { e.v0 *= k; e.v1 *= k; } }
     double at(double t) const;
     size_t size() const { return events_.size(); }
 private:
@@ -65,6 +67,9 @@ struct AudioSources {
     std::function<std::optional<std::pair<QString, std::pair<double, double>>>(const Uuid& asset)> sound;
     /// The reversed copy of a file's sound and its length, once made (nullopt: not yet).
     std::function<std::optional<std::pair<QString, double>>(const Uuid& asset)> reversed;
+    /// A file's Voice Isolation stems (the voice, everything else; in the file's time) and their length, once made
+    /// (nullopt: not yet; asking starts them being made).
+    std::function<std::optional<std::pair<std::pair<QString, QString>, double>>(const Uuid& asset)> isolated;
     /// Waveform peaks (per second, values) for ducking; nullopt when there's no waveform yet.
     std::function<const std::vector<float>*(const Uuid& asset, double* peaksPerSecond)> peaks;
 };

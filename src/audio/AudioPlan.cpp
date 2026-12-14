@@ -237,6 +237,22 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
                 re = r->second;
                 mix(-2);
             }
+            // Voice Isolation: the file's two made-ahead sounds (the voice, everything else), each at its share, in
+            // place of the file's own sound. Until they're made it plays as it was (a rebuild follows).
+            std::vector<std::pair<QString, double>> stems;
+            if (clip.voiceIsolation && clip.voiceIsolation->on && !clip.playsBackwards()) {
+                auto e = media.isolated ? media.isolated(*clip.assetID) : std::nullopt;
+                if (e) {
+                    const auto share = clip.voiceIsolation->mix();
+                    for (const auto& [path, k] : {std::make_pair(e->first.first, share.first), std::make_pair(e->first.second, share.second)})
+                        if (k > 0.001) stems.emplace_back(path, k);
+                    re = std::min(re, e->second);
+                    mix(-4); mix(clip.voiceIsolation->amount);
+                    if (stems.empty()) continue;
+                } else {
+                    mix(-3);
+                }
+            }
             double cursor = 0;
             if (!insert(clip, rs, re, voice, cursor)) continue;
             for (const auto& p : voice.pieces) { mix(p.t0); mix(p.t1); mix(p.s0); mix(p.s1); }
@@ -284,7 +300,16 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
                 if (fo > 0) fadeRamp(voice.volume, end - fo, fo, gain, clip.outCurve(), false);
             }
             voice.volume.finish();
-            lane.voices.push_back(std::move(voice));
+            if (stems.empty()) {
+                lane.voices.push_back(std::move(voice));
+            } else {
+                for (const auto& [path, k] : stems) {
+                    AudioVoice part = voice;
+                    part.path = path;
+                    part.volume.scale(k);
+                    lane.voices.push_back(std::move(part));
+                }
+            }
         }
         if (lane.voices.empty()) continue;
         plan.lanes.push_back(std::move(lane));

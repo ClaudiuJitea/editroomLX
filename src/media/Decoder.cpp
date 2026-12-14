@@ -489,6 +489,7 @@ struct AudioDecoder::Impl {
     bool eof = false;
     std::vector<float> pending;
     double duration = 0;
+    double start = 0;
     /// Frames still to drop after a seek, so reading starts exactly where asked.
     int64_t skip = 0;
     double seekTarget = -1;
@@ -553,6 +554,7 @@ std::unique_ptr<AudioDecoder> AudioDecoder::open(const QString& path, int rate, 
     AVStream* s = I.fmt->streams[I.stream];
     I.tb = s->time_base;
     I.duration = s->duration != AV_NOPTS_VALUE ? seconds(s->duration, s->time_base) : double(I.fmt->duration) / AV_TIME_BASE;
+    I.start = s->start_time != AV_NOPTS_VALUE ? std::max(0.0, seconds(s->start_time, s->time_base)) : 0.0;
     I.ctx.reset(avcodec_alloc_context3(codec));
     avcodec_parameters_to_context(I.ctx.get(), s->codecpar);
     I.ctx->pkt_timebase = s->time_base;
@@ -601,5 +603,6 @@ std::vector<float> AudioDecoder::readRange(double t0, double t1) {
 
 int AudioDecoder::rate() const { return d->rate; }
 double AudioDecoder::duration() const { return d->duration; }
+double AudioDecoder::startTime() const { return d->start; }
 
 } // namespace er

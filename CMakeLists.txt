@@ -19,6 +19,8 @@ add_subdirectory(src/model)
 add_subdirectory(src/editor)
 add_subdirectory(src/rendering)
 add_subdirectory(src/media)
+# RNNoise (BSD) for Voice Isolation: see third_party/rnnoise/CMakeLists.txt.
+add_subdirectory(third_party/rnnoise EXCLUDE_FROM_ALL SYSTEM)
 add_subdirectory(src/audio)
 add_subdirectory(src/engine)
 add_subdirectory(src/ui)

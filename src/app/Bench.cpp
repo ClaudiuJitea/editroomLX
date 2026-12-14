@@ -1,6 +1,7 @@
 #include "Bench.h"
 #include "analysis/MediaAnalyzer.h"
 #include "audio/Loudness.h"
+#include "audio/AudioEnhancer.h"
 #include "audio/ReverseAudio.h"
 #include "audio/Waveform.h"
 #include "engine/Exporter.h"
@@ -119,6 +120,34 @@ int runBench(const QString& dirIn) {
             }))));
         }
     }
+    // B12: B1's edit with 1.2–1.3's effects on it: Hue/Saturation, Levels and grain on the 4K layer, the solid
+    // blended (Screen, 80%) as it dissolves in.
+    if (want("B12"))
+    {
+        Project p;
+        p.width = 3840; p.height = 2160; p.fps = 30;
+        p.assets = {*a4k};
+        Clip v(p.videoTracks[0].id, ClipKind::video, 0, 8); v.assetID = a4k->id;
+        ColorGrade g; g.look = QStringLiteral("Film print"); g.contrast = 10; v.grade = g;
+        HueSaturation hs;
+        hs.shifts[HueSaturation::Range::master].saturation = 20;
+        hs.shifts[HueSaturation::Range::reds].hue = 15;
+        v.hueSaturation = hs;
+        LevelsAdjust lv; lv.black = 10; lv.white = 240; lv.midtones = 1.2; v.levels = lv;
+        v.grain = FilmGrain();
+        Clip s(p.videoTracks[0].id, ClipKind::solid, 8, 2); s.transitionIn = Transition{TransitionKind::dissolve, 1.0, {}};
+        ClipBlend b; b.opacity = 80; s.blend = b;
+        Clip t(p.videoTracks[1].id, ClipKind::text, 0, 10); t.text.string = QStringLiteral("Benchmark title"); t.text.y = 0.85;
+        p.clips = {v, s, t};
+        BuildOptions o; o.renderW = 3840; o.renderH = 2160;
+        auto plan = *CompositionBuilder::build(p, media, o);
+        const FrameJob job = describeFrame(plan, 7.8, media.provider(3840));
+        log(QStringLiteral("BENCH B12 compose 3840x2160 with effects (B1 + Hue/Saturation, Levels, grain, blend) CPU %1").arg(ms(measure([&] { CpuRenderer::render(job); }, 3))));
+        if (gpu) {
+            gpu->render(job);
+            log(QStringLiteral("BENCH B12 compose 3840x2160 with effects GPU %1, GPU time %2 ms").arg(ms(measure([&] { gpu->render(job); }))).arg(gpuMedian(*gpu, job), 0, 'f', 2));
+        }
+    }
     // B2: compose a 6K source onto a 4K canvas.
     if (want("B2"))
     {
@@ -190,6 +219,18 @@ int runBench(const QString& dirIn) {
         const double t0 = now();
         ReverseAudio::render(song);
         log(QStringLiteral("BENCH B7 reverse sound 300 s: %1 s").arg(now() - t0, 0, 'f', 2));
+    }
+    // B11: Voice Isolation's two stems for a 5-minute file (RNNoise, alignment, the rest, the polish), from scratch.
+    if (want("B11"))
+    {
+        const AudioEnhancer::Stems stems{dir + QStringLiteral("/bench-voice.wav"), dir + QStringLiteral("/bench-rest.wav")};
+        QFile::remove(stems.voice);
+        QFile::remove(stems.rest);
+        const double t0 = now();
+        const bool ok = AudioEnhancer::render(song, stems);
+        log(ok ? QStringLiteral("BENCH B11 voice isolation stems 300 s: %1 s").arg(now() - t0, 0, 'f', 2) : QStringLiteral("BENCH B11 FAIL"));
+        QFile::remove(stems.voice);
+        QFile::remove(stems.rest);
     }
     // B10: loudness of a 60-minute mix, waveform peaks of 5 minutes, beats of 5 minutes.
     if (want("B10"))

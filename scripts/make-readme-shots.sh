@@ -22,7 +22,9 @@ else
   make Jump.mp4 -f lavfi -i "gradients=s=1920x1080:d=8:speed=0.03:c0=0x0b3d5c:c1=0x1aa3a3:c2=0x9ee6d8:n=3" -f lavfi -i "sine=f=262:d=8" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest
 fi
 make Soundtrack.wav -f lavfi -i "aevalsrc=0.25*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*2*t))+0.15*sin(2*PI*330*t):s=48000:d=30"
-cmake --build --preset debug --target tst_readme >/dev/null
-ER_README_MEDIA="$media" ER_SHOTS="$here/docs/images" QT_QPA_PLATFORM=offscreen EDITROOM_AUDIO=none \
+# Built and run with the build limits PROMPT.md sets (4 jobs, memory capped), so the machine stays usable.
+cap() { systemd-run --user --scope -p MemoryMax="$1" -p MemorySwapMax=0 --quiet nice -n 15 "${@:2}"; }
+cap 7G cmake --build --preset debug -j4 --target tst_readme >/dev/null
+cap 4G env ER_README_MEDIA="$media" ER_SHOTS="$here/docs/images" QT_QPA_PLATFORM=offscreen EDITROOM_AUDIO=none \
   "$here/build/debug/tests/tst_readme"
 ls "$here/docs/images"

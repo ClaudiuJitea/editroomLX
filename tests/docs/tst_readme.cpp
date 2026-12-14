@@ -61,6 +61,13 @@ private slots:
             assets[QLatin1String(f)] = *a;
             c->model().changeLibrary([&](Project& p) { p.assets.push_back(*a); });
         }
+        // Track names (1.2).
+        c->model().mutate([&](Project& p) {
+            p.videoTracks[0].name = QStringLiteral("Shots");
+            p.videoTracks[1].name = QStringLiteral("Titles");
+            p.audioTracks[0].name = QStringLiteral("Sound");
+            p.audioTracks[1].name = QStringLiteral("Music");
+        });
         // A short cut: four shots on V1 with their sound, a dissolve, a graded shot, a title, music under it.
         c->model().mutate([&](Project& p) {
             p.clips.clear();
@@ -74,11 +81,16 @@ private slots:
                 v.assetID = a.id;
                 v.linkID = link;
                 if (k == 1) v.transitionIn = Transition{TransitionKind::dissolve, 0.6, {}};
-                if (k == 0) { ColorGrade g; g.look = QStringLiteral("Teal and orange"); g.contrast = 12; g.saturation = 10; v.grade = g; graded = v.id; }
+                if (k == 0) {
+                    ColorGrade g; g.look = QStringLiteral("Teal and orange"); g.contrast = 12; g.saturation = 10; v.grade = g; graded = v.id;
+                    // 1.2–1.3's effects: a little film grain, and Voice Isolation on its sound.
+                    FilmGrain grain; grain.amount = 25; v.grain = grain;
+                }
                 Clip s(a1, ClipKind::audio, t, 3.0, 1.0);
                 s.assetID = a.id;
                 s.linkID = link;
                 s.gainDB = -14;
+                if (k == 0) s.voiceIsolation = VoiceIsolation();
                 p.clips.push_back(v);
                 p.clips.push_back(s);
                 t += 3.0;

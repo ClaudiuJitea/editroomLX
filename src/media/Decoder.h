@@ -77,6 +77,9 @@ public:
     std::vector<float> readRange(double t0, double t1);
     int rate() const;
     double duration() const;
+    /// Where the sound starts in the file's time (its stream's start; 0 when it doesn't say): reading from the start
+    /// gives the sound from here, not from 0.
+    double startTime() const;
 
 private:
     AudioDecoder();
