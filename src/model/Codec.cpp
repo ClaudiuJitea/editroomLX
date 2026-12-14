@@ -846,6 +846,8 @@ QJsonObject encode(const Transcript& t) {
 }
 
 QJsonObject encode(const ColorGrade& g) { return enc(g); }
+QJsonObject encode(const TextStyle& s) { return enc(s); }
+QJsonObject encode(const CaptionStyle& s) { return enc(s); }
 ColorGrade decodeGrade(const QJsonObject& o) {
     try { return decGrade(o, QStringLiteral("grade")); } catch (const DecodeError&) { return ColorGrade(); }
 }

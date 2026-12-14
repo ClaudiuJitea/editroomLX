@@ -117,6 +117,9 @@ std::optional<ProbeResult> Probe::file(const QString& path) {
             r.fps = fr.num > 0 && fr.den > 0 ? av_q2d(fr) : 0;
             r.color = colorOf(fmt.get(), s);
             r.videoCodec = QString::fromLatin1(codec->name);
+            // Transparent footage (ProRes 4444, PNG/QuickTime Animation with alpha…) keeps its alpha.
+            if (const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(AVPixelFormat(par->format)))
+                r.hasAlpha = (d->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         } else if (par->codec_type == AVMEDIA_TYPE_AUDIO && !r.hasAudio) {
             const AVCodec* codec = avcodec_find_decoder(par->codec_id);
             if (!codec) continue;
@@ -268,6 +271,29 @@ struct VideoDecoder::Impl {
         case AV_PIX_FMT_YUV420P: case AV_PIX_FMT_YUVJ420P: format = ER_SRC_YUV420P; break;
         case AV_PIX_FMT_YUV420P10LE: format = ER_SRC_YUV420P10; break;
         default: break;
+        }
+        if (const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(AVPixelFormat(f->format)); d && (d->flags & AV_PIX_FMT_FLAG_ALPHA)) {
+            // Alpha: read as premultiplied RGBA (the Mac reads such tracks as BGRA, since YUV has no alpha).
+            sws = sws_getCachedContext(sws, f->width, f->height, AVPixelFormat(f->format), f->width, f->height, AV_PIX_FMT_RGBA,
+                                       SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (sws) {
+                const int cs = matrix == ER_MATRIX_601 ? SWS_CS_ITU601 : matrix == ER_MATRIX_2020 ? SWS_CS_BT2020 : SWS_CS_ITU709;
+                sws_setColorspaceDetails(sws, sws_getCoefficients(cs), fullRange ? 1 : 0, sws_getCoefficients(cs), 1, 0, 1 << 16, 1 << 16);
+                std::vector<uint8_t> px(size_t(f->width) * f->height * 4);
+                uint8_t* dst[4] = {px.data(), nullptr, nullptr, nullptr};
+                int dstStride[4] = {f->width * 4, 0, 0, 0};
+                sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dstStride);
+                for (size_t i = 0; i < px.size(); i += 4) {
+                    const unsigned a = px[i + 3];
+                    if (a == 255) continue;
+                    for (int k = 0; k < 3; ++k) px[i + k] = uint8_t((px[i + k] * a + 127) / 255);
+                }
+                VideoFrame out = VideoFrame::rgba(f->width, f->height, std::move(px));
+                const int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+                out.time = seconds(ts, tb);
+                if (std::isnan(out.time)) out.time = pos;
+                return out;
+            }
         }
         AVFrame* src = f;
         FramePtr converted;

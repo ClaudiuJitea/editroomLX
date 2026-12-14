@@ -27,6 +27,7 @@ struct vec4 {
     explicit constexpr vec4(float a) : x(a), y(a), z(a), w(a) {}
     constexpr vec4(vec3 v, float d) : x(v.x), y(v.y), z(v.z), w(d) {}
 };
+using uint = uint32_t;
 struct ivec2 { int x = 0, y = 0; ivec2() = default; constexpr ivec2(int a, int b) : x(a), y(b) {} };
 struct ivec3 { int x = 0, y = 0, z = 0; ivec3() = default; constexpr ivec3(int a, int b, int c) : x(a), y(b), z(c) {} };
 
@@ -94,6 +95,25 @@ inline float log(float v) { return std::log(v); }
 
 #define ER_LAYER_PICTURE 0 // a video frame or a still, fitted to the canvas
 #define ER_LAYER_SOLID 1
+#define ER_BLEND_NORMAL 0
+#define ER_BLEND_DARKEN 1
+#define ER_BLEND_MULTIPLY 2
+#define ER_BLEND_COLOR_BURN 3
+#define ER_BLEND_LINEAR_BURN 4
+#define ER_BLEND_LIGHTEN 5
+#define ER_BLEND_SCREEN 6
+#define ER_BLEND_COLOR_DODGE 7
+#define ER_BLEND_ADD 8
+#define ER_BLEND_OVERLAY 9
+#define ER_BLEND_SOFT_LIGHT 10
+#define ER_BLEND_HARD_LIGHT 11
+#define ER_BLEND_DIFFERENCE 12
+#define ER_BLEND_EXCLUSION 13
+#define ER_BLEND_HUE 14
+#define ER_BLEND_SATURATION 15
+#define ER_BLEND_COLOR 16
+#define ER_BLEND_LUMINOSITY 17
+
 #define ER_LAYER_PIXMAP 2  // text: a premultiplied RGBA8 image at a whole-pixel position
 
 struct ErSource {
@@ -132,6 +152,39 @@ struct ErLayer {
     int pixY;
     int upscale;     // 1: enlarged with the spatial upscaler (export), not just stretched
     int transfer;    // ER_TF_*: what its values mean in an HDR project
+    // Effects (ClipEffects), all in the canvas before the clip's transform unless said otherwise.
+    int keyCube;     // float offset of the 48³ premultiplied RGBA green-screen table, or -1
+    int adjustCube;  // float offset of the 32³ Hue/Saturation + Levels table, or -1
+    int blend;       // ER_BLEND_*: how it goes on what's under it
+    int mask;        // 0: none, 1: keeps the inside, 2: keeps the outside
+    float maskX;     // the mask's centre (canvas pixels, y down)…
+    float maskY;
+    float maskHalfW; // …half its size…
+    float maskHalfH;
+    float maskCos;   // …its turn (clockwise, as seen)…
+    float maskSin;
+    float maskRadius; // …its corners' radius…
+    float maskSoft;  // …and the feather in pixels (0.5 or less: a hard edge)
+    float picX0;     // where there's picture (the footage's own edges count; a frame edge doesn't: ±1e9)
+    float picY0;
+    float picX1;
+    float picY1;
+    int shadow;      // 1: a drop shadow under what's showing, once placed (canvas, after the transform)
+    float shadowR;   // its colour (straight)…
+    float shadowG;
+    float shadowB;
+    float shadowA;   // …its opacity…
+    float shadowSigma; // …its blur (σ, canvas pixels)…
+    float shadowDX;  // …and how far it falls (y down)
+    float shadowDY;
+    int grain;       // 1: film grain, in the canvas (after the transform), before the grade
+    float grainCell; // grain size in canvas pixels (at least 1)
+    float grainGain; // the noise's strength
+    float grainRough; // 0…1: coarse clumps mixed in
+    float grainChroma; // the colour noise's strength
+    int grainSeed;   // this frame's pattern (ClipEffects.scramble of the 1/60 s frame)
+    int grainSeed2;
+    int grainSeed3;
 };
 
 struct ErFrame {

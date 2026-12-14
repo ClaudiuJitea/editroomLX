@@ -32,6 +32,8 @@ QImage Thumbnails::fit(const VideoFrame& frame, SourceColor color, int box) {
     L.kind = ER_LAYER_PICTURE;
     L.gradeCube = -1;
     L.colorCube = -1;
+    L.keyCube = -1;
+    L.adjustCube = -1;
     L.wipe = -1;
     L.scale = 1;
     L.opacity = 1;

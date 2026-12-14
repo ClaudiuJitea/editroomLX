@@ -24,8 +24,25 @@ enum class SourceColor {
     pqVision,
 };
 
+/// A Log clip's Exposure, Temperature and Highlights (SourceColor.Camera), applied to the camera's full range before
+/// the conversion, so a bright sky pulled down gets its detail back instead of turning grey. Lowered Highlights also
+/// pull back what's brighter than white here. The grade skips Exposure and Temperature for Log clips.
+struct SourceCamera {
+    double exposure = 0, temperature = 0, recover = 0;
+    bool operator==(const SourceCamera&) const = default;
+    bool isNone() const { return *this == SourceCamera(); }
+    /// Exposure in stops, white balance as channel gains.
+    void gains(double out[3]) const;
+    /// Linear light in, linear light out: the gains, then recovery bending everything above 0.6 down, smoothly.
+    void apply(double c[3]) const;
+};
+
 namespace SourceColors {
 inline constexpr int dimension = 64;
+inline bool isLog(SourceColor k) { return k == SourceColor::appleLog || k == SourceColor::appleLog2; }
+/// The same with a Log clip's camera settings (none for other kinds, or when they change nothing).
+std::tuple<double, double, double> convert(SourceColor kind, double r, double g, double b, const SourceCamera& camera);
+std::shared_ptr<const std::vector<float>> cube(SourceColor kind, const SourceCamera& camera);
 /// One encoded colour to encoded Rec.709, with white (diffuse, not peak) at 1.
 std::tuple<double, double, double> convert(SourceColor kind, double r, double g, double b);
 /// RGBA float data (64³·4, red fastest), or null for `standard`. Made once per kind.

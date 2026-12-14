@@ -104,13 +104,50 @@ double rec709(double x) {
 }
 } // namespace
 
-std::tuple<double, double, double> SourceColors::convert(SourceColor kind, double r, double g, double b) {
-    // Linear light, scaled so the format's reference white is 1.
+void SourceCamera::gains(double out[3]) const {
+    const double w = temperature / 50 * 0.5;
+    out[0] = std::pow(2.0, exposure + w);
+    out[1] = std::pow(2.0, exposure);
+    out[2] = std::pow(2.0, exposure - w);
+}
+
+void SourceCamera::apply(double c[3]) const {
+    double k[3];
+    gains(k);
+    for (int i = 0; i < 3; ++i) c[i] *= k[i];
+    const double p = std::max({c[0], c[1], c[2]});
+    if (!(recover > 0) || !(p > 1e-6)) return;
+    const double x = std::log2(p / 0.6), soft = std::log2(1 + std::pow(2.0, 2 * x)) / 2;
+    const double s = 0.6 * std::pow(2.0, x - 0.8 * recover * soft) / p;
+    for (int i = 0; i < 3; ++i) c[i] *= s;
+}
+
+namespace {
+/// One encoded colour in linear light (the format's reference white at 1), in Rec.709 primaries.
+void linearOf(SourceColor kind, double r, double g, double b, double c[3]) {
     const double lin[3] = {decode(kind, r), decode(kind, g), decode(kind, b)};
-    // The file's primaries to Rec.709.
     const Matrix& m = kind == SourceColor::appleLog2 ? wideGamutTo709() : rec2020To709();
-    double c[3];
     for (int i = 0; i < 3; ++i) c[i] = std::max(0.0, m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2]);
+}
+
+/// Brighter than white rolls off smoothly instead of clipping; scaling all three channels together keeps the hue.
+void rollOff(double c[3], double k) {
+    const double peak = std::max({c[0], c[1], c[2]});
+    if (peak > k) {
+        const double eased = k + (1 - k) * (1 - std::exp(-(peak - k) / (1 - k)));
+        for (int i = 0; i < 3; ++i) c[i] = c[i] * eased / peak;
+    }
+}
+} // namespace
+
+std::tuple<double, double, double> SourceColors::convert(SourceColor kind, double r, double g, double b) {
+    return convert(kind, r, g, b, SourceCamera());
+}
+
+std::tuple<double, double, double> SourceColors::convert(SourceColor kind, double r, double g, double b, const SourceCamera& camera) {
+    double c[3];
+    linearOf(kind, r, g, b, c);
+    if (isLog(kind)) camera.apply(c);
     // iPhone HDR (HLG or PQ with Dolby Vision) is compressed into SDR the way macOS does it: 0.317 × light^0.88 + 0.014,
     // fitted to macOS's own frames of iPhone HLG (within about 2% from shadows to highlights; the small lift fades out
     // toward black, so black stays black). The far greater range above white (sun, sky, lit skin) has room instead of
@@ -126,39 +163,62 @@ std::tuple<double, double, double> SourceColors::convert(SourceColor kind, doubl
             const double scale = target / y;
             for (double& x : c) x *= scale;
             // Darkened, colours read richer than they did; eased a little toward grey, as macOS's conversion is.
-            const double g = y * scale;
-            for (double& x : c) x = g + (x - g) * hdrSaturation;
+            const double gy = y * scale;
+            for (double& x : c) x = gy + (x - gy) * hdrSaturation;
         }
     }
-    // Brighter than white rolls off smoothly instead of clipping; scaling all three channels together keeps the
-    // hue. HDR starts easing sooner, with more to fit in.
-    const double k = hdr ? hdrKnee : knee;
-    const double peak = std::max({c[0], c[1], c[2]});
-    if (peak > k) {
-        const double eased = k + (1 - k) * (1 - std::exp(-(peak - k) / (1 - k)));
-        for (double& x : c) x = x * eased / peak;
-    }
+    // HDR starts easing sooner, with more to fit in.
+    rollOff(c, hdr ? hdrKnee : knee);
     return {rec709(c[0]), rec709(c[1]), rec709(c[2])};
 }
 
-std::shared_ptr<const std::vector<float>> SourceColors::cube(SourceColor kind) {
+std::shared_ptr<const std::vector<float>> SourceColors::cube(SourceColor kind) { return cube(kind, SourceCamera()); }
+
+std::shared_ptr<const std::vector<float>> SourceColors::cube(SourceColor kind, const SourceCamera& cameraIn) {
     if (kind == SourceColor::standard) return nullptr;
+    const SourceCamera camera = isLog(kind) ? cameraIn : SourceCamera();
     static std::mutex lock;
-    static std::shared_ptr<const std::vector<float>> cubes[7];
+    static std::shared_ptr<const std::vector<float>> plain[7];
+    static std::vector<std::pair<std::pair<int, SourceCamera>, std::shared_ptr<const std::vector<float>>>> withCamera;
+    // The file's colours in linear Rec.709, worked out once per Log kind; a Log clip's Exposure dragged only redoes the rest.
+    static std::shared_ptr<const std::vector<double>> linear[2];
     std::lock_guard g(lock);
-    auto& slot = cubes[int(kind)];
-    if (slot) return slot;
     const int n = dimension;
+    if (camera.isNone()) {
+        auto& slot = plain[int(kind)];
+        if (slot) return slot;
+        auto values = std::make_shared<std::vector<float>>(size_t(n) * n * n * 4, 1.0f);
+        for (int b = 0; b < n; ++b)
+            for (int gg = 0; gg < n; ++gg)
+                for (int r = 0; r < n; ++r) {
+                    auto [x, y, z] = convert(kind, double(r) / (n - 1), double(gg) / (n - 1), double(b) / (n - 1));
+                    const size_t i = ((size_t(b) * n + gg) * n + r) * 4;
+                    (*values)[i] = float(x); (*values)[i + 1] = float(y); (*values)[i + 2] = float(z);
+                }
+        slot = values;
+        return slot;
+    }
+    for (const auto& [k, v] : withCamera)
+        if (k.first == int(kind) && k.second == camera) return v;
+    auto& lin = linear[kind == SourceColor::appleLog2 ? 1 : 0];
+    if (!lin) {
+        auto all = std::make_shared<std::vector<double>>(size_t(n) * n * n * 3);
+        for (int b = 0; b < n; ++b)
+            for (int gg = 0; gg < n; ++gg)
+                for (int r = 0; r < n; ++r)
+                    linearOf(kind, double(r) / (n - 1), double(gg) / (n - 1), double(b) / (n - 1), &(*all)[((size_t(b) * n + gg) * n + r) * 3]);
+        lin = all;
+    }
     auto values = std::make_shared<std::vector<float>>(size_t(n) * n * n * 4, 1.0f);
-    for (int b = 0; b < n; ++b)
-        for (int gg = 0; gg < n; ++gg)
-            for (int r = 0; r < n; ++r) {
-                auto [x, y, z] = convert(kind, double(r) / (n - 1), double(gg) / (n - 1), double(b) / (n - 1));
-                const size_t i = ((size_t(b) * n + gg) * n + r) * 4;
-                (*values)[i] = float(x); (*values)[i + 1] = float(y); (*values)[i + 2] = float(z);
-            }
-    slot = values;
-    return slot;
+    for (size_t j = 0; j < size_t(n) * n * n; ++j) {
+        double c[3] = {(*lin)[j * 3], (*lin)[j * 3 + 1], (*lin)[j * 3 + 2]};
+        camera.apply(c);
+        rollOff(c, knee);
+        (*values)[j * 4] = float(rec709(c[0])); (*values)[j * 4 + 1] = float(rec709(c[1])); (*values)[j * 4 + 2] = float(rec709(c[2]));
+    }
+    if (withCamera.size() > 40) withCamera.clear();
+    withCamera.push_back({{int(kind), camera}, values});
+    return values;
 }
 
 const char* SourceColors::name(SourceColor kind) {

@@ -96,6 +96,33 @@ class TestGpu : public QObject {
             BuildOptions o; o.renderW = 1280; o.renderH = 720; o.upscale = true;
             out.push_back({QStringLiteral("upscale"), *CompositionBuilder::build(p, m, o), 1.0, frames});
         }
+        for (int variant = 0; variant < 3; ++variant) {
+            // The effects: a masked, feathered, shadowed picture with grain and Hue/Saturation + Levels, over a
+            // green-screen-keyed video, blended (screen, then a colour mode) and half-faded; a Log clip's camera.
+            Project p;
+            MediaAsset im; im.kind = MediaKind::image; im.name = "im"; im.path = "/x/im.png";
+            p.assets = {v, im};
+            Clip c(p.videoTracks[0].id, ClipKind::video, 0, 5); c.assetID = v.id;
+            ChromaKey key; key.threshold = 55; c.greenScreen = key;
+            ColorGrade lg; lg.exposure = 0.7; lg.temperature = 20; lg.highlightsLevel = -60;
+            if (variant == 2) c.grade = lg;
+            Clip s(p.videoTracks[1].id, ClipKind::image, 0, 5); s.assetID = im.id;
+            ClipMask mk; mk.width = 0.5; mk.height = 0.45; mk.rotation = 17; mk.corners = 40; mk.feather = variant == 0 ? 30 : 0;
+            mk.shadow = 60; mk.keepOutside = variant == 1;
+            s.mask = mk;
+            FilmGrain gr; gr.amount = 70; gr.roughness = 40; s.grain = gr;
+            HueSaturation hs; hs.shifts[HueSaturation::Range::master] = {25, -30, 5}; s.hueSaturation = hs;
+            LevelsAdjust lv; lv.black = 20; lv.white = 230; lv.midtones = 1.3; s.levels = lv;
+            ClipBlend bl; bl.mode = variant == 0 ? BlendMode::screen : variant == 1 ? BlendMode::color : BlendMode::softLight; bl.opacity = 80;
+            s.blend = bl;
+            ClipTransform tr; tr.scale = 0.8; tr.x = 0.07; tr.y = -0.04; s.transform = tr;
+            Clip sol(p.videoTracks[1].id, ClipKind::solid, 5, 5); sol.color = {0.8, 0.2, 0.5, 1, {}};
+            p.clips = {c, s, sol};
+            MediaRuntime rv; rv.color = variant == 2 ? SourceColor::appleLog : SourceColor::standard; m.runtimes[v.id] = rv;
+            MediaRuntime ri; ri.still = still; m.runtimes[im.id] = ri;
+            auto frames = [nv12](int, const PlanLayer&, double) { return std::optional<VideoFrame>(nv12); };
+            out.push_back({QStringLiteral("effects-%1").arg(variant), build(p, 320, 180), 2.2, frames});
+        }
         for (bool hlgOut : {true, false}) {
             // An HDR project: an HLG clip, graded, dissolving into an SDR one, a title and a half-faded solid over them;
             // as HLG for the export, and as SDR for the viewer.

@@ -65,6 +65,7 @@ void MediaStore::adopt(const MediaAsset& a, const ProbeResult& p) {
     e->runtime.length = p.duration;
     e->runtime.width = p.width;
     e->runtime.height = p.height;
+    e->runtime.hasAlpha = p.hasAlpha;
     e->hasAudio = p.hasAudio;
     if (p.hasVideo) e->frames = ChunkCache::create(e->path);
     {
@@ -89,6 +90,9 @@ void MediaStore::loadStill(const MediaAsset& a) {
     e->runtime.still = *frame;
     e->runtime.width = frame->width;
     e->runtime.height = frame->height;
+    if (const auto* px = frame->bytes())
+        for (size_t i = 3; i < px->size(); i += 4)
+            if ((*px)[i] != 255) { e->runtime.hasAlpha = true; break; }
     e->path = readPath(a);
     entries_[a.id] = e;
     QMetaObject::invokeMethod(this, [this] { emit stillLoaded(); emit visualChanged(); }, Qt::QueuedConnection);

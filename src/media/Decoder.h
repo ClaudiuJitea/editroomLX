@@ -21,6 +21,8 @@ struct ProbeResult {
     double fps = 0;
     int orientation = 1;
     SourceColor color = SourceColor::standard;
+    /// The video has an alpha channel (kept: such frames come as premultiplied RGBA).
+    bool hasAlpha = false;
     double videoStart = 0, videoEnd = 0, audioEnd = 0;
     int audioRate = 0;
     int audioChannels = 0;

@@ -34,6 +34,9 @@ QByteArray compactBytes(const SavedDocument& d);
 
 /// One grade, for tests (the Mac's GRADE LEVELS check reads a grade from before its levels existed).
 QJsonObject encode(const ColorGrade& g);
+/// A title's or the captions' look, as saved (also a cache key for what's drawn from it).
+QJsonObject encode(const TextStyle& s);
+QJsonObject encode(const CaptionStyle& s);
 ColorGrade decodeGrade(const QJsonObject& o);
 
 QJsonObject encode(const Transcript& t);

@@ -24,6 +24,8 @@ struct MediaRuntime {
     /// The file's length, which a reversed clip's source time is counted back from.
     double length = 0;
     int width = 0, height = 0;
+    /// Transparent footage keeps its alpha and the layers under it (and isn't put through the upscaler).
+    bool hasAlpha = false;
 };
 
 class MediaInfo {
@@ -57,6 +59,20 @@ struct PlanLayer {
     double length = 0;
     int orientation = 1;
     SourceColor color = SourceColor::standard;
+    /// A Log clip's Exposure, Temperature and Highlights, applied in its conversion.
+    SourceCamera camera;
+    /// Transparent footage: keeps its alpha and isn't put through the upscaler.
+    bool hasAlpha = false;
+    /// The fitted picture fills the whole canvas with no transparent edges (lets covered layers be skipped).
+    bool fillsCanvas = false;
+    // Effects that are on (none for titles; Hue/Saturation and Levels only for footage).
+    std::optional<ClipMask> mask;
+    std::optional<ChromaKey> greenScreen;
+    std::optional<FilmGrain> grain;
+    std::optional<ClipBlend> blend;
+    std::optional<TextShadow> dropShadow;
+    /// The green-screen table (48³, premultiplied) and Hue/Saturation + Levels (32³), when there's one.
+    std::shared_ptr<const std::vector<float>> keyCube, adjustCube;
     // Image
     std::optional<VideoFrame> still;
     // Solid (premultiplied in the kernel)
@@ -65,6 +81,9 @@ struct PlanLayer {
     std::shared_ptr<const Pixmap> text;
 
     double opacity(double t) const;
+    /// True when this layer is fully opaque and covers every pixel of the canvas at t, so what's under it needn't be
+    /// decoded or drawn (RenderLayer.occludesCanvas).
+    bool occludesCanvas(double t, double opacity) const;
     /// For a wipe in progress, how much of the picture (from the left) is showing.
     std::optional<double> wipe(double t) const;
     /// The file time a video layer shows at timeline time t (with the Mac's 1e-4 nudge).
@@ -77,6 +96,8 @@ struct CaptionPlanLayer {
     QStringList words;
     std::optional<int> lit;
     CaptionStyle style;
+    /// How many of the words show (the rest are yet to be said); none shows them all.
+    std::optional<int> shown;
 };
 
 struct RenderPlan {
@@ -142,10 +163,11 @@ std::shared_ptr<const Pixmap> image(const TextStyle& style, int canvasW, int can
 }
 
 namespace CaptionRenderer {
-/// Each caption, split by word when the word being said lights up.
+/// Each caption, split by word when the word being said lights up or words appear as they're said.
 std::vector<CaptionPlanLayer> layers(const std::vector<CaptionBlock>& blocks, const CaptionStyle& style);
-/// The caption placed on a frame of this size (cached, 400 entries).
-std::shared_ptr<const Pixmap> image(const QStringList& words, std::optional<int> lit, const CaptionStyle& style, int outW, int outH);
+/// The caption placed on a frame of this size (drawn once and kept, up to 48 MB of pictures).
+std::shared_ptr<const Pixmap> image(const QStringList& words, std::optional<int> lit, const CaptionStyle& style, int outW, int outH,
+                                    std::optional<int> shown = std::nullopt);
 }
 
 } // namespace er
