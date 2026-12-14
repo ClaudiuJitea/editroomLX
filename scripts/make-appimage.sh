@@ -13,8 +13,10 @@ set -euo pipefail
 tools=${1:?folder with the linuxdeploy AppImages}
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
+# Built with the limits PROMPT.md sets (4 jobs, memory capped), so the machine stays usable.
+cap() { systemd-run --user --scope -p MemoryMax=7G -p MemorySwapMax=0 --quiet nice -n 15 "$@"; }
 cmake --preset release
-cmake --build --preset release
+cap cmake --build --preset release -j4
 rm -rf build/AppDir
 DESTDIR="$here/build/AppDir" cmake --install build/release --prefix /usr
 chmod +x "$tools"/linuxdeploy*.AppImage

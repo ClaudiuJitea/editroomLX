@@ -1,4 +1,4 @@
-// The README's screenshots, staged in the Grey theme: the editor with a cut, the grade and the title inspectors,
+// The README's screenshots, staged in the Grey theme: the editor with a cut, the grade, effects, sound, keyframes and title inspectors,
 // Magic (the box, the thinking scene, the cursors), Settings and Export. Run by scripts/make-readme-shots.sh, which
 // makes the demo footage first; skipped without ER_SHOTS and ER_README_MEDIA.
 #include "mcp/MCPServer.h"
@@ -33,7 +33,7 @@ class TestReadme : public QObject {
     Controller* c = nullptr;
     std::map<QString, MediaAsset> assets;
     QTemporaryDir projects;
-    Uuid graded, title;
+    Uuid graded, title, effected, panned, voiced;
 
     void settle(int ms = 400) { QTest::qWait(ms); }
     void save(QWidget* widget, const char* name) { widget->grab().save(shots + u'/' + QLatin1String(name) + QStringLiteral(".png")); }
@@ -81,6 +81,24 @@ private slots:
                 v.assetID = a.id;
                 v.linkID = link;
                 if (k == 1) v.transitionIn = Transition{TransitionKind::dissolve, 0.6, {}};
+                if (k == 2) {
+                    // 1.2–1.3's picture effects: a feathered, rounded mask (its handles show in the viewer), warmer
+                    // greens and a touch more contrast in Levels.
+                    ClipMask m; m.width = 0.62; m.height = 0.7; m.feather = 40; m.corners = 30; v.mask = m;
+                    HueSaturation hs;
+                    hs.shifts[HueSaturation::Range::master].saturation = 12;
+                    hs.shifts[HueSaturation::Range::greens].hue = -12;
+                    v.hueSaturation = hs;
+                    LevelsAdjust lv; lv.black = 12; lv.white = 238; lv.midtones = 1.1; v.levels = lv;
+                    effected = v.id;
+                }
+                if (k == 3) {
+                    // An X move: a pan across the frame over the clip.
+                    ClipTransform tr; tr.scale = 1.35; tr.x = 0.12;
+                    tr.xMove = AxisMove::starter(ZoomMove::Mode::zoomIn, -0.12, 3.0);
+                    v.transform = tr;
+                    panned = v.id;
+                }
                 if (k == 0) {
                     ColorGrade g; g.look = QStringLiteral("Teal and orange"); g.contrast = 12; g.saturation = 10; v.grade = g; graded = v.id;
                     // 1.2–1.3's effects: a little film grain, and Voice Isolation on its sound.
@@ -90,7 +108,11 @@ private slots:
                 s.assetID = a.id;
                 s.linkID = link;
                 s.gainDB = -14;
-                if (k == 0) s.voiceIsolation = VoiceIsolation();
+                if (k == 0) {
+                    s.voiceIsolation = VoiceIsolation();
+                    Equalizer eq; eq.bass = -2; eq.mid = 3; eq.treble = 2; eq.cutRumble = true; s.eq = eq;
+                    voiced = s.id;
+                }
                 p.clips.push_back(v);
                 p.clips.push_back(s);
                 t += 3.0;
@@ -144,6 +166,39 @@ private slots:
         c->model().seek(1.6);
         settle(1500);
         save(w.get(), "titles");
+    }
+
+    /// Only these Inspector sections open (the rest folded), so the shot shows them.
+    void unfold(std::initializer_list<const char*> open) {
+        for (const char* t : {"Playback", "Transform", "Transitions", "Fade", "Grade", "Hue/Saturation", "Levels", "Mask",
+                              "Grain", "Voice Isolation", "Equalizer", "Video fade", "Audio fade", "Blend", "Drop Shadow", "Green Screen"})
+            QSettings().setValue(QStringLiteral("inspector.collapsed.") + QLatin1String(t), true);
+        for (const char* t : open) QSettings().setValue(QStringLiteral("inspector.collapsed.") + QLatin1String(t), false);
+    }
+
+    void effects() {
+        unfold({"Mask", "Hue/Saturation", "Levels"});
+        c->model().setSelection({effected});
+        c->model().seek(7.4);
+        settle(2500);
+        save(w.get(), "effects");
+    }
+
+    void sound() {
+        unfold({"Voice Isolation", "Equalizer"});
+        c->model().setSelection({voiced});
+        c->model().seek(1.2);
+        settle(1500);
+        save(w.get(), "sound");
+    }
+
+    void keyframes() {
+        unfold({"Transform"});
+        c->model().setSelection({panned});
+        c->model().seek(9.9);
+        settle(2500);
+        save(w.get(), "keyframes");
+        for (const QString& k : QSettings().allKeys()) if (k.startsWith(QStringLiteral("inspector.collapsed."))) QSettings().remove(k);
     }
 
     void magicBox() {

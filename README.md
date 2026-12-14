@@ -18,13 +18,21 @@ C++20, Qt 6 and Vulkan. GPU where it helps, everything on your computer.</p>
 | | |
 |:--|:--|
 | **Timeline.** Trim, split, move with linked sound, Alt-copy, snapping, markers, in/out, fades, gain lines, dissolves and other transitions (drag their edges), keyframed speed ramps, zooms and X/Y moves. Name tracks. Skim clips in Media by hovering. Every change is one undo step. Several projects open as tabs, with copy and paste between them. | **Titles and captions.** Any font, size and colour, with outline, shadow, letter spacing and fades. Captions come from what's said in your clips, heard on this computer, with one shared look you place in the viewer. |
-| **Colour.** Looks (Teal and orange, Film print, Mono…), exposure, contrast, saturation, three grade wheels with a brightness for each range, Hue/Saturation, Levels and .cube LUTs, and a switch to compare without the grade. Effects: masks, green screen, drop shadow, blend modes and film grain, copied between clips with Copy and Paste Properties. HDR (HLG, PQ) and Apple Log brought to Rec.709, or HDR projects kept in HLG. | **Sound.** Waveforms, per-track meters and solo, ducking under dialogue, an equalizer with presets, loudness targets (-14 / -16 / -23 LUFS) reached with a true-peak limiter, time-stretched speed changes. |
-| **Fast.** One Vulkan compositor kernel (with an identical OpenMP CPU path): a 4K frame with three layers, a grade and a title in ~16 ms on Iris Xe. Hardware decode (VA-API, Vulkan Video, NVDEC) with zero-copy DMA-BUFs: 4K 10-bit HEVC at ~265 fps. | **Export.** H.264 or HEVC through hardware encoders (VA-API, NVENC, Vulkan), 10-bit HEVC in HLG for HDR projects, FSR 1 EASU upscaling, libx264/libopenh264 fallback, WAV, FCPXML for Final Cut, vertical and square crops, and a background queue. |
+| **Colour.** Looks (Teal and orange, Film print, Mono…), exposure, contrast, saturation, three grade wheels with a brightness for each range, Hue/Saturation, Levels and .cube LUTs, and a switch to compare without the grade. Effects: masks, green screen, drop shadow, blend modes and film grain, copied between clips with Copy and Paste Properties. HDR (HLG, PQ) and Apple Log brought to Rec.709, or HDR projects kept in HLG. | **Sound.** Waveforms, per-track meters and solo, ducking under dialogue, Voice Isolation (the voice kept, the room and the noise turned down), an equalizer with presets, loudness targets (-14 / -16 / -23 LUFS) reached with a true-peak limiter, time-stretched speed changes. |
+| **Fast.** One Vulkan compositor kernel (with an identical OpenMP CPU path): a 4K frame with three layers, a grade and a title in ~15 ms on Iris Xe, ~30 ms with Hue/Saturation, Levels, grain and a blend on top. Hardware decode (VA-API, Vulkan Video, NVDEC) with zero-copy DMA-BUFs: 4K 10-bit HEVC at ~265 fps. | **Export.** H.264 or HEVC through hardware encoders (VA-API, NVENC, Vulkan), 10-bit HEVC in HLG for HDR projects, FSR 1 EASU upscaling, libx264/libopenh264 fallback, WAV, FCPXML for Final Cut, vertical and square crops, and a background queue. |
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/titles.png" alt="Titles, with their own inspector"><br><sub>Titles, with their own inspector</sub></td>
-    <td width="50%"><img src="docs/images/export.png" alt="Export"><br><sub>Export</sub></td>
+    <td width="50%"><img src="docs/images/effects.png" alt="Effects: a mask with its handles in the viewer, Hue/Saturation and Levels"><br><sub>Effects: a mask (sized and moved in the viewer), Hue/Saturation, Levels</sub></td>
+    <td width="50%"><img src="docs/images/keyframes.png" alt="An X move: a pan across the frame, with its graph"><br><sub>Keyframes: an X move and its graph</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/sound.png" alt="Voice Isolation and the Equalizer on a clip's sound"><br><sub>Voice Isolation and the Equalizer</sub></td>
+    <td width="50%"><img src="docs/images/titles.png" alt="Titles, with outline, shadow and letter spacing"><br><sub>Titles: outline, shadow, letter spacing</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/export.png" alt="Export"><br><sub>Export: hardware H.264/HEVC, loudness targets, FCPXML</sub></td>
+    <td width="50%"></td>
   </tr>
 </table>
 
