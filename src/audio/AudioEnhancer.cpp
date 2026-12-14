@@ -23,31 +23,38 @@ constexpr int kRate = 48000;
 
 struct Failed { QString message; };
 
-/// Interleaved stereo floats kept in a file on disk (beside the stems) and mapped, so an hour of sound doesn't sit in
-/// memory: the Mac's scratch CAF files.
+/// Interleaved stereo floats: in memory for a file of up to about 7 minutes (the three of them half a gigabyte at most),
+/// otherwise kept in a file on disk beside the stems and mapped (the Mac's scratch CAF files), so an hour of sound
+/// doesn't sit in memory. Mapped files on a busy disk can stall on writeback, so short ones stay off it.
 class Scratch {
 public:
-    explicit Scratch(const QString& dir)
-        : file_(dir + QStringLiteral("/scratch-") + QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".f32")) {}
+    static constexpr long long inMemory = 48000LL * 60 * 7;
+    Scratch(const QString& dir, bool memory)
+        : memory_(memory),
+          file_(dir + QStringLiteral("/scratch-") + QUuid::createUuid().toString(QUuid::WithoutBraces) + QStringLiteral(".f32")) {}
     ~Scratch() {
+        if (memory_) return;
         if (data_) file_.unmap(reinterpret_cast<uchar*>(data_));
         file_.close();
         file_.remove();
     }
-    bool open() { return file_.open(QIODevice::ReadWrite | QIODevice::Truncate); }
+    bool open() { return memory_ || file_.open(QIODevice::ReadWrite | QIODevice::Truncate); }
     void append(const float* x, long long frames) {
-        file_.write(reinterpret_cast<const char*>(x), frames * 8);
+        if (memory_) buffer_.insert(buffer_.end(), x, x + frames * 2);
+        else file_.write(reinterpret_cast<const char*>(x), frames * 8);
         frames_ += frames;
     }
-    /// `frames` of silence, mapped.
+    /// `frames` of silence, ready.
     bool create(long long frames) {
-        if (!open() || !file_.resize(frames * 8)) return false;
         frames_ = frames;
+        if (memory_) { buffer_.assign(size_t(frames) * 2, 0.0f); return map(); }
+        if (!open() || !file_.resize(frames * 8)) return false;
         return map();
     }
     bool map() {
-        file_.flush();
         if (frames_ == 0) return false;
+        if (memory_) { data_ = buffer_.data(); return true; }
+        file_.flush();
         data_ = reinterpret_cast<float*>(file_.map(0, frames_ * 8));
         return data_ != nullptr;
     }
@@ -55,7 +62,9 @@ public:
     long long frames() const { return frames_; }
 
 private:
+    bool memory_;
     QFile file_;
+    std::vector<float> buffer_;
     float* data_ = nullptr;
     long long frames_ = 0;
 };
@@ -286,10 +295,12 @@ bool render(const QString& source, const Stems& to, const std::function<void(dou
         // 1. The file's sound, as floats at 48 kHz, lined up with the file's time (silence before a late start).
         auto dec = AudioDecoder::open(source, kRate);
         if (!dec) throw Failed{QStringLiteral("Couldn't read the sound.")};
-        Scratch original(dir);
+        const long long expected = std::max<long long>(1, (long long)((dec->startTime() + dec->duration()) * kRate));
+        // EDITROOM_ENHANCE_ON_DISK=1 puts even a short file's scratch on disk (tests).
+        const bool memory = expected <= Scratch::inMemory && !qEnvironmentVariableIsSet("EDITROOM_ENHANCE_ON_DISK");
+        Scratch original(dir, memory);
         if (!original.open()) throw Failed{QStringLiteral("Couldn't write the sound.")};
         {
-            const long long expected = std::max<long long>(1, (long long)(dec->duration() * kRate));
             std::vector<float> buf(size_t(1 << 15) * 2, 0.0f);
             for (long long pad = std::llround(dec->startTime() * kRate); pad > 0;) {
                 const long long n = std::min<long long>(pad, 1 << 15);
@@ -312,7 +323,7 @@ bool render(const QString& source, const Stems& to, const std::function<void(dou
 
         // 2. The voice on its own (RNNoise, each channel), put back in time: its one-frame delay taken off, then what's
         // left of any delay measured from the sound itself, as the Mac does after Apple's isolation.
-        Scratch isolatedFile(dir);
+        Scratch isolatedFile(dir, memory);
         if (!isolatedFile.create(frames)) throw Failed{QStringLiteral("Couldn't write the sound.")};
         float* B = isolatedFile.data();
         {
@@ -398,7 +409,7 @@ bool render(const QString& source, const Stems& to, const std::function<void(dou
             finishVoice(B, 0);
         } else {
             const double target = loudness(A, frames).value_or(*level);
-            Scratch polishedFile(dir);
+            Scratch polishedFile(dir, memory);
             if (!polishedFile.create(frames)) throw Failed{QStringLiteral("Couldn't write the sound.")};
             float* C = polishedFile.data();
             long long written = 0;

@@ -160,24 +160,95 @@ const std::array<std::array<float, 2 * TruePeakDetector::half>, 3>& phases() {
 }
 } // namespace
 
-float TruePeakDetector::push(float l, float r) {
-    const int n = 2 * half;
-    left_[size_t(head_)] = l;
-    right_[size_t(head_)] = r;
+float TruePeakDetector::pushAbove(float l, float r, float floor) {
+    constexpr int n = 2 * half;
+    left_[size_t(head_)] = left_[size_t(head_ + n)] = l;
+    right_[size_t(head_)] = right_[size_t(head_ + n)] = r;
     head_ = (head_ + 1) % n;
-    // Oldest is at `head`: the frame `half` back sits at index half - 1 from the oldest.
-    const int at = (head_ + half - 1) % n;
-    float peak = std::max(std::abs(left_[size_t(at)]), std::abs(right_[size_t(at)]));
-    for (const auto& c : phases()) {
+    // The last n frames in a row, oldest first; the frame `half` back sits at half - 1.
+    const float* wl = left_.data() + head_;
+    const float* wr = right_.data() + head_;
+    float peak = std::max(std::abs(wl[half - 1]), std::abs(wr[half - 1]));
+    static const auto& filters = phases();
+    // The most any phase can give: the window's largest sample times its coefficients' total size (a little over 1,
+    // rounded up a hair against float rounding in the sums).
+    static const float reach = [] {
+        float most = 0;
+        for (const auto& c : phases()) {
+            float sum = 0;
+            for (float v : c) sum += std::abs(v);
+            most = std::max(most, sum);
+        }
+        return most * 1.0001f;
+    }();
+    if (floor >= 0) {
+        float m = 0;
+#pragma omp simd reduction(max : m)
+        for (int j = 0; j < n; ++j) {
+            const float a = std::abs(wl[j]), b = std::abs(wr[j]);
+            m = m > a ? m : a;
+            m = m > b ? m : b;
+        }
+        if (m * reach <= floor) return peak;
+    }
+    for (const auto& c : filters) {
         float a = 0, b = 0;
         for (int j = 0; j < n; ++j) {
-            const int k = (head_ + j) % n;
-            a += c[size_t(j)] * left_[size_t(k)];
-            b += c[size_t(j)] * right_[size_t(k)];
+            a += c[size_t(j)] * wl[j];
+            b += c[size_t(j)] * wr[j];
         }
         peak = std::max({peak, std::abs(a), std::abs(b)});
     }
     return peak;
+}
+
+float TruePeakDetector::highest(const float* stereo, size_t frames) {
+    constexpr int n = 2 * half;
+    constexpr size_t block = 4096;
+    float most = 0;
+    // The window so far (the last n − 1 frames, as push keeps them), then the block, a channel at a time.
+    std::vector<float> l(block + n - 1), r(block + n - 1);
+    static const auto& filters = phases();
+    for (size_t at = 0; at < frames; at += block) {
+        const size_t m = std::min(block, frames - at);
+        for (int j = 0; j < n - 1; ++j) {
+            l[size_t(j)] = left_[size_t(head_ + 1 + j)];
+            r[size_t(j)] = right_[size_t(head_ + 1 + j)];
+        }
+        for (size_t i = 0; i < m; ++i) {
+            l[n - 1 + i] = stereo[(at + i) * 2];
+            r[n - 1 + i] = stereo[(at + i) * 2 + 1];
+        }
+        // Output t is what push gives for frame at + t: the window l[t … t + n − 1]. Each sum runs over the taps in
+        // the same order as push's, so the values are the same; the loop runs across frames, which vectorises.
+        // (omp simd: GCC's -O2 won't vectorise these on its own; each output is its own sum, so lanes change nothing.)
+        const float* lp = l.data();
+        const float* rp = r.data();
+#pragma omp simd reduction(max : most)
+        for (size_t t = 0; t < m; ++t) {
+            const float a = std::abs(lp[t + half - 1]), b = std::abs(rp[t + half - 1]);
+            most = std::max(most, std::max(a, b));
+        }
+        for (const auto& c : filters) {
+            const float* cp = c.data();
+            for (const float* xs : {lp, rp}) {
+#pragma omp simd reduction(max : most)
+                for (size_t t = 0; t < m; ++t) {
+                    float a = 0;
+                    for (int j = 0; j < n; ++j) a += cp[j] * xs[t + size_t(j)];
+                    most = std::max(most, std::abs(a));
+                }
+            }
+        }
+        // The window as push would leave it: the last n frames written twice, oldest at head 0.
+        for (int j = 0; j < n; ++j) {
+            const size_t k = m + size_t(j) - 1;
+            left_[size_t(j)] = left_[size_t(j + n)] = l[k];
+            right_[size_t(j)] = right_[size_t(j + n)] = r[k];
+        }
+        head_ = 0;
+    }
+    return most;
 }
 
 PeakLimiter::PeakLimiter(double ceilingDB)
@@ -199,7 +270,7 @@ std::vector<float> PeakLimiter::flush() {
 
 void PeakLimiter::step(float& l, float& r) {
     // The gain allowed for the frame `half` back.
-    const float peak = detector_.push(l, r);
+    const float peak = detector_.pushAbove(l, r, ceiling_);
     const float allowed = peak > ceiling_ ? ceiling_ / peak : 1.0f;
     while (window_.size() > windowStart_ && window_.back().second >= allowed) window_.pop_back();
     window_.emplace_back(frame_, allowed);

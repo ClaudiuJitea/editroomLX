@@ -8,3 +8,6 @@ target_compile_options(editroom_audio PRIVATE -Wall -Wextra -Wno-unknown-pragmas
 set_source_files_properties(AudioStream.cpp AudioScrubber.cpp PROPERTIES COMPILE_OPTIONS "-w")
 # Optimised in every build: unoptimised, making a file's Voice Isolation stems takes minutes.
 set_source_files_properties(AudioEnhancer.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+# The true-peak filters and the equalizer, for x86-64-v3 (AVX2, FMA) as whisper.cpp already makes the package need:
+# eight lanes, not four, in the meter's export passes.
+set_source_files_properties(Equalizer.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")

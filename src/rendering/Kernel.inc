@@ -6,6 +6,9 @@
 //   int er_byte(ErSource s, int byteOffset);   int er_u16(ErSource s, int byteOffset);   float er_cubef(int index);
 //   ivec2 er_u16x2(ErSource s, int byteOffset);   (two little-endian u16s: the shader reads them as one word)
 // (Offsets are within the source; the source's `pad0` is its index, for hosts that keep sources apart.)
+// ER_NO_EFFECTS builds it without the clip effects (green screen, mask, grain, shadow, Hue/Saturation and Levels,
+// blend modes): the GPU's lean pipeline, for frames that use none of them. Unused, their code still costs a quarter
+// more GPU time per frame (registers held for paths not taken), so frames without them shouldn't pay for it.
 // Coordinates are y-down, in pixels, with pixel centres at +0.5. Core Image is y-up; every y term was
 // turned around when the frame was described (RenderPlan), so the maths here has no y flips.
 
@@ -268,7 +271,7 @@ ER_INLINE float er_phi(float x) {
 }
 
 /// How far q is outside the mask's rounded rectangle (negative inside what's kept), in canvas pixels.
-ER_INLINE float er_mask_shape(ErLayer L, vec2 q) {
+ER_INLINE float er_mask_shape(ER_IN(ErLayer) L, vec2 q) {
     float dx = q.x - L.maskX;
     float dy = q.y - L.maskY;
     // Into the mask's own frame: turned back by its (clockwise) rotation.
@@ -283,7 +286,7 @@ ER_INLINE float er_mask_shape(ErLayer L, vec2 q) {
 }
 
 /// How far q is outside the picture, counting only edges inside the frame (W × H) when `inner` is set.
-ER_INLINE float er_picture_distance(ErLayer L, vec2 q, float W, float H, bool inner) {
+ER_INLINE float er_picture_distance(ER_IN(ErLayer) L, vec2 q, float W, float H, bool inner) {
     float d = -1.0e9;
     if (!inner || L.picX0 > 0.5) d = max(d, L.picX0 - q.x);
     if (!inner || L.picY0 > 0.5) d = max(d, L.picY0 - q.y);
@@ -296,7 +299,7 @@ ER_INLINE float er_picture_distance(ErLayer L, vec2 q, float W, float H, bool in
 /// picture (the footage's own edges are edges too, the frame's aren't), shrunk by the feather and softened by half
 /// of it, so the fade sits inside the edge. The shrink and blur are worked out from the distance to the edge
 /// (exact for a straight edge; corners come out a touch rounder).
-ER_INLINE float er_mask_alpha(ErLayer L, vec2 q, float W, float H) {
+ER_INLINE float er_mask_alpha(ER_IN(ErLayer) L, vec2 q, float W, float H) {
     float d = max(er_mask_shape(L, q), er_picture_distance(L, q, W, H, true));
     if (L.maskSoft <= 0.5) return er_clamp01(0.5 - d);
     return er_phi(-(d + L.maskSoft) / (L.maskSoft * 0.5));
@@ -340,7 +343,7 @@ ER_INLINE float er_signed_noise(float x, float y, uint seed) {
 
 /// ClipEffects.grain on a premultiplied colour at canvas point P: fine grain with coarser clumps mixed in by the
 /// roughness, a little colour, strongest in the midtones ((0.3 + 0.7 · 4y(1 − y)) · (1 − 0.25y)), where the picture is.
-ER_INLINE vec4 er_grain(ErLayer L, vec4 c, vec2 P) {
+ER_INLINE vec4 er_grain(ER_IN(ErLayer) L, vec4 c, vec2 P) {
     if (c.w <= 0.0) return c;
     float x = P.x / L.grainCell;
     float y = P.y / L.grainCell;
@@ -365,7 +368,7 @@ ER_INLINE vec4 er_grain(ErLayer L, vec4 c, vec2 P) {
 }
 
 /// The clip's transform undone: canvas point P to the frame before it was scaled about the centre and moved.
-ER_INLINE vec2 er_untransform(ErLayer L, vec2 P, float W, float H) {
+ER_INLINE vec2 er_untransform(ER_IN(ErLayer) L, vec2 P, float W, float H) {
     if (L.scale == 1.0 && L.offsetX == 0.0 && L.offsetY == 0.0) return P;
     return vec2((P.x - W * 0.5 - L.offsetX) / L.scale + W * 0.5, (P.y - H * 0.5 - L.offsetY) / L.scale + H * 0.5);
 }
@@ -373,7 +376,7 @@ ER_INLINE vec2 er_untransform(ErLayer L, vec2 P, float W, float H) {
 /// ClipEffects.shadow: how much of the shadow falls on P, from the outline of what's showing (picture, wipe and
 /// mask), blurred and moved. The blur is worked out from the distance to that outline, so it follows the shape's
 /// edges, not what a green screen or a transparent picture took out inside it.
-ER_INLINE float er_shadow_cover(ErLayer L, vec2 P, float W, float H) {
+ER_INLINE float er_shadow_cover(ER_IN(ErLayer) L, vec2 P, float W, float H) {
     vec2 q = er_untransform(L, vec2(P.x - L.shadowDX, P.y - L.shadowDY), W, H);
     float d = er_picture_distance(L, q, W, H, false);
     if (L.wipe >= 0.0) d = max(d, q.x - W * L.wipe);
@@ -394,7 +397,7 @@ ER_INLINE float er_shadow_cover(ErLayer L, vec2 P, float W, float H) {
 }
 
 /// One layer's premultiplied colour at canvas point P, before its opacity.
-ER_INLINE vec4 er_layer_picture(ErLayer L, vec2 P, ErFrame F) {
+ER_INLINE vec4 er_layer_picture(ER_IN(ErLayer) L, vec2 P, ErFrame F) {
     float W = float(F.canvasW);
     float H = float(F.canvasH);
     vec2 q = er_untransform(L, P, W, H);
@@ -419,23 +422,29 @@ ER_INLINE vec4 er_layer_picture(ErLayer L, vec2 P, ErFrame F) {
     // An HDR project: what the layer's values mean, into the working space (SDR at standard white).
     if (F.hdr != ER_HDR_OFF) c = er_to_working(c, L.transfer);
     // Green screen, then the mask, on the clip's own picture (before the transform, so the mask goes with it).
+#ifndef ER_NO_EFFECTS
     c = er_apply_cube_alpha(c, L.keyCube, 48);
     if (L.mask != 0) c = c * er_mask_alpha(L, q, W, H);
     // Grain before the grade, as film's is in the picture before it's printed or graded; where the clip is in the
     // frame, so it's the same size on a smaller clip.
     if (L.grain != 0) c = er_grain(L, c, P);
     return er_apply_grade(c, L.gradeCube, L.adjustCube, F.hdr);
+#else
+    return er_apply_grade(c, L.gradeCube, -1, F.hdr);
+#endif
 }
 
 /// One layer's premultiplied colour at canvas point P: its picture over its shadow, then its opacity.
-ER_INLINE vec4 er_layer_color(ErLayer L, vec2 P, ErFrame F) {
+ER_INLINE vec4 er_layer_color(ER_IN(ErLayer) L, vec2 P, ErFrame F) {
     vec4 c = er_layer_picture(L, P, F);
+#ifndef ER_NO_EFFECTS
     if (L.shadow != 0) {
         float a = L.shadowA * er_shadow_cover(L, P, float(F.canvasW), float(F.canvasH));
         vec4 shade = vec4(L.shadowR * a, L.shadowG * a, L.shadowB * a, a);
         if (F.hdr != ER_HDR_OFF) shade = er_to_working(shade, ER_TF_SRGB);
         c = er_over(c, shade);
     }
+#endif
     return c * L.opacity;
 }
 
@@ -525,9 +534,15 @@ ER_INLINE vec4 er_blend(vec4 src, vec4 dst, int mode) {
 ER_INLINE vec4 er_composite(vec2 P, ErFrame F) {
     vec4 out_ = vec4(0.0, 0.0, 0.0, 1.0);
     for (int i = 0; i < F.layerCount; i++) {
-        ErLayer L = er_layer(i);
+        ER_IN(ErLayer) L = er_layer(i);
         vec4 c = er_layer_color(L, P, F);
-        if (c.w > 0.0 || c.x != 0.0 || c.y != 0.0 || c.z != 0.0) out_ = er_blend(c, out_, L.blend);
+        if (c.w > 0.0 || c.x != 0.0 || c.y != 0.0 || c.z != 0.0) {
+#ifndef ER_NO_EFFECTS
+            out_ = er_blend(c, out_, L.blend);
+#else
+            out_ = er_over(c, out_);
+#endif
+        }
     }
     return out_;
 }
@@ -558,7 +573,7 @@ ER_INLINE vec4 er_output_pixel(int x, int y) {
         c = er_bilerp(a, b, cc, d, f);
     }
     for (int i = 0; i < F.captionCount; i++) {
-        ErLayer L = er_layer(F.firstCaption + i);
+        ER_IN(ErLayer) L = er_layer(F.firstCaption + i);
         ErSource s = er_source(L.source);
         int u = x - L.pixX;
         int v = y - L.pixY;

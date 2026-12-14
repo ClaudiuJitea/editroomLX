@@ -1,6 +1,7 @@
 #include "GpuRenderer.h"
 #include "pack_spv.h"
 #include "rendering_spv.h"
+#include "rendering_plain_spv.h"
 #include <QByteArray>
 #include <QLoggingCategory>
 #include <algorithm>
@@ -59,7 +60,7 @@ struct GpuRenderer::Impl {
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
-    VkPipeline compose = VK_NULL_HANDLE, pack = VK_NULL_HANDLE;
+    VkPipeline compose = VK_NULL_HANDLE, composePlain = VK_NULL_HANDLE, pack = VK_NULL_HANDLE;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
@@ -381,6 +382,7 @@ struct GpuRenderer::Impl {
             if (timestamps) vkDestroyQueryPool(device, timestamps, nullptr);
             if (descPool) vkDestroyDescriptorPool(device, descPool, nullptr);
             if (compose) vkDestroyPipeline(device, compose, nullptr);
+            if (composePlain) vkDestroyPipeline(device, composePlain, nullptr);
             if (pack) vkDestroyPipeline(device, pack, nullptr);
             if (pipeLayout) vkDestroyPipelineLayout(device, pipeLayout, nullptr);
             if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -569,8 +571,9 @@ struct GpuRenderer::Impl {
         pl.pPushConstantRanges = &push;
         vkCreatePipelineLayout(device, &pl, nullptr, &pipeLayout);
         compose = makePipeline(er_rendering_spv, sizeof(er_rendering_spv));
+        composePlain = makePipeline(er_rendering_plain_spv, sizeof(er_rendering_plain_spv));
         pack = makePipeline(er_pack_spv, sizeof(er_pack_spv));
-        if (!compose || !pack) return fail(QStringLiteral("compute pipelines failed"));
+        if (!compose || !composePlain || !pack) return fail(QStringLiteral("compute pipelines failed"));
 
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kBindings};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -749,7 +752,11 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     vkCmdBindDescriptorSets(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, I.pipeLayout, 0, 1, &I.set, 0, nullptr);
     const int composeMode = floats ? 1 : 0;   // floats for renderFloat and the NV12 and P010 packs
     vkCmdPushConstants(I.cmd, I.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &composeMode);
-    vkCmdBindPipeline(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, I.compose);
+    // The lean pipeline unless a layer has a clip effect (Kernel.inc, ER_NO_EFFECTS).
+    const bool effects = std::any_of(job.layers.begin(), job.layers.end(), [](const cm::ErLayer& L) {
+        return L.keyCube >= 0 || L.adjustCube >= 0 || L.mask != 0 || L.shadow != 0 || L.grain != 0 || L.blend != ER_BLEND_NORMAL;
+    });
+    vkCmdBindPipeline(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, effects ? I.compose : I.composePlain);
     vkCmdDispatch(I.cmd, uint32_t((w + 15) / 16), uint32_t((h + 15) / 16), 1);
     if (mode == 2 || mode == 4) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

@@ -36,10 +36,10 @@ struct Meter::Impl {
     std::vector<float> scratch;
 
     void take(const float* data, size_t frames) {
+        truePeak = std::max(truePeak, detector.highest(data, frames));
         for (size_t i = 0; i < frames; ++i) {
             const float l = data[i * 2], r = data[i * 2 + 1];
             peak = std::max({peak, std::abs(l), std::abs(r)});
-            truePeak = std::max(truePeak, detector.push(l, r));
             const double x = l1.run(l0.run(double(l)));
             const double y = r1.run(r0.run(double(r)));
             acc += x * x + y * y;

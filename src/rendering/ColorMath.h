@@ -60,12 +60,15 @@ inline float log(float v) { return std::log(v); }
 
 #define ER_OUT(T) T&
 #define ER_INOUT(T) T&
+/// A read-only argument or local: by reference on the CPU (a layer is 224 bytes), by value in GLSL.
+#define ER_IN(T) const T&
 #define ER_INLINE inline
 
 #else // GLSL
 
 #define ER_OUT(T) out T
 #define ER_INOUT(T) inout T
+#define ER_IN(T) T
 #define ER_INLINE
 
 #endif

@@ -9,6 +9,7 @@
 #include "audio/Waveform.h"
 #include "media/Decoder.h"
 #include "media/MediaStore.h"
+#include <QDir>
 #include <QFile>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -391,6 +392,17 @@ private slots:
         QVERIFY(std::abs(speakingVoice) < 3);
         QVERIFY(speakingRest < -6);
         QVERIFY(std::abs(lag) <= 2);
+        // With the working sound kept on disk (as for a file over 7 minutes), the same stems, byte for byte.
+        {
+            qputenv("EDITROOM_ENHANCE_ON_DISK", "1");
+            const AudioEnhancer::Stems disk{dir.filePath(QStringLiteral("d-voice.wav")), dir.filePath(QStringLiteral("d-rest.wav"))};
+            QVERIFY(AudioEnhancer::render(noisy, disk));
+            qunsetenv("EDITROOM_ENHANCE_ON_DISK");
+            auto bytes = [](const QString& path) { QFile f(path); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
+            QCOMPARE(bytes(disk.voice), bytes(stems.voice));
+            QCOMPARE(bytes(disk.rest), bytes(stems.rest));
+            QVERIFY(QDir(dir.path()).entryList({QStringLiteral("scratch-*")}).isEmpty());
+        }
 
         // The mix plan: the voice alone at Amount 100, everything else at its share below it, the file itself when off
         // or not made yet.
@@ -435,6 +447,43 @@ private slots:
         const auto heard = m.renderRange(0.5, 1.5);
         const std::vector<float> want(voice.begin() + 2 * 48000 * 5 / 2, voice.begin() + 2 * 48000 * 7 / 2);
         QVERIFY(std::abs(db(rms(heard), rms(want))) < 0.5);
+    }
+
+    // The meter's true peak, worked out a block at a time across frames, is exactly the highest of what the detector
+    // gives frame by frame, over blocks of any length; and pushAbove skips only frames that can't reach its floor.
+    void truePeakBlocks() {
+        std::vector<float> x(48000 * 2);
+        uint32_t seed = 7;
+        for (size_t i = 0; i < x.size(); ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            const double t = double(i / 2) / 48000;
+            x[i] = float(0.3 * std::sin(2 * M_PI * 11000 * t + (i & 1)) + (float(seed >> 8) / float(1 << 24) - 0.5) * 0.4);
+        }
+        x[2 * 30000] = 0.97f;
+        TruePeakDetector a, b, c;
+        float frameByFrame = 0, skipping = 0;
+        size_t skipped = 0;
+        for (size_t i = 0; i < x.size() / 2; ++i) {
+            const float p = a.push(x[i * 2], x[i * 2 + 1]);
+            frameByFrame = std::max(frameByFrame, p);
+            const float q = c.pushAbove(x[i * 2], x[i * 2 + 1], 0.9f);
+            if (p > 0.9f) QCOMPARE(q, p);
+            else { QVERIFY(q <= 0.9f); if (q != p) ++skipped; }
+            skipping = std::max(skipping, q);
+        }
+        float blocks = 0;
+        size_t at = 0;
+        for (size_t len : {size_t(1), size_t(7), size_t(4095), size_t(4096), size_t(4097), size_t(9000)}) {
+            blocks = std::max(blocks, b.highest(x.data() + at * 2, len));
+            at += len;
+        }
+        blocks = std::max(blocks, b.highest(x.data() + at * 2, x.size() / 2 - at));
+        QCOMPARE(blocks, frameByFrame);
+        QCOMPARE(skipping, frameByFrame);
+        QVERIFY(frameByFrame > 0.97f);
+        QVERIFY(skipped > 0);
+        // And after the blocks the window is as push leaves it: the next frames give the same.
+        for (int i = 0; i < 40; ++i) QCOMPARE(b.push(0.5f, -0.25f), a.push(0.5f, -0.25f));
     }
 
 };

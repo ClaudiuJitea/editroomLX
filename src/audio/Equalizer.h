@@ -55,9 +55,19 @@ class TruePeakDetector {
 public:
     static constexpr int half = 8;
     /// Takes the next frame; returns the peak for the frame `half` frames back (the gap after it included).
-    float push(float l, float r);
+    float push(float l, float r) { return pushAbove(l, r, -1.0f); }
+    /// As push, but when the frame's peak can't come out above `floor` (the window's largest sample times the
+    /// filters' largest gain doesn't reach it), gives that frame's own sample peak, which is no higher, without
+    /// filtering. The meter (only the highest peak counts) and the limiter (only peaks over its ceiling count) get
+    /// exactly what push would give them.
+    float pushAbove(float l, float r, float floor);
+    /// The highest of what push would give for each of these frames (interleaved stereo), worked out a block at a
+    /// time across frames (the meter's way: it wants only the highest), leaving the window as push would.
+    float highest(const float* stereo, size_t frames);
 private:
-    std::array<float, 2 * half> left_{}, right_{};
+    /// Each frame written twice, `2 * half` apart, so the last `2 * half` frames always lie in a row (no wrapping in
+    /// the filter's loop: the meter runs this for every frame of an export's loudness passes).
+    std::array<float, 4 * half> left_{}, right_{};
     int head_ = 0;
 };
 

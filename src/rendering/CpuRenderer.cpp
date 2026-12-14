@@ -12,7 +12,7 @@ struct CpuKernel {
         for (const auto& p : j.pictures) { const auto* b = p.bytes(); base.push_back(b ? b->data() : nullptr); }
     }
     ErFrame er_frame() const { return job.frame; }
-    ErLayer er_layer(int i) const { return job.layers[size_t(i)]; }
+    const ErLayer& er_layer(int i) const { return job.layers[size_t(i)]; }
     ErSource er_source(int i) const { ErSource s = job.sources[size_t(i)]; s.pad0 = i; return s; }
     int er_byte(const ErSource& s, int o) const { return base[size_t(s.pad0)][o]; }
     int er_u16(const ErSource& s, int o) const { const uint8_t* b = base[size_t(s.pad0)]; return int(b[o]) | (int(b[o + 1]) << 8); }
