@@ -11,6 +11,8 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include "engine/FCPXMLExporter.h"
+#include <QXmlStreamReader>
 #include <QTest>
 
 extern "C" {
@@ -248,6 +250,49 @@ private slots:
         QVERIFY(r);
         // The target is reached in full (a true-peak limiter keeps the peaks under −1.1 dBTP for WAV).
         QVERIFY2(std::abs(r->lufs + 14) < 0.5 && r->truePeakDB < -1.0, qPrintable(QString("%1 LUFS, %2 dBTP").arg(r->lufs).arg(r->truePeakDB)));
+    }
+
+    void fcpxml() {
+        // FCPXML 1.10: V1 is the spine with gaps, a dissolve between its clips, V2's title and A1's sound connected
+        // by lane, linked sound folded into its video's <asset-clip>, markers, and well-formed XML.
+        Project p;
+        p.width = 1920; p.height = 1080; p.fps = 25;
+        MediaAsset v; v.kind = MediaKind::video; v.name = "A & B"; v.path = "/tmp/a b.mov"; v.duration = 20; v.width = 1920; v.height = 1080; v.fps = 25; v.hasAudio = true;
+        MediaAsset m; m.kind = MediaKind::audio; m.name = "music"; m.path = "/tmp/music.wav"; m.duration = 30;
+        p.assets = {v, m};
+        Clip a(p.videoTracks[0].id, ClipKind::video, 1, 4, 2); a.assetID = v.id; a.linkID = newUuid();
+        Clip al(p.audioTracks[0].id, ClipKind::audio, 1, 4, 2); al.assetID = v.id; al.linkID = a.linkID; al.gainDB = -3;
+        Clip b(p.videoTracks[0].id, ClipKind::video, 5, 3, 10); b.assetID = v.id; b.transitionIn = Transition{TransitionKind::dissolve, 1.0, {}};
+        ClipTransform tr; tr.scale = 1.2; tr.x = 0.1; b.transform = tr;
+        Clip t(p.videoTracks[1].id, ClipKind::text, 2, 2); t.text.string = QStringLiteral("Hi <there>");
+        Clip mu(p.audioTracks[1].id, ClipKind::audio, 0, 8); mu.assetID = m.id;
+        p.clips = {a, al, b, t, mu};
+        Marker mk; mk.time = 3; mk.name = QStringLiteral("Beat");
+        p.markers = std::vector<Marker>{mk};
+        const QString xml = FCPXMLExporter::generate(p, QStringLiteral("Cut"));
+        QXmlStreamReader r(xml);
+        while (!r.atEnd()) r.readNext();
+        QVERIFY2(!r.hasError(), qPrintable(r.errorString()));
+        QVERIFY(xml.contains(QLatin1String("<fcpxml version=\"1.10\">")));
+        QVERIFY(xml.contains(QLatin1String("frameDuration=\"1/25s\"")));
+        // The gap before the first clip holds the music connected at 0 s.
+        QVERIFY(xml.contains(QLatin1String("<gap name=\"Gap\" offset=\"0s\" duration=\"1s\" start=\"0s\">")));
+        QVERIFY(xml.contains(QLatin1String("<asset-clip ref=\"r2\" offset=\"1s\" name=\"A &amp; B\" duration=\"4s\" start=\"2s\" format=\"r1\">")));
+        QVERIFY(xml.contains(QLatin1String("<adjust-volume amount=\"-3dB\"/>")));
+        // As the Mac writes it: half of a whole-second dissolve is taken as num / 2 of 1/1, so it starts on the cut.
+        QVERIFY(xml.contains(QLatin1String("<transition name=\"Cross Dissolve\" offset=\"5s\" duration=\"1s\">")));
+        QVERIFY(xml.contains(QLatin1String("position=\"17.778 0\" scale=\"1.2 1.2\"")));
+        QVERIFY(xml.contains(QLatin1String("lane=\"1\"")) && xml.contains(QLatin1String("lane=\"-2\"")));
+        QVERIFY(xml.contains(QLatin1String("Hi &lt;there&gt;")));
+        QVERIFY(xml.contains(QLatin1String("<marker start=")) && xml.contains(QLatin1String("value=\"Beat\"")));
+        QVERIFY(xml.contains(QLatin1String("file:///tmp/a%20b.mov")));
+        // Exported from the queue's path: written, nothing rendered.
+        ExportSettings s; s.format = ExportSettings::Format::fcpxml;
+        std::atomic<bool> cancel{false};
+        const QString out = dir.filePath(QStringLiteral("cut.fcpxml"));
+        QVERIFY(runExport(p, media, *sound, gpu.get(), s, out, {}, cancel).ok);
+        QFile f(out);
+        QVERIFY(f.open(QIODevice::ReadOnly) && f.readAll().contains("<sequence format=\"r1\""));
     }
 
     void cancelled() {

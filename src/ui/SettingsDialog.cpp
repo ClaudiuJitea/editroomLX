@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "engine/FCPXMLExporter.h"
 #include "Updates.h"
 #include "Alert.h"
 #include "LibraryPanel.h"
@@ -549,6 +550,14 @@ QWidget* SettingsDialog::general() {
     }
     v->addWidget(settingsSection(QStringLiteral("Transcription"), &inner));
     inner->addWidget(speechLanguageRow());
+    v->addWidget(settingsSection(QStringLiteral("Export"), &inner));
+    {
+        QLabel* fdetail = nullptr;
+        auto* fsw = new Switch(QSettings().value(QLatin1String(FCPXMLExporter::enabledKey), false).toBool(),
+                               [](bool on) { QSettings().setValue(QLatin1String(FCPXMLExporter::enabledKey), on); });
+        inner->addWidget(settingsRow(QStringLiteral("FCPXML timeline"), &fdetail, fsw));
+        fdetail->setText(QStringLiteral("Adds FCPXML (.fcpxml) to the Export format list for Final Cut Pro and DaVinci Resolve."));
+    }
     return scrolled(w);
 }
 

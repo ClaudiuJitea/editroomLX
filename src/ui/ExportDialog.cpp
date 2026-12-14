@@ -1,4 +1,5 @@
 #include "ExportDialog.h"
+#include "engine/FCPXMLExporter.h"
 #include "Theme.h"
 #include "Widgets.h"
 #include "model/Timecode.h"
@@ -77,6 +78,10 @@ void ExportDialog::build() {
     }
     auto* format = new QComboBox;
     format->addItems({QStringLiteral("MP4 Video"), QStringLiteral("WAV Audio")});
+    if (QSettings().value(QLatin1String(FCPXMLExporter::enabledKey), false).toBool()) {
+        format->insertSeparator(2);
+        format->addItem(QStringLiteral("FCPXML Timeline"), int(ExportSettings::Format::fcpxml));
+    }
     form->addRow(QStringLiteral("Format"), format);
     auto* res = new QComboBox;
     res->addItem(QStringLiteral("Sequence  %1 × %2").arg(p.width).arg(p.height));
@@ -128,6 +133,17 @@ void ExportDialog::build() {
         (void)audio;
     });
     form->addRow(QStringLiteral("Audio"), audio);
+    // FCPXML: no rendering, so nothing about the picture or sound applies; what it is, and what's in it.
+    auto* xmlNote = new QLabel(QStringLiteral("For Final Cut Pro and DaVinci Resolve. References original media files on disk without rendering."));
+    xmlNote->setWordWrap(true);
+    xmlNote->setFont(Theme::font(11));
+    xmlNote->setStyleSheet(QStringLiteral("color: %1;").arg(Theme::textDim().name()));
+    xmlNote->setVisible(false);
+    form->addRow(QString(), xmlNote);
+    auto* xmlSummary = new QLabel;
+    xmlSummary->setFont(Theme::font(11, 500));
+    xmlSummary->setVisible(false);
+    form->addRow(QString(), xmlSummary);
     // Exported bigger than the sequence: said so, since it's upscaled (sharpened as it's enlarged), not stretched.
     auto* upscaled = new QLabel;
     upscaled->setObjectName(QStringLiteral("upscaledNote"));
@@ -144,11 +160,23 @@ void ExportDialog::build() {
     refreshUpscaled();
     connect(res, &QComboBox::activated, this, refreshUpscaled);
     connect(shape, &QComboBox::activated, this, refreshUpscaled);
-    connect(format, &QComboBox::activated, this, [this, ext, res, shape, codec, quality, fillAudio, refreshUpscaled](int i) {
-        settings_.format = ExportSettings::Format(i);
-        const bool video = i == 0;
+    connect(format, &QComboBox::activated, this, [this, form, format, ext, res, shape, codec, quality, audio, xmlNote, xmlSummary, fillAudio, refreshUpscaled](int i) {
+        settings_.format = format->itemData(i).isValid() ? ExportSettings::Format(format->itemData(i).toInt()) : ExportSettings::Format(i);
+        const bool video = settings_.format == ExportSettings::Format::mp4;
+        const bool xml = settings_.format == ExportSettings::Format::fcpxml;
         ext->setText(QStringLiteral(".") + settings_.fileExtension());
         for (QWidget* w : {static_cast<QWidget*>(res), static_cast<QWidget*>(shape), static_cast<QWidget*>(codec), static_cast<QWidget*>(quality)}) w->setEnabled(video);
+        form->setRowVisible(audio, !xml);
+        xmlNote->setVisible(xml);
+        xmlSummary->setVisible(xml);
+        if (xml) {
+            const Project out = settings_.output(c_.model().project());
+            int vClips = 0, aClips = 0;
+            for (const auto& c : out.clips) (c.kind == ClipKind::audio ? aClips : vClips)++;
+            const int markers = out.markers ? int(out.markers->size()) : 0;
+            xmlSummary->setText(QStringLiteral("FCPXML 1.10 · %1 × %2 · %3 video and title clips, %4 audio clips, %5 markers")
+                                    .arg(out.width).arg(out.height).arg(vClips).arg(aClips).arg(markers));
+        }
         fillAudio();
         refreshUpscaled();
     });

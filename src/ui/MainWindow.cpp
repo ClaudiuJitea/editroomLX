@@ -149,7 +149,28 @@ void MainWindow::buildEditor() {
     connect(&c_->model(), &EditorModel::changed, ctx, [this] { rebuildMenus(); });
     auto pill = [this] {
         const auto* cur = c_->exports().current();
-        if (!cur) { exportPill_->hide(); return; }
+        if (!cur) {
+            // The last one just done, for a moment: its loudness when it had a target, or that it was cancelled.
+            const auto& items = c_->exports().items();
+            if (!items.empty() && items.back().status != ExportQueue::Status::waiting) {
+                const auto& last = items.back();
+                QString kind = last.settings.format == ExportSettings::Format::wav ? QStringLiteral("WAV")
+                             : last.settings.format == ExportSettings::Format::fcpxml ? QStringLiteral("FCPXML")
+                             : QStringLiteral("%1 · %2p").arg(ExportSettings::label(last.settings.codec)).arg(last.settings.renderSize(last.project).second);
+                if (last.status == ExportQueue::Status::done) {
+                    exportPill_->setText(kind + QStringLiteral(" · ") + last.loudnessNote().value_or(QStringLiteral("done")));
+                    exportPill_->show();
+                    return;
+                }
+                if (last.status == ExportQueue::Status::cancelled) {
+                    exportPill_->setText(QStringLiteral("Cancelled"));
+                    exportPill_->show();
+                    return;
+                }
+            }
+            exportPill_->hide();
+            return;
+        }
         QString t = QStringLiteral("Exporting %1%").arg(int(c_->exports().progress() * 100));
         if (c_->exports().waiting()) t += QStringLiteral("  +%1").arg(c_->exports().waiting());
         exportPill_->setText(t);

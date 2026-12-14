@@ -25,6 +25,8 @@ struct ExportResult {
     QString decode;
     double seconds = 0;
     long long frames = 0;
+    /// The finished file's loudness (LUFS), when the export had a loudness target.
+    std::optional<double> reachedLUFS;
 };
 
 /// Runs one export (blocking). `progress` gets 0…1; `cancel` is checked every frame.
@@ -43,7 +45,11 @@ public:
         ExportSettings settings;
         Status status = Status::waiting;
         QString message;
+        /// The finished file's loudness, when it had a target.
+        std::optional<double> reached;
         QString name() const;
+        /// "−14.0 LUFS", and the target when it was missed by more than a little (on near-silent sound, say).
+        std::optional<QString> loudnessNote() const;
     };
 
     ExportQueue(MediaStore& media, SoundStore& sound, QObject* parent = nullptr);
@@ -80,6 +86,10 @@ private:
     std::atomic<bool> cancel_{false};
     QTimer clearTimer_;
     bool holdOpen_ = false;
+    /// Notices an export that has stopped moving (an encoder that stopped answering), so it never hangs forever.
+    QTimer watchdog_;
+    QDateTime lastActivity_;
+    std::atomic<bool> stalled_{false};
 };
 
 } // namespace er

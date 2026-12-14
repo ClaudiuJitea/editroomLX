@@ -6,7 +6,7 @@
 namespace er {
 
 struct ExportSettings {
-    enum class Format { mp4, wav };        // "Video", "Audio"
+    enum class Format { mp4, wav, fcpxml }; // "Video", "Audio", "FCPXML"
     enum class Quality { high, web };      // "High", "Web"
     enum class Codec { h264, hevc };       // "H.264", "HEVC"
     enum class Shape { original, vertical, square, portrait };
@@ -28,7 +28,7 @@ struct ExportSettings {
 
     bool operator==(const ExportSettings&) const = default;
 
-    static QString label(Format f) { return f == Format::mp4 ? QStringLiteral("Video") : QStringLiteral("Audio"); }
+    static QString label(Format f) { return f == Format::mp4 ? QStringLiteral("Video") : f == Format::wav ? QStringLiteral("Audio") : QStringLiteral("FCPXML"); }
     static QString label(Quality q) { return q == Quality::high ? QStringLiteral("High") : QStringLiteral("Web"); }
     static QString label(Codec c) { return c == Codec::h264 ? QStringLiteral("H.264") : QStringLiteral("HEVC"); }
     static QString label(Shape s);
@@ -41,7 +41,7 @@ struct ExportSettings {
     /// Whether the output crops the sequence's picture.
     bool crops(const Project& project) const;
     long long videoBitrate(int w, int h, double fps) const;
-    QString fileExtension() const { return format == Format::mp4 ? QStringLiteral("mp4") : QStringLiteral("wav"); }
+    QString fileExtension() const { return format == Format::mp4 ? QStringLiteral("mp4") : format == Format::wav ? QStringLiteral("wav") : QStringLiteral("fcpxml"); }
 };
 
 } // namespace er

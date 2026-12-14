@@ -1,5 +1,7 @@
 #include "Exporter.h"
+#include "FCPXMLExporter.h"
 #include "MediaWriter.h"
+#include "media/Decoder.h"
 #include "audio/Loudness.h"
 #include "audio/Equalizer.h"
 #include "audio/Mixer.h"
@@ -18,6 +20,15 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
     ExportResult res;
     const auto t0 = std::chrono::steady_clock::now();
     Project project = settings.output(whole);
+    if (settings.format == ExportSettings::Format::fcpxml) {
+        // A timeline file that points at the original media: nothing rendered.
+        QString why;
+        if (!FCPXMLExporter::exportTo(project, QFileInfo(path).completeBaseName(), path, &why)) { res.error = why; return res; }
+        if (progress) progress(1);
+        res.ok = true;
+        res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return res;
+    }
     const bool wav = settings.format == ExportSettings::Format::wav;
     const bool wantsAudio = wav || settings.includeAudio;
     const auto [w, h] = settings.renderSize(project);
@@ -178,6 +189,20 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
     }
     if (!writeLimiterTail()) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
     if (!writer->finish()) { res.error = QStringLiteral("Couldn't finish the file."); return res; }
+    if (settings.loudness && !audio.isEmpty()) {
+        // What the file came out at, to say so (and whether the target was met), read a stretch at a time.
+        if (auto dec = AudioDecoder::open(path, 48000)) {
+            LoudnessMeter::Meter m;
+            std::vector<float> buf;
+            while (!cancel) {
+                buf.clear();
+                const int n = dec->read(buf, 48000);
+                if (n <= 0) break;
+                m.push(buf.data(), size_t(n));
+            }
+            if (auto r = m.finish()) res.reachedLUFS = r->lufs;
+        }
+    }
     if (progress) progress(1);
     res.ok = true;
     res.frames = frames;
@@ -189,11 +214,28 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
 
 QString ExportQueue::Item::name() const { return QFileInfo(path).fileName(); }
 
+std::optional<QString> ExportQueue::Item::loudnessNote() const {
+    if (!settings.loudness || !reached) return std::nullopt;
+    QString got = QString::asprintf("%.1f LUFS", *reached).replace(u'-', QChar(0x2212));
+    if (std::abs(*reached - *settings.loudness) > 1)
+        got += QStringLiteral(" (target %1)").arg(int(std::round(*settings.loudness))).replace(u'-', QChar(0x2212));
+    return got;
+}
+
 ExportQueue::ExportQueue(MediaStore& media, SoundStore& sound, QObject* parent) : QObject(parent), media_(media), sound_(sound) {
     clearTimer_.setSingleShot(true);
     clearTimer_.setInterval(12000);
     connect(&clearTimer_, &QTimer::timeout, this, [this] {
         if (!isBusy() && !holdOpen_) clearFinished();
+    });
+    // Every 5 s: an export that has made no progress for 90 s has stalled, and is stopped and said so.
+    watchdog_.setInterval(5000);
+    connect(&watchdog_, &QTimer::timeout, this, [this] {
+        if (!current()) { watchdog_.stop(); return; }
+        if (lastActivity_.msecsTo(QDateTime::currentDateTime()) >= 90000 && !stalled_) {
+            stalled_ = true;
+            cancel_ = true;
+        }
     });
 }
 
@@ -253,7 +295,11 @@ void ExportQueue::setHoldOpen(bool hold) {
     if (!hold && !isBusy()) scheduleClear();
 }
 
-void ExportQueue::scheduleClear() { clearTimer_.start(); }
+void ExportQueue::scheduleClear() {
+    // Only cancelled ones: gone sooner, as there's nothing to look at.
+    const bool allCancelled = std::all_of(items_.begin(), items_.end(), [](const Item& i) { return i.status == Status::cancelled; });
+    clearTimer_.start(allCancelled ? 4000 : 12000);
+}
 
 void ExportQueue::startNext() {
     if (current()) return;
@@ -269,19 +315,27 @@ void ExportQueue::startNext() {
     progress_ = 0;
     startedAt_ = QDateTime::currentDateTime();
     cancel_ = false;
+    stalled_ = false;
+    lastActivity_ = QDateTime::currentDateTime();
+    watchdog_.start();
     const Item job = *next;
     emit changed();
     worker_ = std::thread([this, job] {
         auto res = runExport(job.project, media_, sound_, gpu_.get(), job.settings, job.path,
-                             [this](double p) { QMetaObject::invokeMethod(this, [this, p] { progress_ = std::max(progress_, p); emit changed(); }, Qt::QueuedConnection); },
+                             [this](double p) { QMetaObject::invokeMethod(this, [this, p] { if (p > progress_) lastActivity_ = QDateTime::currentDateTime(); progress_ = std::max(progress_, p); emit changed(); }, Qt::QueuedConnection); },
                              cancel_);
         QMetaObject::invokeMethod(this, [this, id = job.id, res, path = job.path] {
             for (auto& i : items_) {
                 if (i.id != id) continue;
-                i.status = res.ok ? Status::done : res.cancelled ? Status::cancelled : Status::failed;
+                i.status = res.ok ? Status::done : res.cancelled && !stalled_ ? Status::cancelled : Status::failed;
                 i.message = res.error;
+                i.reached = res.reachedLUFS;
+                if (stalled_ && !res.ok)
+                    i.message = QStringLiteral("Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment.");
             }
-            emit finished(path, res.ok, res.error);
+            watchdog_.stop();
+            const bool stalled = stalled_ && !res.ok;
+            emit finished(path, res.ok, stalled ? QStringLiteral("Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment.") : res.error);
             emit changed();
             startNext();
         }, Qt::QueuedConnection);
