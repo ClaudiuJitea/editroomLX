@@ -202,6 +202,8 @@ QByteArray InspectorPanel::signature() const {
         const ClipTransform t = c.transform.value_or(ClipTransform());
         add(t.isIdentity() ? "i" : "-");
         add(t.zoom ? "z" : "-");
+        add(t.xMove ? "xm" : "-");
+        add(t.yMove ? "ym" : "-");
         add(t.fills() ? "f" : "-");
         add(std::abs(c.text.x - 0.5) < 1e-6 && std::abs(c.text.y - 0.5) < 1e-6 ? "c" : "-");
         add(c.fadeIn > 0 || c.fadeOut > 0 ? "fade" : "-");
@@ -718,7 +720,8 @@ void InspectorPanel::applySpeed(double speed, const IdSet& ids) {
 void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& clips) {
     EditorModel& m = model();
     IdSet ids;
-    for (const auto& c : clips) ids.insert(c.id);
+    std::vector<Uuid> order;
+    for (const auto& c : clips) { ids.insert(c.id); order.push_back(c.id); }
     const ClipTransform tf = clips.front().transform.value_or(ClipTransform());
     const double w = m.project().width, h = m.project().height;
     const Uuid fid = clips.front().id;
@@ -738,19 +741,36 @@ void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& c
         const Clip* c = findClip(model().project(), fid);
         return c ? c->transform.value_or(ClipTransform()) : ClipTransform();
     };
+    auto all = [&clips](auto has) { return std::all_of(clips.begin(), clips.end(), [&](const Clip& c) { return c.transform && has(*c.transform); }); };
     auto* s = new InspectorSection(QStringLiteral("Transform"), std::nullopt, true, !tf.isIdentity());
-    s->setMenu(sectionMenu(QStringLiteral("Transform"), clips.size() == 1 ? std::optional<Clip>(clips.front()) : std::nullopt, clips,
+    s->setMenu(sectionMenu(QStringLiteral("Transform"), single ? std::optional<Clip>(clips.front()) : std::nullopt, clips,
                            [](Clip& t, const Clip& f) { t.transform = f.transform; }, true,
                            tf.isIdentity() ? std::function<void()>() : [&m, ids] {
                                m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.transform.reset(); });
                            }, {}));
-    QWidget* zoomButton = nullptr;
-    if (single)
-        zoomButton = new RampButton(tf.zoom.has_value(),
-                                    tf.zoom ? QStringLiteral("Remove the zoom") : QStringLiteral("Zoom: move between the full frame and this scale over the clip"),
-                                    [&m, fid] { m.toggleZoom(fid); });
+    // The graphs show while dragging the dots: the playhead and viewer follow, and go back after.
+    auto graphEditing = [this](bool began) {
+        model().setShowPlayheadTime(began);
+        editing(began);
+        if (!began) {
+            model().commitLive();
+            if (auto back = zoomPlayhead_) { zoomPlayhead_.reset(); model().seek(*back); }
+        }
+    };
+    auto follow = [this](const Uuid& id, std::optional<double> focus) {
+        if (!focus || model().isPlaying()) return;
+        model().flushRebuild();
+        if (!zoomPlayhead_) zoomPlayhead_ = model().playhead();
+        if (const Clip* x = findClip(model().project(), id)) model().scrub(x->start + *focus);
+    };
+
+    // Scale, with the zoom's diamond.
+    const bool zoomOn = all([](const ClipTransform& t) { return t.zoom.has_value(); });
+    auto* zoomButton = new RampButton(zoomOn, zoomOn ? QStringLiteral("Remove the zoom") : QStringLiteral("Zoom: move between the full frame and this scale over the clip"),
+                                      [&m, order] { m.toggleZoom(order); });
     auto* scale = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.left.and.arrow.down.right")), QStringLiteral("Scale"), tf.scale * 100, 5, 1000,
-                                true, 1.0, percentTenths,
+                                // Whole numbers, so it fits beside the zoom button (a typed 128.4 is kept, shown as 128%).
+                                true, 1.0, [](double d) { return QStringLiteral("%1%").arg(int(std::round(d))); },
                                 [this, done, single, fid](bool began) {
                                     // Zooming: show the zoomed-in framing while its scale is set.
                                     if (began && single) model().showZoomed(fid);
@@ -759,86 +779,115 @@ void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& c
                                 [live](double val) {
                                     live([val](ClipTransform& t) {
                                         t.scale = std::clamp(std::round(val * 10) / 1000, ClipTransform::scaleMin, ClipTransform::scaleMax);
-                                        if (t.fills()) std::tie(t.x, t.y) = t.zoomedOffset();
+                                        t.clampOffsets();
                                     });
                                 },
                                 nullptr, zoomButton});
     s->add(scale);
     onRefresh([scale, current] { scale->setValue(current().scale * 100); });
-    if (single && tf.zoom) {
-        const Clip c = clips.front();
-        auto* graph = new ZoomGraph(c, *tf.zoom, tf.scale, m.project().fps);
-        graph->onEditing = [this](bool began) {
-            model().setShowPlayheadTime(began);
-            editing(began);
-            if (!began) {
-                model().commitLive();
-                if (auto back = zoomPlayhead_) { zoomPlayhead_.reset(); model().seek(*back); }
+    // The first zooming clip's graph; with several picked, a change goes to each of them at the same points in its
+    // own length.
+    const Clip* zc = nullptr;
+    for (const auto& c : clips) if (c.transform && c.transform->zoom) { zc = &c; break; }
+    if (zc) {
+        const Clip c = *zc;
+        IdSet zoomIDs;
+        for (const auto& x : clips) if (x.transform && x.transform->zoom) zoomIDs.insert(x.id);
+        const double cd = c.duration;
+        auto apply = [zoomIDs, cd](const ZoomMove& z, std::optional<double> sc, Project& p) {
+            for (auto& x : p.clips) {
+                if (!zoomIDs.count(x.id)) continue;
+                ClipTransform t = x.transform.value_or(ClipTransform());
+                t.zoom = z.scaled(cd, x.duration);
+                if (sc) { t.scale = *sc; t.clampOffsets(); }
+                x.transform = t;
             }
         };
-        graph->onChange = [this, live, fid](const ZoomMove& z, double sc, std::optional<double> focus) {
-            live([&](ClipTransform& t) { t.zoom = z; t.scale = sc; std::tie(t.x, t.y) = t.zoomedOffset(); });
-            // The playhead and viewer follow the dot being dragged (never while playing), showing the new curve
-            // there, not the one from before the drag moved.
-            if (focus && !model().isPlaying()) {
-                model().flushRebuild();
-                if (!zoomPlayhead_) zoomPlayhead_ = model().playhead();
-                if (const Clip* x = findClip(model().project(), fid)) model().scrub(x->start + *focus);
-            }
+        auto* graph = new ZoomGraph(c, *c.transform->zoom, c.transform->scale, m.project().fps);
+        graph->onEditing = graphEditing;
+        graph->onChange = [&m, apply, follow, cid = c.id](const ZoomMove& z, double sc, std::optional<double> focus) {
+            m.live([&](Project& p) { apply(z, sc, p); }, false);
+            follow(cid, focus);
         };
-        graph->onSet = [&m, fid](const ZoomMove& z) {
-            m.mutate([&](Project& p) { if (auto i = p.index(fid); i && p.clips[*i].transform) p.clips[*i].transform->zoom = z; });
-        };
+        graph->onSet = [&m, apply](const ZoomMove& z) { m.mutate([&](Project& p) { apply(z, std::nullopt, p); }); };
         s->add(graph);
-        onRefresh([this, graph, fid] {
-            const Clip* x = findClip(model().project(), fid);
+        onRefresh([this, graph, cid = c.id] {
+            const Clip* x = findClip(model().project(), cid);
             if (x && x->transform && x->transform->zoom) graph->set(*x, *x->transform->zoom, x->transform->scale);
         });
     }
-    ParamRow* xr;
-    ParamRow* yr;
-    if (tf.fills()) {
-        // Bigger than the frame (zoomed in, or zooming): X and Y say where it frames (right and down are positive),
-        // only as far as the picture reaches. The picture itself moves the other way.
-        const double mm = std::max(0.0, tf.scale - 1) / 2;
-        const auto at = tf.zoomedOffset();
-        auto began = [this, done, single, fid](bool b) { if (b && single) model().showZoomed(fid); done(b); };
-        xr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("X"), -at.first * w, -mm * w, std::max(mm * w, 0.001),
-                           false, 1.0, tenths, began,
-                           [live, w](double val) {
-                               live([&](ClipTransform& t) {
-                                   const double m2 = std::max(0.0, t.scale - 1) / 2;
-                                   t.x = -std::clamp(std::round(val * 10) / 10 / w, -m2, m2);
-                               });
-                           }});
-        yr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.and.down")), QStringLiteral("Y"), -at.second * h, -mm * h, std::max(mm * h, 0.001),
-                           false, 1.0, tenths, began,
-                           [live, h](double val) {
-                               live([&](ClipTransform& t) {
-                                   const double m2 = std::max(0.0, t.scale - 1) / 2;
-                                   t.y = -std::clamp(std::round(val * 10) / 10 / h, -m2, m2);
-                               });
-                           }});
-        onRefresh([xr, yr, current, w, h] {
+
+    // X and Y: where it frames when zoomed in (right and down positive), where it sits otherwise; each with a diamond
+    // that animates it over the clip.
+    const double sign = tf.fills() ? -1 : 1;
+    const double reach = tf.axisReach();
+    const auto at = tf.zoomedOffset();
+    auto axisRows = [&](EditorModel::TransformAxis axis) {
+        const bool isX = axis == EditorModel::TransformAxis::x;
+        const double dim = isX ? w : h;
+        const bool on = all([isX](const ClipTransform& t) { return isX ? t.xMove.has_value() : t.yMove.has_value(); });
+        auto* button = new RampButton(on, isX ? (on ? QStringLiteral("Remove the X animation") : QStringLiteral("Animate X: pan across the frame over the clip"))
+                                              : (on ? QStringLiteral("Remove the Y animation") : QStringLiteral("Animate Y: tilt across the frame over the clip")),
+                                      [&m, axis, order] { m.toggleAxisMove(axis, order); });
+        auto* row = new ParamRow({RowIcon::symbol(isX ? QStringLiteral("arrow.left.and.right") : QStringLiteral("arrow.up.and.down")), isX ? QStringLiteral("X") : QStringLiteral("Y"),
+                                  sign * (isX ? at.first : at.second) * dim, -reach * dim, std::max(reach * dim, 0.001), false, 1.0,
+                                  [](double d) { return QString::number(int(std::round(d))); },
+                                  [this, done, single, fid, axis](bool began) {
+                                      if (began && single) model().showAxisTarget(fid, axis);
+                                      done(began);
+                                  },
+                                  [live, sign, dim, isX](double val) {
+                                      live([&](ClipTransform& t) {
+                                          const double raw = sign * (std::round(val) / dim);
+                                          (isX ? t.x : t.y) = t.clampedAxis(raw);
+                                      });
+                                  },
+                                  nullptr, button});
+        s->add(row);
+        onRefresh([row, current, sign, dim, isX] {
             const auto a = current().zoomedOffset();
-            xr->setValue(-a.first * w);
-            yr->setValue(-a.second * h);
+            row->setValue(sign * (isX ? a.first : a.second) * dim);
         });
-    } else {
-        // The frame's size or smaller: where the picture sits, as far as fully off the frame.
-        const double reach = (1 + tf.scale) / 2;
-        xr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("X"), tf.x * w, -reach * w, reach * w, false, 1.0,
-                           tenths, done, [live, w](double val) { live([&](ClipTransform& t) { t.x = std::round(val * 10) / 10 / w; }); }});
-        yr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.and.down")), QStringLiteral("Y"), tf.y * h, -reach * h, reach * h, false, 1.0,
-                           tenths, done, [live, h](double val) { live([&](ClipTransform& t) { t.y = std::round(val * 10) / 10 / h; }); }});
-        onRefresh([xr, yr, current, w, h] {
-            const ClipTransform t = current();
-            xr->setValue(t.x * w);
-            yr->setValue(t.y * h);
+        const Clip* mc = nullptr;
+        for (const auto& c : clips) if (c.transform && (isX ? c.transform->xMove : c.transform->yMove)) { mc = &c; break; }
+        if (!mc) return;
+        const Clip c = *mc;
+        const ClipTransform ctf = *c.transform;
+        IdSet moveIDs;
+        for (const auto& x : clips) if (x.transform && (isX ? x.transform->xMove : x.transform->yMove)) moveIDs.insert(x.id);
+        const double cd = c.duration;
+        auto apply = [moveIDs, cd, isX](const AxisMove& mv, std::optional<double> target, Project& p) {
+            for (auto& x : p.clips) {
+                if (!moveIDs.count(x.id)) continue;
+                ClipTransform t = x.transform.value_or(ClipTransform());
+                AxisMove scaled = mv.scaled(cd, x.duration);
+                scaled.from = t.clampedAxis(scaled.from);
+                (isX ? t.xMove : t.yMove) = scaled;
+                if (target) (isX ? t.x : t.y) = t.clampedAxis(*target);
+                x.transform = t;
+            }
+        };
+        const auto zo = ctf.zoomedOffset();
+        auto* graph = new AxisGraph(c, *(isX ? ctf.xMove : ctf.yMove), isX ? zo.first : zo.second, ctf.axisReach(), dim,
+                                    ctf.fills() ? -1 : 1, m.project().fps);
+        graph->onEditing = graphEditing;
+        graph->onChange = [&m, apply, follow, cid = c.id](const AxisMove& mv, double target, std::optional<double> focus) {
+            m.live([&](Project& p) { apply(mv, target, p); }, false);
+            follow(cid, focus);
+        };
+        graph->onSet = [&m, apply](const AxisMove& mv) { m.mutate([&](Project& p) { apply(mv, std::nullopt, p); }); };
+        s->add(graph);
+        onRefresh([this, graph, cid = c.id, isX] {
+            const Clip* x = findClip(model().project(), cid);
+            if (!x || !x->transform) return;
+            const auto& mv = isX ? x->transform->xMove : x->transform->yMove;
+            if (!mv) return;
+            const auto o = x->transform->zoomedOffset();
+            graph->set(*x, *mv, isX ? o.first : o.second, x->transform->axisReach(), x->transform->fills() ? -1 : 1);
         });
-    }
-    s->add(xr);
-    s->add(yr);
+    };
+    axisRows(EditorModel::TransformAxis::x);
+    axisRows(EditorModel::TransformAxis::y);
     v->addWidget(s);
 }
 

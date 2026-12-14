@@ -296,6 +296,37 @@ private slots:
         QVERIFY2(s > 1.3 && s < 1.7, qPrintable(QString::number(s)));
     }
 
+    void axisMove() {
+        // X's diamond animates X: a graph shows under it, its From typed in pixels.
+        m().setSelection({video});
+        settle();
+        RampButton* xb = nullptr;
+        for (auto* b : panel->findChildren<RampButton*>()) if (b->isVisible() && b->toolTip().startsWith("Animate X")) xb = b;
+        QVERIFY(xb);
+        xb->click();
+        settle();
+        QVERIFY(clip(video).transform && clip(video).transform->xMove);
+        auto* graph = find<AxisGraph>();
+        QVERIFY(graph);
+        shot("inspector-axis");
+        auto* from = graph->findChild<QLineEdit*>();
+        QVERIFY(from);
+        from->setFocus();
+        from->selectAll();
+        QTest::keyClicks(from, QStringLiteral("40"));
+        QTest::keyClick(from, Qt::Key_Return);
+        settle();
+        const ClipTransform t = *clip(video).transform;
+        const double px = (t.fills() ? -1 : 1) * t.xMove->from * m().project().width;
+        QVERIFY2(std::abs(px - 40) < 0.6, qPrintable(QString::number(px)));
+        RampButton* off = nullptr;
+        for (auto* b : panel->findChildren<RampButton*>()) if (b->isVisible() && b->toolTip() == QLatin1String("Remove the X animation")) off = b;
+        QVERIFY(off);
+        off->click();
+        settle();
+        QVERIFY(!clip(video).transform || !clip(video).transform->xMove);
+    }
+
     void textClip() {
         m().setSelection({text});
         settle();
