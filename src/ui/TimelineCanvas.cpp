@@ -1136,8 +1136,16 @@ void TimelineCanvas::contextMenuEvent(QContextMenuEvent* e) {
                 m.mutate([&](Project& proj) { for (auto& c : proj.clips) if (ids.count(c.id)) { c.fadeIn = 0; c.fadeOut = 0; } });
             });
         }
+        // Everything about the clip, then just its grade (Color, Hue/Saturation and Levels).
+        menu.addSeparator();
+        {
+            std::set<Uuid> groups;
+            for (const auto& c : m.project().clips) if (m.selection().count(c.id)) groups.insert(c.linkID.value_or(c.id));
+            add(&menu, QStringLiteral("Copy Properties"), [&m] { m.copyProperties(); }, m.canCopyProperties());
+            add(&menu, groups.size() > 1 ? QStringLiteral("Paste Properties to %1 Clips").arg(groups.size()) : QStringLiteral("Paste Properties"),
+                [&m] { m.pasteProperties(); }, m.canPasteProperties());
+        }
         if (clip.kind != ClipKind::audio) {
-            menu.addSeparator();
             add(&menu, QStringLiteral("Copy Grade"), [&m] { m.copyGrade(); }, m.canCopyGrade());
             int count = 0;
             for (const auto& c : m.project().clips) if (m.selection().count(c.id) && c.kind != ClipKind::audio) ++count;
