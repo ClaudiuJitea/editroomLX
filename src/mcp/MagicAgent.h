@@ -1,4 +1,5 @@
-// MagicAgent.swift and AgentConnect.swift: Magic with Claude (Claude Code) or ChatGPT (Codex). The agent
+// MagicAgent.swift and AgentConnect.swift: Magic with Claude (Claude Code), ChatGPT (Codex) or Gemini (the
+// Antigravity CLI, `agy`). The agent
 // runs with only Editroom's tools (and web search, to find music), pointed at this copy's MCP server with
 // a `?draft=` token, so its edits go to a hidden draft; when it finishes they land on the timeline as one
 // undo step, and what it said is shown. AgentConnect adds Editroom to Claude Code (`claude mcp add`) and
@@ -8,31 +9,44 @@
 #include "MCPServer.h"
 #include "MCPTools.h"
 #include <QProcess>
+#include <array>
+#include <functional>
 
 namespace er {
 
 class MagicAgent : public QObject {
     Q_OBJECT
 public:
-    enum class Kind { claude, chatgpt };
+    enum class Kind { claude, chatgpt, gemini };
+    static constexpr std::array<Kind, 3> allKinds{Kind::claude, Kind::chatgpt, Kind::gemini};
     struct ModelOption { QString id, name, blurb; QStringList efforts; QString defaultEffort; };
     MagicAgent(Controller& c, MCPServer& server, QObject* parent = nullptr);
 
-    static QString name(Kind k) { return k == Kind::claude ? QStringLiteral("Claude") : QStringLiteral("ChatGPT"); }
-    static QString rawValue(Kind k) { return k == Kind::claude ? QStringLiteral("claude") : QStringLiteral("chatgpt"); }
+    static QString name(Kind k) { return k == Kind::claude ? QStringLiteral("Claude") : k == Kind::chatgpt ? QStringLiteral("ChatGPT") : QStringLiteral("Gemini"); }
+    static QString rawValue(Kind k) { return k == Kind::claude ? QStringLiteral("claude") : k == Kind::chatgpt ? QStringLiteral("chatgpt") : QStringLiteral("gemini"); }
+    /// The program Magic runs it with, by name: Claude Code, Codex, or Antigravity's CLI.
+    static QString program(Kind k) { return k == Kind::claude ? QStringLiteral("Claude Code") : k == Kind::chatgpt ? QStringLiteral("Codex") : QStringLiteral("Antigravity"); }
     /// The CLI on $PATH, ~/.local/bin or ~/.npm-global/bin (nullopt: not installed).
     static QString cli(Kind k);
     std::vector<ModelOption> models(Kind k) const;
     QString model(Kind k) const;
     QString effort(Kind k) const;
     void setModel(Kind k, const QString& id, const QString& effort);
+    /// The AIs the Magic panel offers (Settings › Magic, In Magic), by raw name in their usual order ("claude",
+    /// "chatgpt", "gemini", "local"), at least one. Until they're chosen, the AIs on this computer and Local.
+    static QStringList shownTabs();
+    static void setShownTabs(const QStringList& tabs);
+    static std::optional<Kind> kind(const QString& raw);
 
     static QString brief(const QString& request, const Project& p, const std::optional<MagicPointers>& pointers = std::nullopt);
     /// Where they were pointing when they asked, and what each @ in the request means (MagicAgent.pointing).
     static std::optional<QString> pointing(const MagicPointers& ptr, const QString& request, const Project& p);
     void start(const QString& request, Kind k);
     void stop();
-    bool running() const { return process_ != nullptr; }
+    bool running() const { return process_ != nullptr || helper_ != nullptr; }
+    /// The program's sign-in has run out or been turned down: "401", "OAuth access token has expired",
+    /// "Please run /login", "Not logged in"…
+    static bool signInExpired(const QString& text);
     /// The tab in front (Magic works on it; switching tabs waits while it does).
     void setController(Controller& c) { if (!running()) c_ = &c; }
     QString status() const { return status_; }
@@ -44,15 +58,26 @@ signals:
 
 private:
     void read(const QByteArray& line);
+    void readAntigravity(const QJsonObject& j);
     void done(int code);
+    /// Checks the program is signed in, then runs (MagicAgent.signIn): asks to sign in when it isn't.
+    void launch(const QString& request, Kind k);
+    /// Runs a program to the end (stoppable, through stop()) and hands back what it printed.
+    void runHelper(const QString& exe, const QStringList& args, std::function<void(const QString&)> then);
+    static bool signedInFrom(Kind k, const QString& out);
+    static QStringList signedInArgs(Kind k);
+    /// Signs in, in the browser (Claude Code, Codex), then asks again; or, for Gemini, says to sign in to Antigravity.
+    void signIn(const QString& request, Kind k, bool again);
+    void askToSignInToAntigravity();
     static QString doing(const QString& tool);
     Controller* c_;
     MCPServer& server_;
     QProcess* process_ = nullptr;
+    QProcess* helper_ = nullptr;
     Kind kind_ = Kind::claude;
     MCPDraft* draft_ = nullptr;
     QByteArray pending_, errors_;
-    QString lastMessage_, failure_, status_;
+    QString lastMessage_, failure_, status_, request_;
     bool stopped_ = false;
 };
 
@@ -67,6 +92,11 @@ bool disconnectCodex(QString* error = nullptr);
 bool codexConnected();
 QString removingEditroom(const QString& toml);
 QString tomlString(const QString& s);
+/// Antigravity: an `editroom` entry in ~/.gemini/config/mcp_config.json's mcpServers (everything else kept).
+bool connectAntigravity(QString* error = nullptr);
+bool disconnectAntigravity(QString* error = nullptr);
+bool antigravityConnected();
+QString antigravityConfig();
 } // namespace AgentConnect
 
 } // namespace er

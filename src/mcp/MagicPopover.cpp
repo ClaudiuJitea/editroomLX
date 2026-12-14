@@ -2,33 +2,34 @@
 #include "LocalMagic.h"
 #include "MentionField.h"
 #include "ui/Theme.h"
+#include "ui/InspectorWidgets.h"
 #include "ui/Widgets.h"
-#include <QButtonGroup>
+#include <QMenu>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPlainTextEdit>
-#include <QRadioButton>
 #include <QSettings>
 #include <QVBoxLayout>
 
 namespace er {
 
+std::function<void()>& MagicPopover::openMagicSettings() {
+    static std::function<void()> f;
+    return f;
+}
+
+namespace {
+QString effortLabel(const QString& e) {
+    if (e == QLatin1String("xhigh")) return QStringLiteral("Extra high");
+    if (e.isEmpty()) return e;
+    return e.left(1).toUpper() + e.mid(1);
+}
+} // namespace
+
 MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : QDialog(parent), c_(c), agent_(agent) {
     setWindowTitle(QStringLiteral("Magic"));
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(18, 16, 18, 16);
-    auto* row = new QHBoxLayout;
-    tabs_ = new QButtonGroup(this);
-    const QString saved = QSettings().value(QStringLiteral("magicTab"), QStringLiteral("claude")).toString();
-    for (const auto& [raw, label] : std::vector<std::pair<QString, QString>>{{"claude", "Claude"}, {"chatgpt", "ChatGPT"}, {"local", "Local"}}) {
-        auto* b = new QRadioButton(label);
-        b->setProperty("raw", raw);
-        b->setChecked(raw == saved);
-        tabs_->addButton(b);
-        row->addWidget(b);
-    }
-    row->addStretch();
-    v->addLayout(row);
     request_ = new MentionField(c_.model());
     request_->setFixedHeight(90);
     v->addWidget(request_);
@@ -39,14 +40,22 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
     note_->setWordWrap(true);
     note_->setFont(Theme::font(11.5));
     v->addWidget(note_);
+    // The bottom row: the AI and its model, how hard it thinks, then Make.
     auto* foot = new QHBoxLayout;
+    ai_ = new MenuField(QString(), 28);
+    ai_->setMinimumWidth(170);
+    effort_ = new MenuField(QString(), 28);
+    effort_->setMinimumWidth(110);
+    connect(ai_->menu(), &QMenu::aboutToShow, this, &MagicPopover::fillAIMenu);
+    connect(effort_->menu(), &QMenu::aboutToShow, this, &MagicPopover::fillEffortMenu);
+    foot->addWidget(ai_);
+    foot->addWidget(effort_);
     foot->addStretch();
     go_ = new PillButton(QStringLiteral("Make"), true);
     foot->addWidget(go_);
     v->addLayout(foot);
     setMinimumWidth(460);
     connect(static_cast<MentionField*>(request_), &MentionField::submitted, go_, &QPushButton::click);
-    connect(tabs_, &QButtonGroup::buttonClicked, this, [this] { QSettings().setValue(QStringLiteral("magicTab"), tab()); refresh(); });
     connect(go_, &QPushButton::clicked, this, [this] {
         if (agent_.running()) { agent_.stop(); return; }
         note_->clear();
@@ -60,7 +69,7 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
             return;
         }
         c_.model().addMagicPrompt(request_->toPlainText(), t);
-        agent_.start(request_->toPlainText(), t == QLatin1String("claude") ? MagicAgent::Kind::claude : MagicAgent::Kind::chatgpt);
+        agent_.start(request_->toPlainText(), MagicAgent::kind(t).value_or(MagicAgent::Kind::claude));
         refresh();
     });
     connect(&agent_, &MagicAgent::statusChanged, this, &MagicPopover::refresh);
@@ -70,7 +79,8 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
         refresh();
     });
     connect(&agent_, &MagicAgent::finished, this, [this](const QString& said, bool changed, const QString& failure) {
-        const QString who = tab() == QLatin1String("chatgpt") ? QStringLiteral("ChatGPT") : QStringLiteral("Claude");
+        const auto k = MagicAgent::kind(tab());
+        const QString who = k ? MagicAgent::name(*k) : QStringLiteral("Magic");
         note_->setText(failure.isEmpty() ? said : QStringLiteral("%1 couldn't make the edit. %2").arg(who, failure));
         (void)changed;
         refresh();
@@ -79,23 +89,107 @@ MagicPopover::MagicPopover(Controller& c, MagicAgent& agent, QWidget* parent) : 
 }
 
 QString MagicPopover::tab() const {
-    auto* b = tabs_->checkedButton();
-    return b ? b->property("raw").toString() : QStringLiteral("claude");
+    const QStringList shown = MagicAgent::shownTabs();
+    const QString saved = QSettings().value(QStringLiteral("magicTab")).toString();
+    return shown.contains(saved) ? saved : shown.front();
+}
+
+/// A row per AI (its models in a submenu); with only one AI, its models straight away. Add Model… when Local is the
+/// only one, opening Settings › Magic.
+void MagicPopover::fillAIMenu() {
+    QMenu* menu = ai_->menu();
+    menu->clear();
+    const QStringList shown = MagicAgent::shownTabs();
+    const QString current = tab();
+    auto addModels = [this, current](QMenu* into, const QString& raw) {
+        const auto k = MagicAgent::kind(raw);
+        if (!k) return;
+        const QString picked = agent_.model(*k);
+        for (const auto& o : agent_.models(*k)) {
+            QAction* a = into->addAction(o.name);
+            a->setCheckable(true);
+            a->setChecked(raw == current && o.id == picked);
+            const QString id = o.id, eff = o.defaultEffort;
+            const auto kk = *k;
+            connect(a, &QAction::triggered, this, [this, raw, kk, id, eff] {
+                QSettings().setValue(QStringLiteral("magicTab"), raw);
+                // A new model starts at its usual effort, unless the one set before is one it has.
+                QString e = agent_.effort(kk);
+                bool has = false;
+                for (const auto& m : agent_.models(kk)) if (m.id == id) has = m.efforts.contains(e);
+                agent_.setModel(kk, id, has ? e : eff);
+                refresh();
+            });
+        }
+    };
+    if (shown.size() == 1) {
+        if (shown.front() == QLatin1String("local")) {
+            QAction* l = menu->addAction(QStringLiteral("Local"));
+            l->setCheckable(true);
+            l->setChecked(true);
+            menu->addSeparator();
+            menu->addAction(QStringLiteral("Add Model…"), this, [this] { close(); if (openMagicSettings()) openMagicSettings()(); });
+        } else {
+            addModels(menu, shown.front());
+        }
+        return;
+    }
+    for (const QString& raw : shown) {
+        if (raw == QLatin1String("local")) {
+            QAction* l = menu->addAction(QStringLiteral("Local"));
+            l->setCheckable(true);
+            l->setChecked(current == raw);
+            connect(l, &QAction::triggered, this, [this] { QSettings().setValue(QStringLiteral("magicTab"), QStringLiteral("local")); refresh(); });
+            continue;
+        }
+        const auto k = MagicAgent::kind(raw);
+        QMenu* sub = menu->addMenu(MagicAgent::name(*k));
+        addModels(sub, raw);
+    }
+}
+
+void MagicPopover::fillEffortMenu() {
+    QMenu* menu = effort_->menu();
+    menu->clear();
+    const auto k = MagicAgent::kind(tab());
+    if (!k) return;
+    const QString m = agent_.model(*k), cur = agent_.effort(*k);
+    for (const auto& o : agent_.models(*k)) {
+        if (o.id != m) continue;
+        for (const QString& e : o.efforts) {
+            QAction* a = menu->addAction(effortLabel(e));
+            a->setCheckable(true);
+            a->setChecked(e == cur);
+            const auto kk = *k;
+            connect(a, &QAction::triggered, this, [this, kk, m, e] { agent_.setModel(kk, m, e); refresh(); });
+        }
+    }
 }
 
 void MagicPopover::refresh() {
     const bool empty = c_.model().project().clips.empty();
     const QString t = tab();
-    const QString name = t == QLatin1String("chatgpt") ? QStringLiteral("ChatGPT") : QStringLiteral("Claude");
-    if (t == QLatin1String("local"))
+    const auto k = MagicAgent::kind(t);
+    const QString name = k ? MagicAgent::name(*k) : QStringLiteral("Local");
+    // The chip: the AI and its model ("Claude · Opus 5.5"), or Local.
+    QString chip = name;
+    if (k) {
+        const QString m = agent_.model(*k);
+        for (const auto& o : agent_.models(*k)) if (o.id == m) chip += QStringLiteral(" · ") + o.name;
+        effort_->setLabel(effortLabel(agent_.effort(*k)));
+    }
+    ai_->setLabel(chip);
+    effort_->setVisible(k.has_value() && !agent_.effort(*k).isEmpty());
+    if (!k)
         request_->setPlaceholderText(empty ? QStringLiteral("Describe the video you want (length, pace, look, music, vertical), or leave this empty for the best cut.")
                                            : QStringLiteral("Describe what to change (length, pace, look, music, vertical), or leave this empty to improve the edit."));
     else
         request_->setPlaceholderText(empty ? QStringLiteral("Describe the video you want, or leave this empty and %1 will make the best video it can from the clips and music in your Media.").arg(name)
                                            : QStringLiteral("Describe what to change, or leave this empty and %1 will make the best video it can from your Media.").arg(name));
     const LocalMagic& local = LocalMagic::of(c_);
-    status_->setText(t == QLatin1String("local") ? local.status() : agent_.status());
-    go_->setText((t == QLatin1String("local") ? local.busy() : agent_.running()) ? QStringLiteral("Stop") : QStringLiteral("Make"));
+    status_->setText(!k ? local.status() : agent_.status());
+    go_->setText((!k ? local.busy() : agent_.running()) ? QStringLiteral("Stop") : QStringLiteral("Make"));
+    ai_->setEnabled(!agent_.running() && !local.busy());
 }
 
 } // namespace er

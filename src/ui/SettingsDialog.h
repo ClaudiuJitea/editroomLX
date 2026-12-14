@@ -22,6 +22,12 @@ struct AgentApp {
     std::function<bool(QString*)> connect, disconnect;
     /// What the row says, by state.
     QString readyNote, connectedNote;
+    /// Its tab in Magic ("claude", "chatgpt", "gemini"); what it goes through ("Claude Code"); whose plan it uses;
+    /// where to get it.
+    QString raw, via, plan, download;
+    /// For Magic it also needs a program that may be missing (Gemini: the Antigravity CLI), and where to get that.
+    std::function<bool()> runnable;
+    QString runnableDownload;
 };
 
 /// The MCP server, as Settings sees it (it lives in another library; the app wires these).

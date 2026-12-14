@@ -1,0 +1,12 @@
+#!/bin/sh
+# A stand-in for Antigravity's CLI in tests: signed in (lists models); otherwise reads the draft's URL from
+# .agents/mcp_config.json in the folder it runs in, adds a title through it, and reports in stream-json.
+if [ "$1" = "models" ]; then echo "gemini-4-neon-medium"; exit 0; fi
+url=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' .agents/mcp_config.json)
+call() { curl -s -X POST -H 'Content-Type: application/json' -H 'Host: 127.0.0.1' --data "$1" "$url" > /dev/null; }
+call '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"antigravity"}}}'
+echo '{"event":"step_update","step_update":{"state":"ACTIVE","tool_info":{"parameters":{"ToolName":"add_title"}}}}'
+call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_title","arguments":{"text":"From Gemini","start":0,"duration":2}}}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"I added "}}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"a title."}}'
+echo '{"event":"result","result":{"status":"SUCCESS"}}'

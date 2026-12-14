@@ -31,6 +31,28 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+
+namespace {
+/// The AIs offered in Magic (MagicAgent.shownTabs, the same setting): until chosen, the apps here and Local.
+QStringList magicShown() {
+    static const QStringList order{"claude", "chatgpt", "gemini", "local"};
+    const QStringList saved = QSettings().value(QStringLiteral("magicTabsShown")).toStringList();
+    QStringList out;
+    for (const QString& t : order) if (saved.contains(t)) out << t;
+    if (!out.isEmpty()) return out;
+    for (const QString& t : order) {
+        if (t == QLatin1String("local")) { out << t; continue; }
+        for (const auto& app : er::SettingsDialog::agentApps()) if (app.raw == t && app.installed && app.installed()) out << t;
+    }
+    return out;
+}
+void setMagicShown(const QStringList& tabs) {
+    if (tabs.isEmpty()) return;
+    QSettings().setValue(QStringLiteral("magicTabsShown"), tabs);
+    if (!tabs.contains(QSettings().value(QStringLiteral("magicTab")).toString())) QSettings().setValue(QStringLiteral("magicTab"), tabs.front());
+}
+} // namespace
+
 namespace er {
 
 std::vector<AgentApp>& SettingsDialog::agentApps() { static std::vector<AgentApp> a; return a; }
@@ -802,7 +824,7 @@ QWidget* SettingsDialog::magic() {
         inner->addWidget(divider());
         QWidget* showRow = toggleRow(QStringLiteral("Show Magic at work"), &n2, showWork, false);
         inner->addWidget(showRow);
-        n1->setText(QStringLiteral("Magic makes an edit for you: a quick cut on this computer, or one Claude or ChatGPT works out from what you ask. Off hides the Magic button."));
+        n1->setText(QStringLiteral("Magic makes an edit for you: a quick cut on this computer, or one Claude, ChatGPT or Gemini works out from what you ask. Off hides the Magic button."));
         n2->setText(QStringLiteral("Watch the cursors make the edit. Off, the edit appears at once, as one step you can undo."));
         auto dim = [showRow, showWork](bool on) { showWork->setEnabled(on); showRow->setEnabled(on); showRow->setStyleSheet(on ? QString() : QStringLiteral("QLabel { color: %1; }").arg(Theme::textFaint().name())); };
         dim(enable->isChecked());
@@ -818,16 +840,53 @@ QWidget* SettingsDialog::magic() {
         auto* gv = new QVBoxLayout(group);
         gv->setContentsMargins(0, 0, 0, 0);
         gv->setSpacing(8);
-        gv->addWidget(smallCaps(QStringLiteral("AI apps")));
+        // AI, and on the right whether each is offered in Magic.
+        auto* heads = new QHBoxLayout;
+        heads->addWidget(smallCaps(QStringLiteral("AI")));
+        heads->addStretch();
+        auto* inMagic = smallCaps(QStringLiteral("In Magic"));
+        heads->addWidget(inMagic);
+        heads->addSpacing(14);
+        gv->addLayout(heads);
         QVBoxLayout* inner;
         gv->addWidget(box(9, false, &inner));
+        auto switches = std::make_shared<std::vector<std::pair<QString, Switch*>>>();
+        auto syncSwitches = [switches] {
+            // The last one showing stays.
+            const QStringList shown = magicShown();
+            const bool on = QSettings().value(QStringLiteral("magicEnabled"), true).toBool();
+            for (auto& [raw, sw] : *switches) {
+                QSignalBlocker b(sw);
+                sw->setChecked(shown.contains(raw));
+                sw->setEnabled(on && !(shown.contains(raw) && shown.size() == 1));
+            }
+        };
+        auto addSwitch = [this, switches, syncSwitches](const QString& raw) {
+            auto* sw = new Switch(magicShown().contains(raw), {});
+            connect(sw, &QAbstractButton::toggled, this, [raw, syncSwitches](bool want) {
+                static const QStringList order{"claude", "chatgpt", "gemini", "local"};
+                const QStringList shown = magicShown();
+                QStringList next;
+                for (const QString& t : order) if (t == raw ? want : shown.contains(t)) next << t;
+                setMagicShown(next);
+                syncSwitches();
+            });
+            switches->push_back({raw, sw});
+            return sw;
+        };
+        auto link = [](const QString& title) {
+            auto* l = new QLabel(QStringLiteral("<a href=\"#\" style=\"color:%1;\">%2</a>").arg(Theme::text().name(), title));
+            l->setFont(Theme::font(11.5, 500));
+            l->setTextInteractionFlags(Qt::TextBrowserInteraction);
+            return l;
+        };
         bool first = true;
         for (const AgentApp& app : agentApps()) {
             if (!first) inner->addWidget(divider(58));
             first = false;
             auto* row = new QWidget;
             auto* h = new QHBoxLayout(row);
-            h->setContentsMargins(14, 12, 14, 12);
+            h->setContentsMargins(14, 11, 14, 11);
             h->setSpacing(12);
             auto* icon = new Painted(QSize(32, 32), [](QPainter& p, const QRectF& r, bool) {
                 p.setPen(Qt::NoPen);
@@ -839,21 +898,48 @@ QWidget* SettingsDialog::magic() {
             h->addWidget(icon);
             auto* texts = new QVBoxLayout;
             texts->setSpacing(2);
-            texts->addWidget(text(app.name, 13, Theme::text(), 600));
-            auto* note = text(QString(), 11.5, Theme::textDim(), 400, true);
-            texts->addWidget(note);
+            auto* top = new QHBoxLayout;
+            top->setSpacing(6);
+            top->addWidget(text(app.name, 13, Theme::text(), 600));
+            // Connected: a green dot. Otherwise a quiet word or two.
+            auto* badge = new QLabel;
+            badge->setFont(Theme::font(10.5, 600));
+            top->addWidget(badge);
+            top->addStretch();
+            texts->addLayout(top);
+            auto* detail = new QHBoxLayout;
+            detail->setSpacing(4);
+            auto* note = text(QString(), 11.5, Theme::textDim(), 400);
+            auto* act = link(QString());
+            detail->addWidget(note);
+            detail->addWidget(act);
+            detail->addStretch();
+            texts->addLayout(detail);
             h->addLayout(texts, 1);
-            auto* button = new PillButton(QString());
-            h->addWidget(button);
-            auto refresh = [app, note, button] {
+            h->addWidget(addSwitch(app.raw));
+            auto refresh = [app, note, act, badge, link] {
                 const bool inst = app.installed(), on = inst && app.connected();
-                note->setText(!inst ? QStringLiteral("Not on this computer.") : on ? app.connectedNote : app.readyNote);
+                if (on) {
+                    badge->setText(QStringLiteral("<span style=\"color:#7FC48A;\">●</span>"));
+                    badge->setToolTip(QStringLiteral("Connected"));
+                } else {
+                    badge->setText(inst ? QStringLiteral("Not connected") : QStringLiteral("Not on this computer"));
+                    badge->setStyleSheet(QStringLiteral("color: %1; background: %2; border-radius: 8px; padding: 1px 7px;").arg(Theme::textDim().name(), Theme::ink(0.07).name(QColor::HexArgb)));
+                }
                 note->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(Theme::textDim().name()));
-                button->setText(on ? QStringLiteral("Disconnect") : QStringLiteral("Connect"));
-                button->setVisible(inst);
+                QString word;
+                if (!inst) { note->setText(QString()); word = QStringLiteral("Get %1").arg(app.via); }
+                else if (on && app.runnable && !app.runnable()) { note->setText(QStringLiteral("For Magic, also")); word = QStringLiteral("get the %1 CLI").arg(app.via); }
+                else if (on) { note->setText(QStringLiteral("Through %1 ·").arg(app.via)); word = QStringLiteral("Disconnect"); }
+                else { note->setText(QStringLiteral("Uses your %1 plan through %2 ·").arg(app.plan, app.via)); word = QStringLiteral("Connect"); }
+                act->setText(QStringLiteral("<a href=\"#\" style=\"color:%1;\">%2</a>").arg(Theme::text().name(), word));
+                act->setProperty("word", word);
             };
             refresh();
-            connect(button, &QPushButton::clicked, this, [app, note, button, refresh] {
+            connect(act, &QLabel::linkActivated, this, [app, note, act, refresh] {
+                const QString word = act->property("word").toString();
+                if (word.startsWith(QStringLiteral("Get "))) { QDesktopServices::openUrl(QUrl(app.download)); return; }
+                if (word.startsWith(QStringLiteral("get the "))) { QDesktopServices::openUrl(QUrl(app.runnableDownload)); return; }
                 QString err;
                 const bool wasOn = app.connected();
                 // Connecting an app means letting AI apps in.
@@ -863,12 +949,38 @@ QWidget* SettingsDialog::magic() {
                 if (!ok) {
                     note->setText(err.isEmpty() ? QStringLiteral("Couldn't connect.") : err);
                     note->setStyleSheet(QStringLiteral("color: #E5735C; background: transparent;"));
-                    button->setText(QStringLiteral("Try Again"));
+                    act->setText(QStringLiteral("<a href=\"#\" style=\"color:%1;\">Try again</a>").arg(Theme::text().name()));
+                    act->setProperty("word", QStringLiteral("Connect"));
                 }
             });
             inner->addWidget(row);
         }
-        gv->addWidget(text(QStringLiteral("Connected apps use your own Claude or ChatGPT plan; no API key needed. Disconnecting stops EditroomLX answering that app, for Magic and for edits you ask for in the app."),
+        {
+            // Local: quick cuts made on this computer, nothing to connect.
+            inner->addWidget(divider(58));
+            auto* row = new QWidget;
+            auto* h = new QHBoxLayout(row);
+            h->setContentsMargins(14, 11, 14, 11);
+            h->setSpacing(12);
+            auto* icon = new Painted(QSize(32, 32), [](QPainter& p, const QRectF& r, bool) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(Theme::well());
+                p.drawRoundedRect(r, 8, 8);
+                Symbols::draw(p, QStringLiteral("scissors"), r.center(), 14, Theme::text(), 600);
+            }, row);
+            icon->setAttribute(Qt::WA_TransparentForMouseEvents);
+            h->addWidget(icon);
+            auto* texts = new QVBoxLayout;
+            texts->setSpacing(2);
+            texts->addWidget(text(QStringLiteral("Local"), 13, Theme::text(), 600));
+            texts->addWidget(text(QStringLiteral("Quick cuts, on this computer"), 11.5, Theme::textDim(), 400));
+            h->addLayout(texts, 1);
+            h->addWidget(addSwitch(QStringLiteral("local")));
+            inner->addWidget(row);
+        }
+        syncSwitches();
+        connect(this, &SettingsDialog::magicEnabledChanged, this, [syncSwitches](bool) { syncSwitches(); });
+        gv->addWidget(text(QStringLiteral("Connected apps use your own plan with each app; no API key needed. Disconnecting stops EditroomLX answering that app, for Magic and for edits you ask for in the app."),
                            11, Theme::textFaint(), 400, true));
         v->addWidget(group);
     }

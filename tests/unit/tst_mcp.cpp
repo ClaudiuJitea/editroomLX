@@ -11,6 +11,9 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QJsonObject>
+#include <QDir>
 #include <QTest>
 
 using namespace er;
@@ -109,6 +112,54 @@ private slots:
         const QString brief = MagicAgent::brief(QStringLiteral("make it fast"), c->model().project());
         QVERIFY(brief.startsWith(QStringLiteral("You're the editor in EditroomLX, the video editor open on this computer.")));
         QVERIFY(brief.contains(QStringLiteral("What they asked for: \"make it fast\"")));
+    }
+
+    void magicRunGemini() {
+        // Gemini through Antigravity's CLI: the draft in its own folder's MCP settings, the answer pieced together
+        // from the stream.
+        qputenv("PATH", QByteArray(ER_TEST_DATA "/fake-agents:") + qgetenv("PATH"));
+        QVERIFY(server->start());
+        MagicAgent agent(*c, *server);
+        QSignalSpy done(&agent, &MagicAgent::finished);
+        const size_t before = c->model().project().clips.size();
+        agent.start(QStringLiteral("add a title"), MagicAgent::Kind::gemini);
+        QVERIFY(agent.running());
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 15000);
+        QCOMPARE(done.first().at(2).toString(), QString());
+        QCOMPARE(done.first().at(0).toString(), QStringLiteral("I added a title."));
+        QCOMPARE(c->model().project().clips.size(), before + 1);
+    }
+
+    void antigravityConfig() {
+        // Connecting adds `editroom` to Antigravity's MCP servers and keeps every other server and setting; Disconnect
+        // takes out only that entry.
+        QTemporaryDir home;
+        const QByteArray was = qgetenv("HOME");
+        qputenv("HOME", home.path().toUtf8());
+        QDir().mkpath(home.path() + QStringLiteral("/.gemini/config"));
+        QFile f(AgentConnect::antigravityConfig());
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("{\"mcpServers\":{\"other\":{\"url\":\"http://x\"}},\"theme\":\"dark\"}");
+        f.close();
+        QVERIFY(!AgentConnect::antigravityConnected());
+        QVERIFY(AgentConnect::connectAntigravity());
+        QVERIFY(AgentConnect::antigravityConnected());
+        auto read = [] { QFile g(AgentConnect::antigravityConfig()); g.open(QIODevice::ReadOnly); return QJsonDocument::fromJson(g.readAll()).object(); };
+        QJsonObject j = read();
+        QCOMPARE(j.value("theme").toString(), QStringLiteral("dark"));
+        QVERIFY(j.value("mcpServers").toObject().contains("other"));
+        QCOMPARE(j.value("mcpServers").toObject().value("editroom").toObject().value("args").toArray().first().toString(), QStringLiteral("--mcp"));
+        QVERIFY(AgentConnect::disconnectAntigravity());
+        j = read();
+        QVERIFY(!j.value("mcpServers").toObject().contains("editroom") && j.value("mcpServers").toObject().contains("other"));
+        qputenv("HOME", was);
+        // Gemini's models carry their effort in the name Magic passes ("gemini-4-neon-medium").
+        QCOMPARE(MagicAgent::name(MagicAgent::Kind::gemini), QStringLiteral("Gemini"));
+        QCOMPARE(MagicAgent::kind(QStringLiteral("gemini")), std::optional<MagicAgent::Kind>(MagicAgent::Kind::gemini));
+        // A sign-in that ran out is told apart from other failures, so Magic asks to sign in again.
+        QVERIFY(MagicAgent::signInExpired(QStringLiteral("API Error: 401 OAuth access token has expired")));
+        QVERIFY(MagicAgent::signInExpired(QStringLiteral("Not logged in · Please run /login")));
+        QVERIFY(!MagicAgent::signInExpired(QStringLiteral("The clip is too short.")));
     }
 
     void codexConfig() {

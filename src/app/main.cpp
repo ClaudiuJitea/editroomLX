@@ -23,6 +23,8 @@
 #include <QIcon>
 #include "mcp/MCPTools.h"
 #include "mcp/MagicPopover.h"
+#include <QFileInfo>
+#include <QDir>
 #include "ui/Theme.h"
 #include "ui/SettingsDialog.h"
 #include "model/Timecode.h"
@@ -250,12 +252,26 @@ int main(int argc, char** argv) {
         agent.setController(c);
     });
     er::SettingsDialog::agentApps() = {
-        {QStringLiteral("Claude Code"), [] { return !er::MagicAgent::cli(er::MagicAgent::Kind::claude).isEmpty(); },
+        {QStringLiteral("Claude"), [] { return !er::MagicAgent::cli(er::MagicAgent::Kind::claude).isEmpty(); },
          [] { return er::AgentConnect::claudeCodeConnected(); }, er::AgentConnect::connectClaudeCode, er::AgentConnect::disconnectClaudeCode,
-         QStringLiteral("Adds EditroomLX to Claude Code for all your projects."), QStringLiteral("Connected. New Claude Code sessions can edit here.")},
-        {QStringLiteral("ChatGPT (Codex)"), [] { return !er::MagicAgent::cli(er::MagicAgent::Kind::chatgpt).isEmpty(); },
+         QStringLiteral("Adds EditroomLX to Claude Code for all your projects."), QStringLiteral("Connected. New Claude Code sessions can edit here."),
+         QStringLiteral("claude"), QStringLiteral("Claude Code"), QStringLiteral("Claude"), QStringLiteral("https://claude.com/claude-code"), {}, {}},
+        {QStringLiteral("ChatGPT"), [] { return !er::MagicAgent::cli(er::MagicAgent::Kind::chatgpt).isEmpty(); },
          [] { return er::AgentConnect::codexConnected(); }, er::AgentConnect::connectCodex, er::AgentConnect::disconnectCodex,
-         QStringLiteral("Adds EditroomLX to Codex."), QStringLiteral("Connected. ChatGPT can edit here, and Magic can use it.")},
+         QStringLiteral("Adds EditroomLX to Codex."), QStringLiteral("Connected. ChatGPT can edit here, and Magic can use it."),
+         QStringLiteral("chatgpt"), QStringLiteral("Codex"), QStringLiteral("ChatGPT"), QStringLiteral("https://developers.openai.com/codex/cli"), {}, {}},
+        // Gemini through Antigravity (its MCP servers file), with your Google plan; Magic runs its CLI, `agy`.
+        {QStringLiteral("Gemini"),
+         [] { return !er::MagicAgent::cli(er::MagicAgent::Kind::gemini).isEmpty() || QFileInfo::exists(QDir::homePath() + QStringLiteral("/.gemini")); },
+         [] { return er::AgentConnect::antigravityConnected(); }, er::AgentConnect::connectAntigravity, er::AgentConnect::disconnectAntigravity,
+         QStringLiteral("Adds EditroomLX to Antigravity."), QStringLiteral("Connected. Gemini can edit here, and Magic can use it."),
+         QStringLiteral("gemini"), QStringLiteral("Antigravity"), QStringLiteral("Google"), QStringLiteral("https://antigravity.google/download"),
+         [] { return !er::MagicAgent::cli(er::MagicAgent::Kind::gemini).isEmpty(); }, QStringLiteral("https://antigravity.google/product/antigravity-cli")},
+    };
+    // Add Model… in the Magic panel: Settings › Magic.
+    er::MagicPopover::openMagicSettings() = [&window] {
+        QSettings().setValue(QStringLiteral("settingsTab"), QStringLiteral("magic"));
+        window.showSettings();
     };
     er::SettingsDialog::server() = {
         [&mcp] { return mcp.enabled(); },

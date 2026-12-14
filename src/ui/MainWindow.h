@@ -20,6 +20,8 @@ class TimelinePanel;
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
+    /// Edit › Settings…; also Add Model… in the Magic panel (with Magic chosen).
+    void showSettings();
     explicit MainWindow(Workspace& w, QWidget* parent = nullptr);
     ShortcutStore& keys() { return keys_; }
     Workspace& workspace() { return w_; }
@@ -57,7 +59,6 @@ private:
     QWidget* strip_ = nullptr;
     QWidget* magicButton_ = nullptr;
     void showExport();
-    void showSettings();
     void showAbout();
     Workspace& w_;
     Controller* c_ = nullptr;

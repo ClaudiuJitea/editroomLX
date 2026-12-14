@@ -6,19 +6,24 @@
 #include "MagicPlan.h"
 #include "MagicShow.h"
 #include "MagicThinking.h"
+#include "ui/Alert.h"
+#include <QApplication>
 #include "model/Json.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QSaveFile>
+#include <QJsonArray>
 #include <QSettings>
 #include <QStandardPaths>
 
 namespace er {
 
 QString MagicAgent::cli(Kind k) {
-    const QString exe = k == Kind::claude ? QStringLiteral("claude") : QStringLiteral("codex");
+    // Antigravity's installer puts `agy` in ~/.local/bin.
+    const QString exe = k == Kind::claude ? QStringLiteral("claude") : k == Kind::chatgpt ? QStringLiteral("codex") : QStringLiteral("agy");
     QStringList dirs = qEnvironmentVariable("PATH").split(u':', Qt::SkipEmptyParts);
     dirs << QDir::homePath() + QStringLiteral("/.local/bin") << QDir::homePath() + QStringLiteral("/.npm-global/bin")
          << QStringLiteral("/usr/local/bin") << QStringLiteral("/usr/bin");
@@ -35,8 +40,14 @@ std::vector<MagicAgent::ModelOption> MagicAgent::models(Kind k) const {
         return {{"claude-opus-5-5", "Opus 5.5", "Best edits", efforts, {}}, {"claude-sonnet-5-5", "Sonnet 5.5", "Fast", efforts, {}},
                 {"claude-haiku-5-5", "Haiku 5.5", "Fastest", efforts, {}}, {"claude-fable-5-2", "Fable 5.2", "Most capable", efforts, {}}};
     }
+    if (k == Kind::gemini) {
+        // The Antigravity CLI names each model with its effort ("gemini-4-neon-medium").
+        const QStringList four{"low", "medium", "high", "xhigh"};
+        return {{"gemini-4-neon", "Gemini 4 Neon", {}, four, "medium"}, {"gemini-4-hydrogen", "Gemini 4 Hydrogen", {}, four, "medium"},
+                {"gemini-4-carbon", "Gemini 4 Carbon", {}, QStringList{"low", "medium", "high"}, "medium"}};
+    }
     // Just these, in this order. Names and efforts come from Codex's own list when it has them.
-    const std::vector<std::pair<QString, QString>> picks = {{"gpt-6.2-sol", "GPT-6.2-Sol"}, {"gpt-6.2-astra", "GPT-6.2-Astra"},
+    const std::vector<std::pair<QString, QString>> picks = {{"gpt-6.2-sol", "GPT-6.2-Sol"}, {"gpt-6.3-astra", "GPT-6.3-Astra"},
                                                             {"gpt-6.1-terra", "GPT-6.1-Terra"}, {"gpt-6-luna", "GPT-6-Luna"}};
     QFile f(QDir::homePath() + QStringLiteral("/.codex/models_cache.json"));
     std::map<QString, QJsonObject> known;
@@ -51,7 +62,8 @@ std::vector<MagicAgent::ModelOption> MagicAgent::models(Kind k) const {
         if (it != known.end())
             for (const auto& l : it->second.value("supported_reasoning_levels").toArray()) {
                 const QString e = l.toObject().value("effort").toString();
-                if (e != QLatin1String("ultra")) efforts << e; // more agents, much more cost
+                // Not "ultra" (more agents, much more cost) or "persistent" (a long-running mode, not how hard it thinks).
+                if (e != QLatin1String("ultra") && e != QLatin1String("persistent")) efforts << e;
             }
         if (efforts.isEmpty()) efforts = QStringList{"low", "medium", "high", "xhigh"};
         out.push_back({slug, name, {}, efforts, it != known.end() ? it->second.value("default_reasoning_level").toString("medium") : QStringLiteral("medium")});
@@ -77,6 +89,29 @@ void MagicAgent::setModel(Kind k, const QString& id, const QString& effort) {
     QSettings s;
     s.setValue(QStringLiteral("magicModel.") + rawValue(k), id);
     s.setValue(QStringLiteral("magicEffort.") + rawValue(k), effort);
+}
+
+QStringList MagicAgent::shownTabs() {
+    static const QStringList order{"claude", "chatgpt", "gemini", "local"};
+    const QStringList saved = QSettings().value(QStringLiteral("magicTabsShown")).toStringList();
+    QStringList out;
+    for (const QString& t : order) if (saved.contains(t)) out << t;
+    if (!out.isEmpty()) return out;
+    for (Kind k : allKinds) if (!cli(k).isEmpty()) out << rawValue(k);
+    out << QStringLiteral("local");
+    return out;
+}
+
+void MagicAgent::setShownTabs(const QStringList& tabs) {
+    if (tabs.isEmpty()) return;
+    QSettings().setValue(QStringLiteral("magicTabsShown"), tabs);
+    // The one picked goes when it's no longer shown.
+    if (!tabs.contains(QSettings().value(QStringLiteral("magicTab")).toString())) QSettings().setValue(QStringLiteral("magicTab"), tabs.front());
+}
+
+std::optional<MagicAgent::Kind> MagicAgent::kind(const QString& raw) {
+    for (Kind k : allKinds) if (rawValue(k) == raw) return k;
+    return std::nullopt;
 }
 
 /// The Mac's words, with the app's Linux name: "Editroom" becomes "EditroomLX" (ids such as "editroom" stay).
@@ -295,13 +330,114 @@ QString MagicAgent::doing(const QString& tool) {
     return it != words.end() ? it->second : QStringLiteral("thinking");
 }
 
+bool MagicAgent::signInExpired(const QString& text) {
+    const QString t = text.toLower();
+    return t.contains(u"401") || t.contains(u"oauth") || t.contains(u"authenticat") || t.contains(u"/login") || t.contains(u"not logged in")
+        || t.contains(u"unauthorized") || t.contains(u"token has expired") || t.contains(u"refresh token");
+}
+
+QStringList MagicAgent::signedInArgs(Kind k) {
+    return k == Kind::claude ? QStringList{"auth", "status", "--json"} : k == Kind::chatgpt ? QStringList{"login", "status"} : QStringList{"models"};
+}
+
+bool MagicAgent::signedInFrom(Kind k, const QString& out) {
+    switch (k) {
+    case Kind::claude: {
+        // What it printed may have a line before the JSON.
+        const qsizetype brace = out.indexOf(u'{');
+        return brace >= 0 && QJsonDocument::fromJson(out.mid(brace).toUtf8()).object().value("loggedIn").toBool();
+    }
+    case Kind::chatgpt: return out.contains(u"logged in", Qt::CaseInsensitive) && !out.contains(u"not logged in", Qt::CaseInsensitive);
+    // It uses the Antigravity app's sign-in: signed in when it can list its models.
+    case Kind::gemini: return out.contains(u"gemini-") && !out.contains(u"not signed in", Qt::CaseInsensitive);
+    }
+    return false;
+}
+
+void MagicAgent::runHelper(const QString& exe, const QStringList& args, std::function<void(const QString&)> then) {
+    helper_ = new QProcess(this);
+    helper_->setProcessChannelMode(QProcess::MergedChannels);
+    helper_->setProgram(exe);
+    helper_->setArguments(args);
+    helper_->closeWriteChannel();
+    auto finish = [this, then] {
+        if (!helper_) return;
+        const QString out = QString::fromUtf8(helper_->readAll());
+        helper_->deleteLater();
+        helper_ = nullptr;
+        then(out);
+    };
+    connect(helper_, &QProcess::finished, this, finish);
+    connect(helper_, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) finish(); });
+    helper_->start();
+}
+
 void MagicAgent::start(const QString& request, Kind k) {
-    if (process_) return;
+    if (running()) return;
     const QString exe = cli(k);
     if (exe.isEmpty()) {
-        emit finished(QString(), false, QStringLiteral("%1 isn't installed on this computer.").arg(k == Kind::claude ? QStringLiteral("Claude Code") : QStringLiteral("Codex")));
+        emit finished(QString(), false, QStringLiteral("%1 isn't installed on this computer.").arg(program(k)));
         return;
     }
+    // Signed in already, or signs in now if the person wants to.
+    stopped_ = false;
+    status_ = name(k) + QStringLiteral(" is getting ready");
+    emit statusChanged(status_);
+    runHelper(exe, signedInArgs(k), [this, request, k](const QString& out) {
+        status_.clear();
+        emit statusChanged(status_);
+        if (stopped_) return;
+        if (signedInFrom(k, out)) launch(request, k);
+        else signIn(request, k, false);
+    });
+}
+
+void MagicAgent::askToSignInToAntigravity() {
+    // Antigravity's CLI uses the Antigravity app's Google sign-in: that's where it's done, not here.
+    if (Alert::run(QApplication::activeWindow(), QStringLiteral("Sign in to Antigravity"),
+                   QStringLiteral("Magic uses Gemini through Antigravity, with your Google plan. Open Antigravity, sign in there, then try again."),
+                   {QStringLiteral("Open Antigravity"), QStringLiteral("Cancel")}) != 0)
+        return;
+    const QString app = QStandardPaths::findExecutable(QStringLiteral("antigravity"));
+    if (!app.isEmpty()) QProcess::startDetached(app, {});
+}
+
+void MagicAgent::signIn(const QString& request, Kind k, bool again) {
+    if (k == Kind::gemini) {
+        askToSignInToAntigravity();
+        emit finished(QString(), false, QString());
+        return;
+    }
+    const QString info = again
+        ? (k == Kind::claude ? QStringLiteral("Claude Code's sign-in on this computer has expired. Sign in again in your browser, and Magic will try your request again.")
+                             : QStringLiteral("Codex's sign-in on this computer has expired. Sign in again in your browser, and Magic will try your request again."))
+        : (k == Kind::claude ? QStringLiteral("Magic uses Claude through Claude Code on this computer, with your Claude plan. It needs signing in once, in your browser.")
+                             : QStringLiteral("Magic uses ChatGPT through Codex, with your ChatGPT plan. It needs signing in once, in your browser."));
+    const QString title = again ? QStringLiteral("Sign in to %1 again").arg(name(k)) : QStringLiteral("Sign in to %1").arg(name(k));
+    if (Alert::run(QApplication::activeWindow(), title, info, {QStringLiteral("Sign In"), QStringLiteral("Cancel")}) != 0) {
+        emit finished(QString(), false, QString());
+        return;
+    }
+    const QString exe = cli(k);
+    stopped_ = false;
+    status_ = QStringLiteral("Signing in to ") + name(k);
+    emit statusChanged(status_);
+    runHelper(exe, k == Kind::claude ? QStringList{"auth", "login", "--claudeai"} : QStringList{"login"}, [this, request, k, exe](const QString& out) {
+        if (stopped_) { status_.clear(); emit statusChanged(status_); return; }
+        runHelper(exe, signedInArgs(k), [this, request, k, out](const QString& status) {
+            status_.clear();
+            emit statusChanged(status_);
+            if (stopped_) return;
+            if (signedInFrom(k, status)) return launch(request, k);
+            emit finished(QString(), false, QStringLiteral("%1 isn't signed in. %2").arg(name(k), out.trimmed().isEmpty() ? QStringLiteral("Signing in didn't finish.") : out.trimmed().left(600)));
+        });
+    });
+}
+
+void MagicAgent::launch(const QString& request, Kind k) {
+    if (process_) return;
+    const QString exe = cli(k);
+    request_ = request;
     // Magic needs Editroom's connection even when other apps aren't allowed in.
     if (!server_.running() && !server_.start()) {
         emit finished(QString(), false, QStringLiteral("EditroomLX couldn't open its connection for %1.").arg(name(k)));
@@ -325,7 +461,8 @@ void MagicAgent::start(const QString& request, Kind k) {
     QStringList args;
     if (k == Kind::claude) {
         const QString config = QStringLiteral("{\"mcpServers\":{\"editroom\":{\"type\":\"http\",\"url\":\"%1\"}}}").arg(url);
-        args = {"-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+        // dontAsk: anything not allowed below is turned down without a prompt it can't answer.
+        args = {"-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--permission-mode", "dontAsk",
                 "--mcp-config", config, "--strict-mcp-config",
                 // Editroom's tools, and web search and reading pages (to find music). No files, no shell.
                 "--tools", "WebSearch,WebFetch",
@@ -333,6 +470,21 @@ void MagicAgent::start(const QString& request, Kind k) {
                 "--disallowedTools", "mcp__editroom__auto_edit", "mcp__editroom__import_media", "mcp__editroom__save_project", "mcp__editroom__export"};
         if (!model(k).isEmpty()) args << "--model" << model(k);
         if (!effort(k).isEmpty()) args << "--effort" << effort(k);
+    } else if (k == Kind::gemini) {
+        // Its own folder, with the draft as the only server it may use (a name of its own, so the person's own
+        // "editroom" connection, to the open project, isn't the one picked).
+        const QString own = folder + QStringLiteral("/antigravity");
+        QDir().mkpath(own + QStringLiteral("/.agents"));
+        QFile cfg(own + QStringLiteral("/.agents/mcp_config.json"));
+        if (cfg.open(QIODevice::WriteOnly))
+            cfg.write(QStringLiteral("{\"mcpServers\":{\"editroom_magic\":{\"url\":\"%1\"}}}").arg(url).toUtf8());
+        // The brief is the prompt itself: it doesn't read standard input.
+        args = {"-p", brief(request, c_->model().project(), MagicPointers::now(c_->model())) + QStringLiteral("\n\nEditroomLX's tools are the editroom_magic MCP server."),
+                "--output-format", "stream-json",
+                // Editroom's tools run; anything else that needs permission (the shell, writing files) is turned down.
+                "--settings", "{\"permissions\":{\"allow\":[\"mcp(editroom_magic/*)\"]}}"};
+        const QString mo = model(k), ef = effort(k);
+        if (!mo.isEmpty()) args << "--model" << (ef.isEmpty() ? mo : mo + u'-' + ef);
     } else {
         args = {"--search", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
                 "-s", "read-only", "-C", folder,
@@ -345,7 +497,7 @@ void MagicAgent::start(const QString& request, Kind k) {
         args << "-";
     }
     process_ = new QProcess(this);
-    process_->setWorkingDirectory(folder);
+    process_->setWorkingDirectory(k == Kind::gemini ? folder + QStringLiteral("/antigravity") : folder);
     process_->setProgram(exe);
     process_->setArguments(args);
     connect(process_, &QProcess::readyReadStandardOutput, this, [this] {
@@ -362,7 +514,7 @@ void MagicAgent::start(const QString& request, Kind k) {
         if (e == QProcess::FailedToStart) { failure_ = QStringLiteral("Couldn't start %1.").arg(name(kind_)); done(-1); }
     });
     process_->start();
-    process_->write(brief(request, c_->model().project(), MagicPointers::now(c_->model())).toUtf8());
+    if (k != Kind::gemini) process_->write(brief(request, c_->model().project(), MagicPointers::now(c_->model())).toUtf8());
     process_->closeWriteChannel();
     status_ = name(k) + QStringLiteral(" is thinking");
     emit statusChanged(status_);
@@ -370,6 +522,7 @@ void MagicAgent::start(const QString& request, Kind k) {
 
 void MagicAgent::stop() {
     stopped_ = true;
+    if (helper_) helper_->terminate();
     if (process_) process_->terminate();
 }
 
@@ -387,6 +540,8 @@ void MagicAgent::read(const QByteArray& line) {
                 if (c.toObject().value("type").toString() == QLatin1String("text") && !c.toObject().value("text").toString().isEmpty())
                     lastMessage_ = c.toObject().value("text").toString();
         }
+    } else if (kind_ == Kind::gemini) {
+        readAntigravity(j);
     } else {
         const QString type = j.value("type").toString();
         const QJsonObject item = j.value("item").toObject();
@@ -394,6 +549,29 @@ void MagicAgent::read(const QByteArray& line) {
             lastMessage_ = item.value("text").toString();
         else if (type == QLatin1String("turn.failed")) failure_ = j.value("error").toObject().value("message").toString(QStringLiteral("ChatGPT stopped."));
         else if (type == QLatin1String("error")) failure_ = j.value("message").toString(failure_);
+    }
+}
+
+/// The Antigravity CLI's stream: steps as they go (tools called, the answer as it's written), then the result.
+void MagicAgent::readAntigravity(const QJsonObject& j) {
+    const QString event = j.value("event").toString();
+    if (event == QLatin1String("step_update")) {
+        const QJsonObject step = j.value("step_update").toObject();
+        const QString tool = step.value("tool_info").toObject().value("parameters").toObject().value("ToolName").toString();
+        if (step.value("state").toString() == QLatin1String("ACTIVE") && !tool.isEmpty()) {
+            status_ = doing(tool);
+            emit statusChanged(status_);
+        }
+        if (step.value("step_type").toString() == QLatin1String("agent_response") && step.contains("text_delta")) {
+            const QString text = step.value("text_delta").toString();
+            lastMessage_ = step.value("state").toString() == QLatin1String("DONE") && lastMessage_.isEmpty() ? text : lastMessage_ + text;
+        }
+    } else if (event == QLatin1String("result")) {
+        const QJsonObject result = j.value("result").toObject();
+        if (const QString text = result.value("response").toString(); !text.isEmpty()) lastMessage_ = text;
+        const QString status = result.value("status").toString();
+        if (!status.isEmpty() && status != QLatin1String("SUCCESS"))
+            failure_ = result.value("error").toString(lastMessage_.isEmpty() ? QStringLiteral("Gemini stopped (%1).").arg(status.toLower()) : lastMessage_);
     }
 }
 
@@ -409,6 +587,9 @@ void MagicAgent::done(int code) {
     if (stopped_) { if (auto* t = MagicThinking::current()) t->cancel(); return; }
     if (edits.empty()) if (auto* t = MagicThinking::current()) t->end();
     const QString err = QString::fromUtf8(errors_).trimmed();
+    // Signed out since (or turned down): sign in again, then ask again.
+    if (edits.empty() && (!failure_.isEmpty() || code != 0) && (signInExpired(failure_) || signInExpired(err)))
+        return signIn(request_, kind_, true);
     if (edits.empty() && !failure_.isEmpty()) return emit finished(QString(), false, failure_.left(600));
     if (edits.empty() && code != 0) return emit finished(QString(), false, (err.isEmpty() ? QStringLiteral("It stopped (code %1).").arg(code) : err).right(600));
     if (edits.empty()) return emit finished(lastMessage_.isEmpty() ? QStringLiteral("%1 didn't change anything.").arg(name(kind_)) : lastMessage_, false, QString());
@@ -513,6 +694,44 @@ bool AgentConnect::connectCodex(QString* error) {
     if (!out.open(QIODevice::WriteOnly)) { if (error) *error = out.errorString(); return false; }
     out.write(text.toUtf8());
     return true;
+}
+
+QString AgentConnect::antigravityConfig() { return QDir::homePath() + QStringLiteral("/.gemini/config/mcp_config.json"); }
+
+static QJsonObject antigravityFile() {
+    QFile f(AgentConnect::antigravityConfig());
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+
+static bool writeAntigravity(const QJsonObject& all, QString* error) {
+    QDir().mkpath(QFileInfo(AgentConnect::antigravityConfig()).absolutePath());
+    QSaveFile out(AgentConnect::antigravityConfig());
+    if (!out.open(QIODevice::WriteOnly)) { if (error) *error = QStringLiteral("Couldn't update Antigravity's settings."); return false; }
+    out.write(QJsonDocument(all).toJson(QJsonDocument::Indented));
+    if (!out.commit()) { if (error) *error = QStringLiteral("Couldn't update Antigravity's settings."); return false; }
+    return true;
+}
+
+bool AgentConnect::antigravityConnected() { return antigravityFile().value("mcpServers").toObject().contains("editroom"); }
+
+bool AgentConnect::connectAntigravity(QString* error) {
+    QJsonObject all = antigravityFile();
+    QJsonObject servers = all.value("mcpServers").toObject();
+    // The app itself is the go-between (`--mcp`), started by Antigravity; every other server stays as it was.
+    servers["editroom"] = QJsonObject{{"command", QCoreApplication::applicationFilePath()},
+                                      {"args", QJsonArray{"--mcp", "--from", "antigravity"}}};
+    all["mcpServers"] = servers;
+    return writeAntigravity(all, error);
+}
+
+bool AgentConnect::disconnectAntigravity(QString* error) {
+    QJsonObject all = antigravityFile();
+    QJsonObject servers = all.value("mcpServers").toObject();
+    if (!servers.contains("editroom")) return true;
+    servers.remove("editroom");
+    all["mcpServers"] = servers;
+    return writeAntigravity(all, error);
 }
 
 bool AgentConnect::disconnectCodex(QString* error) {

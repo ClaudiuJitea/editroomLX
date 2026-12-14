@@ -1,6 +1,8 @@
 #!/bin/sh
 # A stand-in for Claude Code in tests: reads the brief, finds the MCP URL in --mcp-config, adds a title
 # through the draft endpoint, and reports in stream-json. Nothing leaves this computer.
+# Signed in (Magic checks first).
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":true}'; exit 0; fi
 config=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--mcp-config" ]; then config="$2"; shift; fi
