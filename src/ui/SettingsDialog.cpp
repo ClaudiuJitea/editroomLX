@@ -754,6 +754,8 @@ bool SettingsDialog::eventFilter(QObject* o, QEvent* e) {
 }
 
 void SettingsDialog::keyPressEvent(QKeyEvent* e) {
+    // File › Close's shortcut closes Settings when it's in front (Ctrl+W, as on the Mac's ⌘W).
+    if (!recording_ && e->key() == Qt::Key_W && (e->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier) { close(); return; }
     if (!recording_) return QDialog::keyPressEvent(e);
     record(e);
 }

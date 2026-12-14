@@ -40,11 +40,12 @@ struct KeyCombo {
 /// Everything that has a keyboard shortcut.
 enum class ShortcutAction {
     new_, open, save, saveAs, importMedia, export_,
-    newTab, closeTab, previousTab, nextTab,
+    closeTab, previousTab, nextTab,
     undo, redo,
     playPause, stepBack, stepForward, previousEdit, nextEdit, goToStart, goToEnd, loop, fullScreenViewer,
     selectTool, cutTool,
-    split, addDissolve, detachAudio, duplicate, freezeFrame, reverse, copyGrade, pasteGrade, delete_, rippleDelete,
+    split, addDissolve, detachAudio, duplicate, freezeFrame, reverse, copyProperties, pasteProperties, copyGrade, pasteGrade,
+    delete_, rippleDelete,
     rippleTrimStart, rippleTrimEnd, addText, revealInMedia,
     addMarker, setIn, setOut, clearInOut,
     zoomIn, zoomOut, zoomToFit, snapping, sticky, skimming, audioScrubbing,
@@ -73,8 +74,9 @@ public:
 
     std::vector<KeyCombo> combos(ShortcutAction a) const;
     bool isChanged(ShortcutAction a) const { return changed_.count(a) > 0; }
-    /// For the action's menu item: its first shortcut. Plain Backspace, Space, arrows and the like stay
-    /// with the editor window: as a menu shortcut, Backspace in Settings or a dialog would delete clips.
+    /// For the action's menu item: its first shortcut. Space, arrows and the like stay with the editor window.
+    /// Delete and Ripple Delete show theirs (Backspace, Shift+Backspace), so people can find them; they're shown,
+    /// not bound, so typed in a text field or a dialog they never delete clips.
     std::optional<KeyCombo> menu(ShortcutAction a) const;
     /// The action a combo runs, if any.
     std::optional<ShortcutAction> action(const KeyCombo& combo) const;

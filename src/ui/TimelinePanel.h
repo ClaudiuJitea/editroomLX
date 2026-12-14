@@ -34,6 +34,10 @@ private:
     struct BarDrag {
         int part = 1;
         double pps = 0, scrollX = 0, scrollY = 0, rowHeight = 0, length = 0, content = 0, start = 0, mirror = 1;
+        /// Zooming with a grip: whether the playhead was in view when it began, where it was on screen (held there),
+        /// and how much the thumb changes per pixel of mouse travel.
+        bool playheadOnScreen = true;
+        double playheadAnchor = 0, zoomScale = 2;
         std::pair<double, double> anchor;
         double from = 0;
     };

@@ -152,6 +152,39 @@ private slots:
         QVERIFY(!c->sourcePreview().current());
     }
 
+    void transitionEdge() {
+        // A dissolve's outer edge, dragged out half a second: the transition lengthens (one undo step), measured from
+        // the cut; the edge on the cut itself still trims.
+        reset();
+        m().split(v1, 2.0);
+        settle();
+        const Clip* second = nullptr;
+        for (const auto& c : m().project().clips) if (c.trackID == clip(v1).trackID && c.kind == ClipKind::video && std::abs(c.start - 2.0) < 1e-6) second = &c;
+        QVERIFY(second);
+        const Uuid b = second->id;
+        m().setTransition(b, Transition{TransitionKind::dissolve, 0.5, {}});
+        settle();
+        const Project& p = m().project();
+        const Clip* a = p.previousTouching(clip(b));
+        QVERIFY(a);
+        const auto span = p.transitionSpan(*a, clip(b));
+        QVERIFY(span);
+        const double cut = clip(b).start;
+        const bool after = span->end - cut > cut - span->start;
+        const double edgeT = after ? span->end : span->start;
+        const QRectF r = rect(b);
+        const QPointF from(canvas()->x(edgeT), r.center().y());
+        const size_t before = m().undoDepth();
+        const double pps = m().view().pps;
+        drag(canvas(), from, from + QPointF((after ? 1 : -1) * pps * 0.5, 0));
+        settle();
+        const double expected = std::abs(edgeT - cut) + 0.5;
+        QVERIFY(clip(b).transitionIn);
+        QVERIFY2(std::abs(clip(b).transitionIn->duration - expected) < 0.06, qPrintable(QString::number(clip(b).transitionIn->duration)));
+        QCOMPARE(m().undoDepth(), before + 1);
+        shot("timeline-transition-edge");
+    }
+
     void fadeDot() {
         reset();
         m().mutate([&](Project& p) { if (auto i = p.index(v1)) p.clips[*i].fadeIn = 0.5; });

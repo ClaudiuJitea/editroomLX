@@ -33,8 +33,10 @@ private slots:
         reloaded.resetAll();
         QVERIFY(!stored);
         QCOMPARE(store().combos(A::snapping), Shortcut::defaults(A::snapping));
-        // Menus never get plain Delete (it would delete clips from Settings or a dialog).
-        QVERIFY(!reloaded.menu(A::delete_) && reloaded.menu(A::save));
+        // Delete shows its key in the menu (1.3), as typed text, never bound (it would delete clips from a dialog);
+        // other plain long keys (Space, arrows) aren't shown at all.
+        QVERIFY(reloaded.menu(A::delete_) && reloaded.menu(A::delete_)->typesText() && reloaded.menu(A::save));
+        QVERIFY(!reloaded.menu(A::goToStart));
     }
 
     void storedShape() {
@@ -54,9 +56,13 @@ private slots:
         QCOMPARE(KeyCombo("forwardDelete", false, true).display(), QStringLiteral("Shift+Delete"));
         QCOMPARE(KeyCombo::cmd("s", true).macDisplay(), QStringLiteral("⇧⌘S"));
         QCOMPARE(Shortcut::title(A::open), QStringLiteral("Open…"));
-        QCOMPARE(Shortcut::allCases().size(), size_t(48)); // with the four tab actions (1.1)
-        // Tabs (1.1): Ctrl+T, Ctrl+W, Ctrl+Shift+[ and ]; Add Text moved to ⌃T (Meta+T).
-        QCOMPARE(Shortcut::defaults(A::newTab).front().display(), QStringLiteral("Ctrl+T"));
+        QCOMPARE(Shortcut::allCases().size(), size_t(49)); // New Tab folded into New, Copy/Paste Properties (1.3)
+        // New is Ctrl+N and Ctrl+T (1.3); Close Ctrl+W, Ctrl+Shift+[ and ]; Add Text ⌃T (Meta+T).
+        QCOMPARE(Shortcut::defaults(A::new_).size(), size_t(2));
+        QCOMPARE(Shortcut::defaults(A::new_)[1].display(), QStringLiteral("Ctrl+T"));
+        QCOMPARE(Shortcut::title(A::closeTab), QStringLiteral("Close"));
+        QCOMPARE(Shortcut::defaults(A::copyProperties).front().macDisplay(), QStringLiteral("⌥⌘C"));
+        QCOMPARE(Shortcut::defaults(A::pasteGrade).front().macDisplay(), QStringLiteral("⇧⌘V"));
         QCOMPARE(Shortcut::defaults(A::closeTab).front().display(), QStringLiteral("Ctrl+W"));
         QCOMPARE(Shortcut::defaults(A::previousTab).front().macDisplay(), QStringLiteral("⇧⌘["));
         QCOMPARE(Shortcut::defaults(A::addText).front().display(), QStringLiteral("Meta+T"));

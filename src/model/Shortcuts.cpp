@@ -73,7 +73,7 @@ const Row rows[] = {
     {A::new_, "new", "New", "File"}, {A::open, "open", "Open…", "File"}, {A::save, "save", "Save", "File"},
     {A::saveAs, "saveAs", "Save As…", "File"}, {A::importMedia, "importMedia", "Import Media…", "File"},
     {A::export_, "export", "Export…", "File"},
-    {A::newTab, "newTab", "New Tab", "Tabs"}, {A::closeTab, "closeTab", "Close Tab", "Tabs"},
+    {A::closeTab, "closeTab", "Close", "Tabs"},
     {A::previousTab, "previousTab", "Show Previous Tab", "Tabs"}, {A::nextTab, "nextTab", "Show Next Tab", "Tabs"},
     {A::undo, "undo", "Undo", "Edit"}, {A::redo, "redo", "Redo", "Edit"},
     {A::playPause, "playPause", "Play / Pause", "Playback"}, {A::stepBack, "stepBack", "Back One Frame", "Playback"},
@@ -85,6 +85,8 @@ const Row rows[] = {
     {A::split, "split", "Split at Playhead", "Clip"}, {A::addDissolve, "addDissolve", "Add Dissolve", "Clip"},
     {A::detachAudio, "detachAudio", "Detach Audio", "Clip"}, {A::duplicate, "duplicate", "Duplicate", "Clip"},
     {A::freezeFrame, "freezeFrame", "Freeze Frame", "Clip"}, {A::reverse, "reverse", "Reverse", "Clip"},
+    {A::copyProperties, "copyProperties", "Copy Properties", "Clip"},
+    {A::pasteProperties, "pasteProperties", "Paste Properties", "Clip"},
     {A::copyGrade, "copyGrade", "Copy Grade", "Clip"}, {A::pasteGrade, "pasteGrade", "Paste Grade", "Clip"},
     {A::delete_, "delete", "Delete", "Clip"}, {A::rippleDelete, "rippleDelete", "Ripple Delete", "Clip"},
     {A::rippleTrimStart, "rippleTrimStart", "Ripple Trim Start to Playhead", "Clip"},
@@ -130,13 +132,13 @@ std::vector<KeyCombo> Shortcut::defaults(A a) {
     auto cmd = [](const char* k, bool shift = false, bool option = false) { return K::cmd(QString::fromLatin1(k), shift, option); };
     auto key = [](const char* k, bool shift = false, bool option = false) { return K(QString::fromLatin1(k), false, shift, option); };
     switch (a) {
-    case A::new_: return {cmd("n")};
+    // A new project opens in a tab of its own: Ctrl+T too, as for a new tab in a browser.
+    case A::new_: return {cmd("n"), cmd("t")};
     case A::open: return {cmd("o")};
     case A::save: return {cmd("s")};
     case A::saveAs: return {cmd("s", true)};
     case A::importMedia: return {cmd("i")};
     case A::export_: return {cmd("e")};
-    case A::newTab: return {cmd("t")};
     case A::closeTab: return {cmd("w")};
     case A::previousTab: return {cmd("[", true)};
     case A::nextTab: return {cmd("]", true)};
@@ -159,13 +161,16 @@ std::vector<KeyCombo> Shortcut::defaults(A a) {
     case A::duplicate: return {cmd("d", true)};
     case A::freezeFrame: return {key("f", false, true)};
     case A::reverse: return {key("r", false, true)};
-    case A::copyGrade: return {cmd("c", false, true)};
-    case A::pasteGrade: return {cmd("v", false, true)};
+    // As in Final Cut (Paste Attributes).
+    case A::copyProperties: return {cmd("c", false, true)};
+    case A::pasteProperties: return {cmd("v", false, true)};
+    case A::copyGrade: return {cmd("c", true)};
+    case A::pasteGrade: return {cmd("v", true)};
     case A::delete_: return {key("delete"), key("forwardDelete")};
     case A::rippleDelete: return {key("delete", true), key("forwardDelete", true)};
     case A::rippleTrimStart: return {key("q")};
     case A::rippleTrimEnd: return {key("w")};
-    // ⌃T (Meta+T), as in Final Cut Pro (Ctrl+T is New Tab).
+    // ⌃T (Meta+T), as in Final Cut Pro (Ctrl+T is New).
     case A::addText: return {K(QStringLiteral("t"), false, false, false, true)};
     // As in Final Cut Pro (Reveal in Browser).
     case A::revealInMedia: return {KeyCombo(QStringLiteral("f"), false, true)};
@@ -199,7 +204,7 @@ std::optional<KeyCombo> ShortcutStore::menu(A a) const {
     const auto cs = combos(a);
     if (cs.empty()) return std::nullopt;
     const KeyCombo& c = cs.front();
-    if (!c.command && !c.control && !c.option && c.key.size() > 1) return std::nullopt;
+    if (!c.command && !c.control && !c.option && c.key.size() > 1 && a != A::delete_ && a != A::rippleDelete) return std::nullopt;
     return c;
 }
 

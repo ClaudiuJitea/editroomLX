@@ -3,12 +3,19 @@
 // bars and the wheel agree on.
 #pragma once
 #include "model/Project.h"
+#include <algorithm>
 #include <optional>
 
 namespace er {
 
 struct TimelineLayout {
     static constexpr double ruler = 26, zone = 26, gap = 1, divider = 9, headerWidth = 176;
+    /// The track headers' column: as it always was, and wider once a track in the project has a name (or while one's
+    /// being typed), to show it beside the track's number ("A1 · Voice").
+    static double headerWidthFor(const Project& p, bool naming) {
+        auto named = [](const std::vector<Track>& ts) { return std::any_of(ts.begin(), ts.end(), [](const Track& t) { return t.name.has_value(); }); };
+        return naming || named(p.videoTracks) || named(p.audioTracks) ? 248 : headerWidth;
+    }
     /// Height everything except the track rows takes up.
     static constexpr double fixedHeight = zone * 2 + divider;
     static constexpr double captionRow = 30;

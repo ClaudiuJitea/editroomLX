@@ -213,6 +213,11 @@ void MainWindow::rebuildMenus() {
                     KeyCombo braced = *k;
                     braced.key = k->key == QLatin1String("[") ? QStringLiteral("{") : QStringLiteral("}");
                     x->setShortcuts({QKeySequence(k->display()), QKeySequence(braced.display())});
+                } else if (!k->typesText()) {
+                    // Its other Ctrl shortcuts work too, the menu showing the first (New's Ctrl+T).
+                    QList<QKeySequence> all{QKeySequence(k->display())};
+                    for (const auto& o : keys_.combos(*a)) if (!(o == *k) && (o.command || o.control)) all << QKeySequence(o.display());
+                    x->setShortcuts(all);
                 }
                 x->setShortcutContext(Qt::WindowShortcut);
                 if (k->typesText()) x->setShortcutVisibleInContextMenu(true);
@@ -224,8 +229,8 @@ void MainWindow::rebuildMenus() {
     };
     // File
     QMenu* file = menuBar()->addMenu(QStringLiteral("File"));
-    item(file, QStringLiteral("New"), [&m] { m.newProject(); }, ShortcutAction::new_);
-    item(file, QStringLiteral("New Tab"), [this] { w_.newTab(); }, ShortcutAction::newTab);
+    // A new project in a tab of its own (EditorModel.newProject).
+    item(file, QStringLiteral("New"), [this] { w_.newTab(); }, ShortcutAction::new_);
     item(file, QStringLiteral("Open…"), [&m] { m.openProject(); }, ShortcutAction::open);
     QMenu* recent = file->addMenu(QStringLiteral("Open Recent"));
     const QStringList recents = m.recentProjects();
@@ -233,12 +238,14 @@ void MainWindow::rebuildMenus() {
     if (!recents.isEmpty()) recent->addSeparator();
     recent->addAction(QStringLiteral("Clear Menu"), this, [&m] { m.clearRecents(); })->setEnabled(!recents.isEmpty());
     file->addSeparator();
-    item(file, QStringLiteral("Close Tab"), [this] { w_.closeActive(); }, ShortcutAction::closeTab, w_.canClose());
     item(file, QStringLiteral("Save"), [&m] { m.save(); }, ShortcutAction::save);
     item(file, QStringLiteral("Save As…"), [&m] { m.saveAs(); }, ShortcutAction::saveAs);
     file->addSeparator();
     item(file, QStringLiteral("Import Media…"), [this] { c_->showImportPanel(); }, ShortcutAction::importMedia);
     item(file, QStringLiteral("Export…"), [this] { showExport(); }, ShortcutAction::export_);
+    file->addSeparator();
+    // Always on (the last tab closes to a new one); Settings has Ctrl+W of its own.
+    item(file, QStringLiteral("Close"), [this] { w_.closeActive(); }, ShortcutAction::closeTab);
     file->addSeparator();
     QAction* quit = file->addAction(QStringLiteral("Quit EditroomLX"), this, &QWidget::close);
     quit->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
@@ -283,6 +290,8 @@ void MainWindow::rebuildMenus() {
     item(clip, QStringLiteral("Freeze Frame"), [&m] { m.freezeFrame(); }, ShortcutAction::freezeFrame, m.canFreezeFrame());
     item(clip, QStringLiteral("Reverse"), [&m] { m.reverseSelection(); }, ShortcutAction::reverse, m.canReverse());
     clip->addSeparator();
+    item(clip, QStringLiteral("Copy Properties"), [&m] { m.copyProperties(); }, ShortcutAction::copyProperties, m.canCopyProperties());
+    item(clip, QStringLiteral("Paste Properties"), [&m] { m.pasteProperties(); }, ShortcutAction::pasteProperties, m.canPasteProperties());
     item(clip, QStringLiteral("Copy Grade"), [&m] { m.copyGrade(); }, ShortcutAction::copyGrade, m.canCopyGrade());
     item(clip, QStringLiteral("Paste Grade"), [&m] { m.pasteGrade(); }, ShortcutAction::pasteGrade, m.canPasteGrade());
     clip->addSeparator();
@@ -433,7 +442,10 @@ void MainWindow::perform(ShortcutAction a) {
     case A::audioScrubbing: m.setAudioScrub(!m.audioScrub()); timeline_->refreshToggles(); break;
     case A::freezeFrame: m.freezeFrame(); break;
     case A::reverse: m.reverseSelection(); break;
-    case A::newTab: w_.newTab(); return;
+    // New's other shortcut (Ctrl+T): the menu item has only its first.
+    case A::new_: w_.newTab(); return;
+    case A::copyProperties: m.copyProperties(); break;
+    case A::pasteProperties: m.pasteProperties(); break;
     case A::closeTab: w_.closeActive(); return;
     case A::previousTab: w_.selectPrevious(); return;
     case A::nextTab: w_.selectNext(); return;

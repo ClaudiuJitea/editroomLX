@@ -57,7 +57,7 @@ protected:
     void dropEvent(QDropEvent*) override;
 
 private:
-    enum class Zone { body, left, right, fadeIn, fadeOut, gain };
+    enum class Zone { body, left, right, fadeIn, fadeOut, gain, transitionEdge };
     struct Hit { Clip clip; Zone zone; QRectF rect; };
     struct Lane {
         enum class Kind { track, newVideo, newAudio, none } kind = Kind::none;
@@ -65,7 +65,7 @@ private:
         int index = 0;
     };
     struct Drag {
-        enum class Kind { none, scrub, pendingMove, move, trim, fade, gain, marquee, captionMarquee, marker, rangeEdge } kind = Kind::none;
+        enum class Kind { none, scrub, pendingMove, move, trim, fade, gain, marquee, captionMarquee, marker, rangeEdge, transitionEdge } kind = Kind::none;
         Clip grabbed;
         QPointF point;
         double time = 0;
@@ -80,7 +80,17 @@ private:
         double startX = 0;          // marker
         bool moved = false;
         bool isIn = false;          // range edge
+        /// A transition's outer edge: its length, measured from the cut (a dip sits across it). `outward` is +1 for an
+        /// edge after the cut, -1 before it; `baseProject` is the edit before the drag, each step starting from it.
+        double cut = 0, outward = 1;
+        bool dip = false;
+        std::optional<Project> baseProject;
     };
+    /// A transition's mark on the picture and on the sound it crossfades: the clip it goes into, the mark, and the cut.
+    struct TransitionMark { Clip into; QRectF rect; double cut; bool dip; };
+    std::vector<TransitionMark> transitionMarks() const;
+    /// Near a transition mark's edge away from the cut (the edge on the cut trims the clips).
+    std::optional<Hit> transitionEdgeHit(QPointF p) const;
 
     const TimelineViewState& view() const { return c_.model().view(); }
     double pps() const { return view().pps; }
@@ -143,6 +153,8 @@ private:
     std::optional<std::pair<Uuid, double>> cutHover_;
     std::optional<QRectF> marquee_;
     std::optional<std::pair<QString, QPointF>> bubble_;
+    /// Clips stopping a sticky trim from going further (true: their right edge is hit, false: their left).
+    std::map<Uuid, bool> trimBlockers_;
     int moveTrackDelta_ = 0;
     struct DropInfo { Uuid video, audio; double start; };
     std::optional<DropInfo> dropInfo_;

@@ -227,7 +227,7 @@ bool TabStrip::event(QEvent* e) {
         auto* h = static_cast<QHelpEvent*>(e);
         const Layout L = layout();
         QString tip;
-        if (L.plus.contains(h->pos())) tip = QStringLiteral("New Tab (%1)").arg(shortcutText(keys_, ShortcutAction::newTab, "Ctrl+T"));
+        if (L.plus.contains(h->pos())) tip = QStringLiteral("New Tab (%1)").arg(shortcutText(keys_, ShortcutAction::new_, "Ctrl+N"));
         for (const Item& it : L.items) {
             if (!it.box.contains(h->pos())) continue;
             if (it.closable && it.close.contains(h->pos())) tip = QStringLiteral("Close Tab (%1)").arg(shortcutText(keys_, ShortcutAction::closeTab, "Ctrl+W"));

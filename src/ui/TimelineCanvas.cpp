@@ -237,8 +237,43 @@ double TimelineCanvas::gainDB(double norm) {
     return std::round(db * 10) / 10;
 }
 
+std::vector<TimelineCanvas::TransitionMark> TimelineCanvas::transitionMarks() const {
+    const Project& project = c_.model().project();
+    std::vector<TransitionMark> out;
+    for (const Clip& b : project.clips) {
+        if (!b.transitionIn || b.kind == ClipKind::audio || project.isLocked(b.trackID)) continue;
+        const Clip* a = project.previousTouching(b);
+        if (!a) continue;
+        auto span = project.transitionSpan(*a, b);
+        if (!span) continue;
+        std::vector<QRectF> bands;
+        if (auto r = rect(b)) bands.push_back(*r);
+        if (b.linkID) {
+            for (const Clip& s : project.clips)
+                if (s.kind == ClipKind::audio && s.linkID == b.linkID && project.audioCrossfade(s).fadeIn)
+                    if (auto r = rect(s)) bands.push_back(*r);
+        }
+        for (const QRectF& band : bands) {
+            const QRectF r(x(span->start), band.top() + 3, std::max(4.0, x(span->end) - x(span->start)), band.height() - 6);
+            out.push_back({b, r, b.start, b.transitionIn->kind == TransitionKind::dipToBlack});
+        }
+    }
+    return out;
+}
+
+std::optional<TimelineCanvas::Hit> TimelineCanvas::transitionEdgeHit(QPointF p) const {
+    for (const auto& mk : transitionMarks()) {
+        if (p.y() < mk.rect.top() || p.y() > mk.rect.bottom()) continue;
+        const double cx = x(mk.cut);
+        for (double ex : {mk.rect.left(), mk.rect.right()})
+            if (std::abs(ex - cx) > 6 && std::abs(p.x() - ex) <= 4) return Hit{mk.into, Zone::transitionEdge, mk.rect};
+    }
+    return std::nullopt;
+}
+
 std::optional<TimelineCanvas::Hit> TimelineCanvas::hit(QPointF p) const {
     if (p.y() < TimelineLayout::ruler) return std::nullopt;
+    if (auto h = transitionEdgeHit(p)) return h;
     const Project& proj = c_.model().project();
     for (const Clip& c : proj.clips) {
         if (proj.isLocked(c.trackID)) continue;
@@ -303,7 +338,7 @@ void TimelineCanvas::updateHover(QPointF p) {
     } else if (auto h = hit(p)) {
         newHover = std::make_pair(h->clip.id, h->zone);
         switch (h->zone) {
-        case Zone::left: case Zone::right: cursor = Qt::SizeHorCursor; break;
+        case Zone::left: case Zone::right: case Zone::transitionEdge: cursor = Qt::SizeHorCursor; break;
         case Zone::fadeIn: case Zone::fadeOut: cursor = Qt::PointingHandCursor; break;
         case Zone::gain: cursor = Qt::SizeVerCursor; break;
         case Zone::body: cursor = Qt::ArrowCursor; break;
@@ -477,6 +512,16 @@ void TimelineCanvas::press(QMouseEvent* e, int clickCount) {
         drag_.startNorm = gainNorm(h->clip.gainDB);
         drag_.height = h->rect.height();
         break;
+    case Zone::transitionEdge:
+        if (!m.selection().count(h->clip.id)) m.setSelection(group);
+        m.commitLive();
+        drag_.kind = Drag::Kind::transitionEdge;
+        drag_.id = h->clip.id;
+        drag_.cut = h->clip.start;
+        drag_.outward = p.x() < x(h->clip.start) ? -1 : 1;
+        drag_.dip = h->clip.transitionIn && h->clip.transitionIn->kind == TransitionKind::dipToBlack;
+        drag_.baseProject = m.project();
+        break;
     }
 }
 
@@ -550,6 +595,23 @@ void TimelineCanvas::handleDrag(QPointF p) {
         const Uuid id = drag_.id;
         m.live([&](Project& proj) { if (auto i = proj.index(id)) proj.clips[*i].gainDB = value; }, false);
         bubble_ = std::make_pair(formatDB(value), QPointF(p.x() + 12, p.y() - 22));
+        update();
+        break;
+    }
+    case Drag::Kind::transitionEdge: {
+        // Past the cut the length stays at its least; up to 5 s, on whole frames.
+        const double fps = m.project().fps;
+        const double reach = std::max(0.0, (time(p.x()) - drag_.cut) * drag_.outward) * (drag_.dip ? 2 : 1);
+        const double length = std::min(5.0, std::max(0.1, std::round(reach * fps) / fps));
+        const Uuid id = drag_.id;
+        const Project base = *drag_.baseProject;
+        m.live([&](Project& proj) {
+            proj = base;
+            if (auto i = proj.index(id); i && proj.clips[*i].transitionIn) proj.clips[*i].transitionIn->duration = length;
+            proj.makeRoomForTransitions(proj.unlocked({id}));
+        }, false);
+        bubble_ = std::make_pair(QString::asprintf("%.2fs", length), QPointF(p.x(), p.y() - 22));
+        setCursor(Qt::SizeHorCursor);
         update();
         break;
     }
@@ -673,6 +735,7 @@ void TimelineCanvas::mouseReleaseEvent(QMouseEvent* e) {
         break;
     case Drag::Kind::fade:
     case Drag::Kind::gain:
+    case Drag::Kind::transitionEdge:
         m.commitLive();
         break;
     default:
@@ -682,6 +745,7 @@ void TimelineCanvas::mouseReleaseEvent(QMouseEvent* e) {
     snapLine_.reset();
     marquee_.reset();
     bubble_.reset();
+    trimBlockers_.clear();
     scrubReadout_.reset();
     lastScrubSnap_.reset();
     update();
@@ -924,6 +988,7 @@ void TimelineCanvas::updateStickyTrim(const Clip& grabbed, bool left, double sta
         return edited;
     };
     auto out = result(clamped);
+    trimBlockers_.clear();
     if (!project.fits(out)) {
         // Something carried along would hit a clip that isn't moving: go as far as fits.
         snapLine_.reset();
@@ -932,6 +997,12 @@ void TimelineCanvas::updateStickyTrim(const Clip& grabbed, bool left, double sta
             const double mid = (ok + bad) / 2;
             if (project.fits(result(mid))) ok = mid; else bad = mid;
         }
+        // The clip edges in the way light up: probed one frame past the stop, so only the ones right there do.
+        const double step = std::min(std::abs(clamped - ok), 1 / std::max(project.fps, 1.0));
+        const double probe = ok + (clamped < ok ? -step : step);
+        auto found = project.trimBlockers(result(probe));
+        if (found.empty()) found = project.trimBlockers(out);
+        for (const auto& b : found) trimBlockers_[b.clipID] = b.isRightEdge;
         out = result(ok);
     }
     overrides_ = out;
@@ -1333,7 +1404,37 @@ void TimelineCanvas::paintEvent(QPaintEvent*) {
         ctx.setPen(QPen(white(0.35), 2));
         for (double sx = r.left() - r.height(); sx < r.right(); sx += 7) ctx.drawLine(QPointF(sx, r.bottom()), QPointF(sx + r.height(), r.top()));
         ctx.restore();
-        ctx.setPen(QPen(white(m.selection().count(b.id) ? 1 : 0.75), 1.5));
+        // Brighter and bolder while its edge is under the mouse or being dragged.
+        const bool grabbed = drag_.kind == Drag::Kind::transitionEdge ? drag_.id == b.id
+                                                                       : hover_ && hover_->first == b.id && hover_->second == Zone::transitionEdge;
+        ctx.setPen(QPen(white(m.selection().count(b.id) || grabbed ? 1 : 0.75), grabbed ? 2 : 1.5));
+        ctx.setBrush(Qt::NoBrush);
+        ctx.drawPath(path);
+    }
+
+    // The same transition on the sound it crossfades: a fainter copy over the same stretch, nothing to grab.
+    for (const auto& b : project.clips) {
+        if (b.kind != ClipKind::audio || lifted.count(b.id) || !project.audioCrossfade(b).fadeIn) continue;
+        auto band = rect(b);
+        if (!band) continue;
+        const Clip* v = nullptr;
+        for (const auto& o : project.clips) if (o.kind == ClipKind::video && o.linkID && o.linkID == b.linkID) { v = &o; break; }
+        if (!v) continue;
+        const Clip* a = project.previousTouching(*v);
+        if (!a) continue;
+        auto span = project.transitionSpan(*a, *v);
+        if (!span) continue;
+        const QRectF r(x(span->start), band->top() + 3, std::max(4.0, x(span->end) - x(span->start)), band->height() - 6);
+        if (r.right() <= 0 || r.left() >= W) continue;
+        QPainterPath path;
+        path.addRoundedRect(r, 4, 4);
+        ctx.save();
+        ctx.setClipPath(path);
+        ctx.fillRect(r, black(0.2));
+        ctx.setPen(QPen(white(0.18), 2));
+        for (double sx = r.left() - r.height(); sx < r.right(); sx += 7) ctx.drawLine(QPointF(sx, r.bottom()), QPointF(sx + r.height(), r.top()));
+        ctx.restore();
+        ctx.setPen(QPen(white(m.selection().count(v->id) ? 0.6 : 0.35), 1));
         ctx.setBrush(Qt::NoBrush);
         ctx.drawPath(path);
     }
@@ -1678,16 +1779,23 @@ void TimelineCanvas::drawClip(QPainter& ctx, const Clip& c, double alpha) {
         ctx.save();
         ctx.setClipRect(QRectF(r.left(), r.top(), std::max(0.0, r.width() - 16), 18), Qt::IntersectClip);
         shadowText(ctx, QPointF(lx, r.top() + 2.5), label, labelFont());
-        // A graded clip says so, and which Look: "● Warm film", or "● Graded" for adjustments only. A grade that's
-        // off is still there, faint and struck through, so it isn't forgotten.
-        if (c.grade && !c.grade->isNeutral() && c.kind != ClipKind::audio) {
+        // A graded clip shows the colour wheel, and its Look's name when it has one ("● Warm film"); adjustments alone
+        // are just the wheel. Grade, Hue/Saturation and Levels all count. A grade that's off is still there, faint (and
+        // its Look's name struck through), so it isn't forgotten: faint only when every one of them is switched off.
+        const std::optional<ColorGrade> colorGrade = c.grade && !c.grade->isNeutral() ? c.grade : std::nullopt;
+        const std::optional<HueSaturation> hueSat = c.hueSaturation && !c.hueSaturation->isNeutral() ? c.hueSaturation : std::nullopt;
+        const std::optional<LevelsAdjust> lv = c.levels && !c.levels->isNeutral() ? c.levels : std::nullopt;
+        if (c.kind != ClipKind::audio && (colorGrade || hueSat || lv)) {
+            const bool allOff = (!colorGrade || colorGrade->off) && (!hueSat || !hueSat->on) && (!lv || !lv->on);
             const double gx = lx + QFontMetricsF(labelFont()).horizontalAdvance(label) + 9;
             ctx.save();
-            if (c.grade->off) ctx.setOpacity(0.45);
+            if (allOff) ctx.setOpacity(0.45);
             drawGradeWheel(ctx, QPointF(gx + 4.5, r.top() + 9.5), 4.5);
-            QFont f = labelFont();
-            if (c.grade->off) f.setStrikeOut(true);
-            shadowText(ctx, QPointF(gx + 13, r.top() + 2.5), c.grade->look ? c.grade->lookLabel() : QStringLiteral("Graded"), f);
+            if (colorGrade && colorGrade->look) {
+                QFont f = labelFont();
+                if (allOff) f.setStrikeOut(true);
+                shadowText(ctx, QPointF(gx + 13, r.top() + 2.5), colorGrade->lookLabel(), f);
+            }
             ctx.restore();
         }
         ctx.restore();
@@ -1721,15 +1829,22 @@ void TimelineCanvas::drawClip(QPainter& ctx, const Clip& c, double alpha) {
         ctx.setPen(QPen(white(hot ? 1 : 0.5), hot ? 2 : 1));
         ctx.drawLine(QPointF(r.left(), gy), QPointF(r.right(), gy));
     }
-    // Edge affordance
-    if (zone == Zone::left || zone == Zone::right) ctx.fillRect(QRectF(zone == Zone::left ? r.left() : r.right() - 3.5, r.top(), 3.5, r.height()), Qt::white);
+    // Edge affordance; a clip in the way of a sticky trim is tinted, its blocking edge marked.
+    const auto blocked = trimBlockers_.find(c.id);
+    if (blocked != trimBlockers_.end()) {
+        QColor tint = Theme::alert();
+        tint.setAlphaF(0.16);
+        ctx.fillRect(r, tint);
+        ctx.fillRect(QRectF(blocked->second ? r.right() - 3.5 : r.left(), r.top(), 3.5, r.height()), Theme::alert());
+    } else if (zone == Zone::left || zone == Zone::right) ctx.fillRect(QRectF(zone == Zone::left ? r.left() : r.right() - 3.5, r.top(), 3.5, r.height()), Qt::white);
     ctx.restore();
 
     // Border
     ctx.save();
     ctx.setOpacity(alpha);
     ctx.setBrush(Qt::NoBrush);
-    if (selected) ctx.setPen(QPen(Theme::selection(), 1.5));
+    if (blocked != trimBlockers_.end()) ctx.setPen(QPen(Theme::alert(), 1.5));
+    else if (selected) ctx.setPen(QPen(Theme::selection(), 1.5));
     else if (hovered) ctx.setPen(QPen(white(0.6), 1));
     // Flat colour clips are edged in a lighter tone of their own colour, so cuts between clips of one type show.
     else ctx.setPen(QPen(thumbs ? Theme::clipStroke() : mix(base, Qt::white, 0.18), 1));

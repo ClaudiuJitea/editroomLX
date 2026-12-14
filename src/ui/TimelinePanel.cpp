@@ -12,6 +12,9 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QMenu>
+#include <QAction>
+#include <QTimer>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -368,7 +371,7 @@ private:
 class TrackHeaders : public QWidget {
 public:
     TrackHeaders(Controller& c, TimelineCanvas& canvas, QWidget* parent) : QWidget(parent), c_(c), canvas_(canvas) {
-        setFixedWidth(int(TimelineLayout::headerWidth));
+        setFixedWidth(int(TimelineLayout::headerWidthFor(c_.model().project(), false)));
         // A drop over the headers is handed to the timeline, and lands at the start of that row.
         setAcceptDrops(true);
         corner_ = new QWidget(this);
@@ -405,6 +408,8 @@ protected:
     }
 private:
     struct Row { QWidget* widget; Uuid track; };
+    /// The track whose name is being typed.
+    std::optional<Uuid> naming_;
 
     QByteArray shape() const {
         const Project& p = c_.model().project();
@@ -412,13 +417,39 @@ private:
         for (const auto& t : p.videoTracks) k += t.id.toByteArray() + 'v';
         for (const auto& t : p.audioTracks) k += t.id.toByteArray() + 'a';
         k += p.captions ? 'c' : '-';
+        // The column widens once a track has a name, or while one's being typed.
+        k += TimelineLayout::headerWidthFor(p, naming_.has_value()) > TimelineLayout::headerWidth ? 'w' : '-';
+        k += naming_ ? naming_->toByteArray() : QByteArray("-");
         return k;
+    }
+
+    /// Starts typing the track's name in its header (the column widens for it).
+    void rename(const Uuid& id) {
+        naming_ = id;
+        rebuildIfNeeded();
+    }
+
+    /// Return or clicking away keeps the name (empty takes it off); Esc leaves it as it was.
+    void finishNaming(const Uuid& id, bool keep, const QString& draft) {
+        if (naming_ != id) return;
+        naming_.reset();
+        const Track* t = track(id);
+        if (keep && t) {
+            Track renamed = *t;
+            renamed.rename(draft);
+            if (renamed.name != t->name) {
+                const auto name = renamed.name;
+                c_.model().mutate([&](Project& p) { p.updateTrack(id, [&](Track& x) { x.name = name; }); });
+            }
+        }
+        QTimer::singleShot(0, this, [this] { rebuildIfNeeded(); });
     }
 
     void rebuildIfNeeded() {
         const QByteArray now = shape();
         if (now == shown_) { for (auto* w : findChildren<QWidget*>()) w->update(); place(); return; }
         shown_ = now;
+        setFixedWidth(int(TimelineLayout::headerWidthFor(c_.model().project(), naming_.has_value())));
         for (auto& r : rows_) r.widget->deleteLater();
         rows_.clear();
         if (caption_) { caption_->deleteLater(); caption_ = nullptr; }
@@ -465,7 +496,7 @@ private:
     const Track* track(const Uuid& id) const { return c_.model().project().track(id); }
 
     QWidget* addTrackButton(const QString& label, TrackKind kind) {
-        auto* b = new Painted(QSize(int(TimelineLayout::headerWidth), int(TimelineLayout::zone)), [label](QPainter& p, const QRectF& r, bool hovering, bool) {
+        auto* b = new Painted(QSize(int(TimelineLayout::headerWidthFor(c_.model().project(), false)), int(TimelineLayout::zone)), [label](QPainter& p, const QRectF& r, bool hovering, bool) {
             if (hovering) p.fillRect(r, Theme::hover());
             const QColor c = hovering ? Theme::text() : Theme::textFaint();
             Symbols::draw(p, QStringLiteral("plus"), QPointF(12 + 4.5, r.center().y()), 9, c, 700);
@@ -493,6 +524,9 @@ private:
         }
         void contextMenuEvent(QContextMenuEvent* e) override { if (menu_) menu_(e); }
         void mousePressEvent(QMouseEvent*) override { if (click_) click_(); }
+        void mouseDoubleClickEvent(QMouseEvent* e) override { if (doubleClick_) doubleClick_(e->position()); }
+    public:
+        std::function<void(QPointF)> doubleClick_;
     private:
         std::function<void(QContextMenuEvent*)> menu_;
         std::function<void()> click_;
@@ -507,8 +541,10 @@ private:
         auto* h = new QHBoxLayout(row);
         h->setContentsMargins(12, 0, 6, 0);
         h->setSpacing(3);
-        // The label: dim while the track is off; a small accent arrow when it ducks under another.
-        auto* name = new Painted(QSize(24, 20), [this, id, label](QPainter& p, const QRectF& r, bool, bool) {
+        // The label: dim while the track is off; a small accent arrow when it ducks under another; then the name, if the
+        // track has one ("A1 · Voice"). Double-click there to name it.
+        const int labelWidth = int(TimelineLayout::headerWidthFor(m.project(), naming_.has_value())) - 152;
+        auto* name = new Painted(QSize(labelWidth, 20), [this, id, label](QPainter& p, const QRectF& r, bool, bool) {
             const Track* t = track(id);
             if (!t) return;
             const bool off = t->locked || (t->kind == TrackKind::video ? t->hidden : !c_.model().project().isAudible(*t));
@@ -516,11 +552,54 @@ private:
             p.setFont(f);
             p.setPen(off ? Theme::textFaint() : Theme::text());
             p.drawText(r, Qt::AlignVCenter | Qt::AlignLeft, label);
-            if (t->duckUnder) Symbols::draw(p, QStringLiteral("arrow.down"), QPointF(QFontMetricsF(f).horizontalAdvance(label) + 1 + 3.5, r.center().y()), 7, Theme::accent(), 800);
+            double x = QFontMetricsF(f).horizontalAdvance(label) + 1;
+            if (t->duckUnder) {
+                Symbols::draw(p, QStringLiteral("arrow.down"), QPointF(x + 3.5, r.center().y()), 7, Theme::accent(), 800);
+                x += 8;
+            }
+            if (t->name && naming_ != id) {
+                const QFont nf = Theme::font(10.5, 500);
+                p.setFont(nf);
+                p.setPen(off ? Theme::textFaint() : Theme::textDim());
+                const QRectF nr(x + 3, r.top(), r.width() - x - 3, r.height());
+                p.drawText(nr, Qt::AlignVCenter | Qt::AlignLeft, QFontMetricsF(nf).elidedText(QStringLiteral("· ") + *t->name, Qt::ElideRight, nr.width()));
+            }
         }, row);
         name->setAttribute(Qt::WA_TransparentForMouseEvents);
-        if (t0 && t0->duckUnder) name->setToolTip(QStringLiteral("Ducks under another track"));
+        QString tip;
+        if (t0 && t0->duckUnder) tip = QStringLiteral("Ducks under another track");
+        if (t0 && t0->name) tip = tip.isEmpty() ? *t0->name : *t0->name + u'\n' + tip;
+        name->setToolTip(tip);
         h->addWidget(name);
+        row->doubleClick_ = [this, id, name](QPointF at) { if (name->geometry().contains(at.toPoint())) rename(id); };
+        if (naming_ == id) {
+            auto* field = new QLineEdit(t0 && t0->name ? *t0->name : QString(), row);
+            field->setPlaceholderText(QStringLiteral("Name"));
+            field->setFont(Theme::font(10.5, 500));
+            field->setFrame(false);
+            field->setStyleSheet(QStringLiteral("QLineEdit { background: %1; color: %2; border-radius: 5px; padding: 0 4px; border: 1px solid %3; }")
+                                     .arg(Theme::field().name(), Theme::text().name(), Theme::text().name()));
+            const int at = int(QFontMetricsF(Theme::mono(11.5, 600)).horizontalAdvance(label)) + 4 + (t0 && t0->duckUnder ? 8 : 0);
+            field->setFixedHeight(20);
+            auto* esc = new QAction(field);
+            esc->setShortcut(Qt::Key_Escape);
+            esc->setShortcutContext(Qt::WidgetShortcut);
+            field->addAction(esc);
+            auto finished = std::make_shared<bool>(false);
+            connect(esc, &QAction::triggered, this, [this, id, field, finished] { *finished = true; finishNaming(id, false, field->text()); });
+            connect(field, &QLineEdit::editingFinished, this, [this, id, field, finished] {
+                if (*finished) return;
+                *finished = true;
+                finishNaming(id, true, field->text());
+            });
+            QTimer::singleShot(0, field, [field, name, at] {
+                field->setGeometry(name->x() + at, (field->parentWidget()->height() - 20) / 2, std::max(40, name->width() - at), 20);
+                field->show();
+                field->raise();
+                field->setFocus();
+                field->selectAll();
+            });
+        }
         if (kind == TrackKind::audio) {
             h->addWidget(letterToggle(QStringLiteral("M"), [this, id] { const Track* t = track(id); return t && t->muted; }, QStringLiteral("Mute"),
                                       [update] { update([](Track& t) { t.muted = !t.muted; }); }));
@@ -596,6 +675,9 @@ private:
         if (!t) return;
         const Track tr = *t;
         QMenu menu;
+        menu.addAction(tr.name ? QStringLiteral("Rename Track…") : QStringLiteral("Name Track…"), this, [this, id] { rename(id); });
+        if (tr.name) menu.addAction(QStringLiteral("Clear Name"), [&m, id] { m.mutate([&](Project& p) { p.updateTrack(id, [](Track& x) { x.name.reset(); }); }); });
+        menu.addSeparator();
         if (tr.kind == TrackKind::audio) {
             QMenu* duck = menu.addMenu(QStringLiteral("Duck Under"));
             auto check = [](QAction* a, bool on) { a->setCheckable(true); a->setChecked(on); };
@@ -605,7 +687,8 @@ private:
             for (size_t i = 0; i < audio.size(); ++i) {
                 if (audio[i].id == id) continue;
                 const Uuid other = audio[i].id;
-                check(duck->addAction(QStringLiteral("A%1").arg(i + 1), [&m, id, other] { m.duck(id, other); }), tr.duckUnder == other);
+                const QString title = QStringLiteral("A%1").arg(i + 1) + (audio[i].name ? QStringLiteral("  ") + *audio[i].name : QString());
+                check(duck->addAction(title, [&m, id, other] { m.duck(id, other); }), tr.duckUnder == other);
             }
             duck->addSeparator();
             for (double db : {-6.0, -12.0, -18.0, -24.0}) {
@@ -746,13 +829,19 @@ void RangeBar::mousePressEvent(QMouseEvent* e) {
     d.scrollY = v.scrollY;
     d.rowHeight = v.rowHeight;
     if (!vertical_) {
-        // Zoom around the playhead: the far edge moves just enough to hold the playhead where it is on screen.
-        // With the playhead at the far edge that edge doesn't move at all; with it in the middle both edges move
-        // equally. If the playhead is off screen, or nearer the grip being dragged, fall back to the middle.
-        const double tt = (m.playhead() * v.pps - v.scrollX) / std::max(1.0, v.viewWidth);
-        if (d.part == 2 && tt >= 0 && tt <= 0.5) d.mirror = tt / (1 - tt);
-        else if (d.part == 0 && tt >= 0.5 && tt <= 1) d.mirror = (1 - tt) / tt;
-        else d.mirror = 1;
+        // Anchor on the playhead when it's visible; when it's off screen, each grip moves only its own edge, 1:1
+        // under the mouse. On the far half from the grip, 1/(1-t) or 1/t keeps the grip moving with the mouse; on
+        // the near half, 2 keeps the zoom from speeding up toward infinity.
+        const double px0 = m.playhead() * v.pps - v.scrollX;
+        d.playheadOnScreen = px0 >= 0 && px0 <= v.viewWidth;
+        d.playheadAnchor = px0;
+        if (d.playheadOnScreen) {
+            const double tt = px0 / std::max(1.0, v.viewWidth);
+            if (d.part == 2) d.zoomScale = tt <= 0.5 ? 1 / std::max(0.5, 1 - tt) : 2;
+            else if (d.part == 0) d.zoomScale = tt >= 0.5 ? 1 / std::max(0.5, tt) : 2;
+        } else {
+            d.zoomScale = 1;
+        }
     } else {
         d.length = m.rowWindow() * bar;
         d.content = m.rowsWorld();
@@ -780,13 +869,22 @@ void RangeBar::mouseMoveEvent(QMouseEvent* e) {
         const double extent = m.extent();
         if (d.part == 1) {
             m.setView(std::nullopt, d.scrollX + move / bar * extent * d.pps);
-        } else {
-            // The grip stays under the mouse and the other end mirrors it.
-            const double a0 = d.scrollX / d.pps / extent * bar;
-            const auto ed = gripDrag(d.part, a0, a0 + v.viewWidth / d.pps / extent * bar, move, bar,
-                                     v.viewWidth / TimelineViewState::maxPPS / extent * bar, bar, d.mirror);
-            const double pps = v.viewWidth / ((ed.second - ed.first) / bar * extent);
-            m.setView(pps, ed.first / bar * extent * pps);
+        } else if (std::abs(move) > 0.5) {
+            if (d.playheadOnScreen) {
+                const double grow = d.part == 2 ? move : -move;
+                const double startLen = v.viewWidth / d.pps / extent * bar;
+                const double minLen = v.viewWidth / TimelineViewState::maxPPS / extent * bar;
+                const double newLen = std::max(minLen, std::min(bar, startLen + grow * d.zoomScale));
+                const double pps = v.viewWidth / (newLen / bar * extent);
+                m.setView(pps, m.playhead() * pps - d.playheadAnchor);
+            } else {
+                // Per-edge: the dragged grip follows the mouse 1:1, the other edge stays put.
+                const double a0 = d.scrollX / d.pps / extent * bar;
+                const auto ed = gripDrag(d.part, a0, a0 + v.viewWidth / d.pps / extent * bar, move, bar,
+                                         v.viewWidth / TimelineViewState::maxPPS / extent * bar, bar, 0);
+                const double pps = v.viewWidth / ((ed.second - ed.first) / bar * extent);
+                m.setView(pps, ed.first / bar * extent * pps);
+            }
         }
         return;
     }
