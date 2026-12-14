@@ -104,30 +104,88 @@ private slots:
         QCOMPARE(s.m->project().clip(s.y)->start, 4.0);
     }
 
-    // Copy and paste grade.
+    // Copy and paste grade (1.1.4: video and photos only; the grade is Grade, Hue/Saturation and Levels together).
     void gradePaste() {
         Project p;
         const Uuid v = p.videoTracks[0].id, au = p.audioTracks[0].id;
-        Clip graded(v, ClipKind::solid, 0, 2);
+        Clip graded(v, ClipKind::image, 0, 2);
         ColorGrade g; g.look = QStringLiteral("Warm film"); g.lookIntensity = 0.6; g.exposure = 0.4; g.saturation = -12;
         graded.grade = g;
-        Clip other(v, ClipKind::solid, 2, 2);
+        HueSaturation hs; hs.shifts[HueSaturation::Range::reds].saturation = -40;
+        graded.hueSaturation = hs;
+        Clip other(v, ClipKind::image, 2, 2);
         ColorGrade og; og.exposure = -1;
         other.grade = og;
-        Clip plain(v, ClipKind::text, 4, 2);
+        LevelsAdjust lv; lv.black = 20;
+        other.levels = lv;
+        Clip title(v, ClipKind::text, 4, 2);
         Clip sound(au, ClipKind::audio, 0, 2);
-        p.clips = {graded, other, plain, sound};
+        p.clips = {graded, other, title, sound};
         EditorModel m;
         m.load(p);
+        m.setSelection({title.id});
+        QVERIFY(!m.canCopyGrade());
         m.setSelection({graded.id});
         QVERIFY(m.canCopyGrade());
         m.copyGrade();
-        m.setSelection({other.id, plain.id, sound.id});
+        m.setSelection({other.id, title.id, sound.id});
         QVERIFY(m.canPasteGrade());
         m.pasteGrade();
-        QVERIFY(m.project().clip(other.id)->grade == g && m.project().clip(plain.id)->grade == g && !m.project().clip(sound.id)->grade);
+        const Clip* o = m.project().clip(other.id);
+        QVERIFY(o->grade == g && o->hueSaturation == hs && !o->levels);
+        QVERIFY(!m.project().clip(title.id)->grade && !m.project().clip(sound.id)->grade);
         m.undo();
-        QVERIFY(m.project().clip(other.id)->grade == og && !m.project().clip(plain.id)->grade);
+        QVERIFY(m.project().clip(other.id)->grade == og && m.project().clip(other.id)->levels == lv);
+    }
+
+    // Copy and paste properties (1.1.4): a clip's look onto others; sound properties onto sound.
+    void propertiesPaste() {
+        Project p;
+        const Uuid v = p.videoTracks[0].id, au = p.audioTracks[0].id;
+        Clip src(v, ClipKind::image, 0, 2);
+        ClipTransform t; t.scale = 1.5; t.x = 0.1;
+        src.transform = t;
+        src.mask = ClipMask();
+        src.fadeIn = 0.5;
+        Clip dst(v, ClipKind::solid, 2, 2);
+        Clip voice(au, ClipKind::audio, 0, 2);
+        voice.eq = Equalizer::equalizer(Equalizer::Preset::clearerVoice);
+        voice.gainDB = -3;
+        Clip music(au, ClipKind::audio, 2, 2);
+        p.clips = {src, dst, voice, music};
+        EditorModel m;
+        m.load(p);
+        m.setSelection({src.id});
+        QVERIFY(m.canCopyProperties());
+        m.copyProperties();
+        m.setSelection({dst.id, music.id});
+        m.pasteProperties();
+        QVERIFY(m.project().clip(dst.id)->transform == t && m.project().clip(dst.id)->mask);
+        QCOMPARE(m.project().clip(dst.id)->fadeIn, 0.5);
+        QVERIFY(!m.project().clip(dst.id)->grade);   // a solid takes no grade
+        QVERIFY(!m.project().clip(music.id)->eq);    // nothing to give a sound clip from a picture
+        m.setSelection({voice.id});
+        m.copyProperties();
+        m.setSelection({music.id});
+        m.pasteProperties();
+        QVERIFY(m.project().clip(music.id)->eq && m.project().clip(music.id)->eq->preset() == Equalizer::Preset::clearerVoice);
+        QCOMPARE(m.project().clip(music.id)->gainDB, -3.0);
+        QVERIFY(m.canResetProperties() && m.canRemoveEffects());
+        m.removeEffects();
+        QVERIFY(!m.project().clip(music.id)->eq);
+    }
+
+    // Locking a track lets go of its picked clips (1.3.0).
+    void lockReleasesSelection() {
+        Project p;
+        const Uuid v = p.videoTracks[0].id;
+        Clip a(v, ClipKind::solid, 0, 2);
+        p.clips = {a};
+        EditorModel m;
+        m.load(p);
+        m.setSelection({a.id});
+        m.mutate([&](Project& q) { q.updateTrack(v, [](Track& t) { t.locked = true; }); });
+        QVERIFY(m.selection().empty());
     }
 
     // Deleting from the Media panel: picked items go, and one Undo brings them back.

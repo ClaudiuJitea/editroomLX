@@ -7,6 +7,7 @@ add_library(editroom_model STATIC
   SpeedRamp.h SpeedRamp.cpp
   ZoomMove.h ZoomMove.cpp
   ColorGrade.h ColorGrade.cpp
+  Effects.h Effects.cpp
   Captions.h Captions.cpp
   MediaFolders.h MediaFolders.cpp
   Timecode.h Timecode.cpp

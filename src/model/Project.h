@@ -2,6 +2,7 @@
 // MediaFolders.swift), ported literally. Swift `Set<UUID>` → std::set, `[UUID: Clip]` → std::map.
 #pragma once
 #include "ColorGrade.h"
+#include "Effects.h"
 #include "SpeedRamp.h"
 #include "Types.h"
 #include "ZoomMove.h"
@@ -26,23 +27,39 @@ struct Track {
     /// Audio only: this track is turned down while the named track has sound, such as music under a voice.
     std::optional<Uuid> duckUnder;
     double duckDB = -12;
+    /// What the person calls this track, shown in its header next to V1/A1; nil (or empty) is unnamed.
+    std::optional<QString> name;
     Extra extra;
 
     Track() = default;
     explicit Track(TrackKind k) : kind(k) {}
+    /// Names the track, without spaces round the name; a blank one leaves it unnamed.
+    void rename(const QString& newName) {
+        const QString t = newName.trimmed();
+        if (t.isEmpty()) name.reset(); else name = t;
+    }
     bool operator==(const Track&) const = default;
 };
 
 struct TextStyle {
     QString string = QStringLiteral("Text");
-    /// Font family; empty means the system font.
-    QString fontName;
+    /// Font family; empty means the system font. New titles start in Helvetica (older ones keep what they had).
+    QString fontName = QStringLiteral("Helvetica");
     bool bold = true;
     /// Point size relative to a 1080px tall frame.
     double size = 110;
     RGBA color = RGBA::white();
     double x = 0.5, y = 0.5;
+    /// An outline round the letters; nil until one is set (older projects have none).
+    std::optional<TextOutline> outline;
+    /// A soft shadow under the letters; nil until one is set.
+    std::optional<TextShadow> shadow;
+    /// Space added between letters, as a percentage of the type size (negative draws them closer), on top of the
+    /// font's own kerning; nil is the font's own spacing.
+    std::optional<double> tracking;
     Extra extra;
+    bool showsOutline() const { return outline && outline->on && outline->width > 0; }
+    bool showsShadow() const { return shadow && shadow->on; }
     bool operator==(const TextStyle&) const = default;
 };
 
@@ -71,6 +88,20 @@ struct TransitionPlan {
     std::optional<TransitionEdge> reveal;
     std::optional<TransitionEdge> conceal;
     bool operator==(const TransitionPlan&) const = default;
+};
+
+/// A clip's sound under its picture's transitions: played on before its start or after its end, and faded over them.
+struct AudioCrossfade {
+    struct Fade { double start = 0, end = 0; bool power = false; bool operator==(const Fade&) const = default; };
+    double leadIn = 0.0;
+    double tailOut = 0.0;
+    /// Timeline stretches; `power` is an equal-power curve (two sounds crossing), otherwise a plain fade.
+    std::optional<Fade> fadeIn;
+    std::optional<Fade> fadeOut;
+    bool isNone() const { return !fadeIn && !fadeOut; }
+    /// 0...1 at a time on the timeline.
+    double gain(double t) const;
+    bool operator==(const AudioCrossfade&) const = default;
 };
 
 /// The footage a reversed clip was made from.
@@ -114,6 +145,19 @@ struct Clip {
     std::optional<SpeedRamp> ramp;
     /// A sound clip whose speech shows on the caption track.
     std::optional<bool> captioned;
+    /// Effects added to a video, photo or solid (Add effect in the Inspector); nil until added.
+    std::optional<ClipMask> mask;
+    std::optional<ChromaKey> greenScreen;
+    std::optional<TextShadow> dropShadow;
+    std::optional<HueSaturation> hueSaturation;
+    std::optional<LevelsAdjust> levels;
+    std::optional<FilmGrain> grain;
+    /// How the picture combines with what's under it (Blend in the Inspector); nil is Normal at full opacity.
+    std::optional<ClipBlend> blend;
+    /// Voice Isolation, on a sound clip.
+    std::optional<VoiceIsolation> voiceIsolation;
+    /// An equalizer, on a sound clip.
+    std::optional<Equalizer> eq;
     Extra extra;
 
     Clip() = default;
@@ -246,6 +290,10 @@ struct Project {
     IdSet unlocked(const IdSet& ids) const;
     /// Whether an audio track is heard, taking mute and solo into account.
     bool isAudible(const Track& track) const;
+    /// An equalizer changes the sound of some clip.
+    bool usesEqualizer() const;
+    /// The equalizers that change the sound, by audio track, in timeline order.
+    std::map<Uuid, std::vector<EqualizerSpan>> equalizerSpans() const;
     std::optional<size_t> index(const Uuid& id) const;
     const std::vector<Track>& tracks(TrackKind kind) const { return kind == TrackKind::video ? videoTracks : audioTracks; }
     std::optional<size_t> trackIndex(const Uuid& id, TrackKind kind) const;
@@ -281,12 +329,24 @@ struct Project {
     void retime(const IdSet& ids, bool sticky, const std::function<void(Clip&)>& change);
     std::map<Uuid, Clip> carried(const std::map<Uuid, Clip>& edited) const;
     bool fits(const std::map<Uuid, Clip>& changed) const;
+    struct Blocker { Uuid clipID; bool isRightEdge; };
+    /// Stationary clip edges that block `changed` from fitting without overlap (e.g. a detached audio tail
+    /// on A1 stopping a sticky video trim on V1). `isRightEdge` marks which side of the blocking clip is hit.
+    std::vector<Blocker> trimBlockers(const std::map<Uuid, Clip>& changed) const;
 
     // Transitions
     const Clip* previousTouching(const Clip& c) const;
     const Clip* nextTouching(const Clip& c) const;
     std::optional<TransitionSpan> transitionSpan(const Clip& a, const Clip& b) const;
     TransitionPlan transitionPlan(const Clip& c) const;
+    /// O(1) variant when the caller already has clips sorted per track.
+    TransitionPlan transitionPlan(const Clip& c, const Clip* prev, const Clip* next) const;
+    /// Final Cut's way of making room: a dissolve into a clip that has too little unused footage on either side of
+    /// the cut trims that much off the start of the clip coming in (and its sound), and everything after it on those
+    /// tracks moves up to close the gap.
+    void makeRoomForTransitions(const IdSet& ids);
+    /// How a video transition reaches the sound attached to its clips, as in Final Cut.
+    AudioCrossfade audioCrossfade(const Clip& c) const;
 
     // Gaps
     std::optional<Range> gap(const Uuid& track, double t) const;

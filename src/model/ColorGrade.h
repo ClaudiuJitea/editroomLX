@@ -42,7 +42,15 @@ struct ColorGrade {
     double highlightsLevel = 0.0;
     /// Switched off (Grade's eye): kept, but the clip is shown and exported without it.
     bool off = false;
+    /// A .cube look made for Log footage: an Apple Log clip's original image goes to it, not converted to Rec.709
+    /// first. Nil is no (projects from before it, and every look that isn't a .cube file).
+    std::optional<bool> lookIsLog;
     Extra extra;
+
+    /// The look is a .cube file (not one of Editroom's own).
+    bool hasCubeLook() const;
+    /// An Apple Log clip with this grade keeps its Log image for the look.
+    bool keepsLog() const { return !off && hasCubeLook() && lookIsLog == true; }
 
     /// A level as the even (grey) offset it adds across its range: ±100 is ±0.2, as far as a wheel's colour goes.
     static double levelOffset(double level) { return std::min(100.0, std::max(-100.0, level)) / 100 * 0.2; }
@@ -101,7 +109,9 @@ namespace GradeBaker {
 inline constexpr int dimension = 32;
 /// RGBA float data (n³·4, red fastest, alpha 1), or empty when the grade changes nothing.
 /// Cached (at most 200 entries, as on the Mac). Thread-safe.
-std::shared_ptr<const std::vector<float>> cube(const std::optional<ColorGrade>& grade);
+/// For Log clips (`log`), Exposure and Temperature are left out: they're applied in the clip's conversion
+/// (SourceColor's camera stage).
+std::shared_ptr<const std::vector<float>> cube(const std::optional<ColorGrade>& grade, bool log = false);
 std::shared_ptr<CubeLUT> cubeFile(const QString& path);
 } // namespace GradeBaker
 

@@ -594,8 +594,6 @@ void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& c
             }
         };
         graph->onSet = [&m, fid](const ZoomMove& z) {
-            QSettings().setValue(QLatin1String(ZoomMove::modeKey), z.mode == ZoomMove::Mode::zoomOut ? QStringLiteral("out")
-                                                                   : z.mode == ZoomMove::Mode::inOut ? QStringLiteral("inOut") : QStringLiteral("in"));
             m.mutate([&](Project& p) { if (auto i = p.index(fid); i && p.clips[*i].transform) p.clips[*i].transform->zoom = z; });
         };
         s->add(graph);

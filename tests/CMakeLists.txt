@@ -13,6 +13,7 @@ er_test(tst_captions unit/tst_captions.cpp)
 er_test(tst_format format/tst_format.cpp)
 er_test(tst_shortcuts unit/tst_shortcuts.cpp)
 er_test(tst_editor unit/tst_editor.cpp)
+er_test(tst_effects unit/tst_effects.cpp)
 
 function(er_gui_test name)
   er_test(${name} ${ARGN})

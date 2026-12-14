@@ -179,14 +179,14 @@ void Clip::trimHead(double t) {
     duration -= d;
     if (playsSource()) sourceStart = std::max(0.0, newSource);
     clampFades();
-    // A zoom stays on the picture it was on.
-    if (transform && transform->zoom) transform->zoom->shift(d, duration);
+    // A zoom or X/Y move stays on the picture it was on.
+    if (transform) transform->shiftMoves(d, duration);
 }
 
 void Clip::trimTail(double t) {
     duration = t - start;
     clampFades();
-    if (transform && transform->zoom) transform->zoom->fit(duration);
+    if (transform) transform->fitMoves(duration);
 }
 
 // MARK: Project queries
@@ -581,6 +581,9 @@ void Project::retime(const IdSet& ids, bool sticky, const std::function<void(Cli
             if (ids.count(c.id) && c.playsSource()) {
                 const double before = c.duration;
                 c.retime(snap, 1 / fps, change);
+                // Never past the end of its footage (a ramp left behind could have reached it).
+                if (auto limit = sourceLimit(c); limit && !c.isRamped() && c.sourceStart + c.sourceLength() > *limit + 1e-6)
+                    c.duration = std::max(snapFrame(c.timelineSpan(c.sourceStart, *limit)), 1 / fps);
                 c.start += shift;
                 shift += c.duration - before;
             } else if (ids.count(c.id)) {
@@ -607,27 +610,33 @@ std::map<Uuid, Clip> Project::carried(const std::map<Uuid, Clip>& edited) const 
         if (!(std::abs(shift) > 1e-9)) continue;
         // Only the next clip along can be touching or run into; ones further on are reached through it.
         if (isLocked(q.track)) continue;
-        std::vector<const Clip*> after;
+        // The next clip along, edited ones included: an edited clip next in line carries itself (and what's
+        // after it rides with its own end), so nothing is reached past it.
+        std::vector<const Clip*> following;
         for (const auto& c : clips)
-            if (c.trackID == q.track && !edited.count(c.id) && c.start >= q.oldEnd - touch) after.push_back(&c);
-        if (after.empty()) continue;
-        double nearest = after[0]->start;
-        for (auto* c : after) nearest = std::min(nearest, c->start);
-        for (auto* c : after) {
-            if (!(c->start <= nearest + 1e-9) || out.count(c->id)) continue;
+            if (c.trackID == q.track && c.start >= q.oldEnd - touch) following.push_back(&c);
+        if (following.empty()) continue;
+        double nearest = following[0]->start;
+        for (auto* c : following) nearest = std::min(nearest, c->start);
+        if (std::any_of(following.begin(), following.end(), [&](const Clip* c) { return edited.count(c->id) && c->start <= nearest + 1e-9; }))
+            continue;
+        for (auto* c : following) {
+            if (edited.count(c->id) || !(c->start <= nearest + 1e-9)) continue;
             const bool touching = std::abs(c->start - q.oldEnd) <= touch;
             const bool runInto = shift > 0 && c->start < q.newEnd - 1e-9;
             if (!(touching || runInto)) continue;
             const double s = q.newEnd - c->start;
             for (const auto& id : linked({c->id})) {
-                if (edited.count(id) || out.count(id)) continue;
+                if (edited.count(id)) continue;
                 const Clip* mp = clip(id);
                 if (!mp) continue;
                 Clip m = *mp;
-                const double oldEnd = m.end();
+                // Pushed by more than one edit: the one that moves it furthest.
+                auto already = out.find(id);
+                if (already != out.end() && already->second.start >= m.start + s - 1e-9) continue;
                 m.start += s;
                 out[id] = m;
-                queue.push_back({m.trackID, oldEnd, m.end()});
+                queue.push_back({m.trackID, mp->end(), m.end()});
             }
         }
     }
@@ -652,6 +661,65 @@ bool Project::fits(const std::map<Uuid, Clip>& changed) const {
         }
     }
     return true;
+}
+
+std::vector<Project::Blocker> Project::trimBlockers(const std::map<Uuid, Clip>& changed) const {
+    std::vector<Blocker> blockers;
+    std::set<Uuid> seen;
+    std::map<Uuid, std::vector<Clip>> groups;
+    std::vector<Uuid> order;
+    for (const auto& c : clips) {
+        auto it = changed.find(c.id);
+        const Clip& x = it != changed.end() ? it->second : c;
+        if (!groups.count(x.trackID)) order.push_back(x.trackID);
+        groups[x.trackID].push_back(x);
+    }
+    for (const auto& track : order) {
+        auto& group = groups[track];
+        std::stable_sort(group.begin(), group.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
+        for (size_t i = 0; i + 1 < group.size(); ++i) {
+            const Clip& a = group[i];
+            const Clip& b = group[i + 1];
+            const bool ca = changed.count(a.id), cb = changed.count(b.id);
+            if (!ca && !cb) continue;
+            if (!(a.end() > b.start + 1e-6)) continue;
+            if (!ca) {
+                if (seen.insert(a.id).second) blockers.push_back({a.id, true});
+            } else if (!cb) {
+                if (seen.insert(b.id).second) blockers.push_back({b.id, false});
+            } else {
+                if (seen.insert(a.id).second) blockers.push_back({a.id, true});
+                if (seen.insert(b.id).second) blockers.push_back({b.id, false});
+            }
+        }
+    }
+    return blockers;
+}
+
+bool Project::usesEqualizer() const {
+    return std::any_of(clips.begin(), clips.end(), [](const Clip& c) { return c.kind == ClipKind::audio && c.eq && c.eq->active(); });
+}
+
+std::map<Uuid, std::vector<EqualizerSpan>> Project::equalizerSpans() const {
+    std::map<Uuid, std::vector<EqualizerSpan>> out;
+    for (const auto& c : clips)
+        if (c.kind == ClipKind::audio && c.eq && c.eq->active()) out[c.trackID].push_back({c.start, c.end(), *c.eq});
+    for (auto& [id, v] : out)
+        std::stable_sort(v.begin(), v.end(), [](const EqualizerSpan& a, const EqualizerSpan& b) { return a.start < b.start; });
+    return out;
+}
+
+double AudioCrossfade::gain(double t) const {
+    double g = 1.0;
+    if (fadeIn && fadeIn->end - fadeIn->start > 1e-6) {
+        const double k = std::min(std::max((t - fadeIn->start) / (fadeIn->end - fadeIn->start), 0.0), 1.0);
+        g = std::min(g, fadeIn->power ? std::sin(k * M_PI / 2) : k);
+    }
+    if (fadeOut && fadeOut->end - fadeOut->start > 1e-6) {
+        const double k = std::min(std::max((fadeOut->end - t) / (fadeOut->end - fadeOut->start), 0.0), 1.0);
+        g = std::min(g, fadeOut->power ? std::sin(k * M_PI / 2) : k);
+    }
+    return g;
 }
 
 // MARK: Transitions
@@ -700,9 +768,14 @@ std::optional<TransitionSpan> Project::transitionSpan(const Clip& a, const Clip&
 }
 
 TransitionPlan Project::transitionPlan(const Clip& c) const {
+    if (c.kind == ClipKind::audio) return TransitionPlan();
+    return transitionPlan(c, previousTouching(c), nextTouching(c));
+}
+
+TransitionPlan Project::transitionPlan(const Clip& c, const Clip* a, const Clip* b) const {
     TransitionPlan plan;
     if (c.kind == ClipKind::audio) return plan;
-    if (const Clip* a = previousTouching(c)) {
+    if (a) {
         auto span = transitionSpan(*a, c);
         if (span && c.transitionIn) {
             const auto kind = c.transitionIn->kind;
@@ -714,7 +787,7 @@ TransitionPlan Project::transitionPlan(const Clip& c) const {
             }
         }
     }
-    if (const Clip* b = nextTouching(c)) {
+    if (b) {
         auto span = transitionSpan(c, *b);
         if (span && b->transitionIn) {
             const auto kind = b->transitionIn->kind;
@@ -723,6 +796,86 @@ TransitionPlan Project::transitionPlan(const Clip& c) const {
         }
     }
     return plan;
+}
+
+void Project::makeRoomForTransitions(const IdSet& ids) {
+    const double frame = 1 / fps;
+    // Latest first, so closing one gap never moves a cut not yet looked at.
+    std::vector<Uuid> order(ids.begin(), ids.end());
+    auto startOf = [&](const Uuid& id) { const Clip* c = clip(id); return c ? c->start : 0.0; };
+    std::stable_sort(order.begin(), order.end(), [&](const Uuid& x, const Uuid& y) { return startOf(x) > startOf(y); });
+    for (const auto& id : order) {
+        const Clip* bp = clip(id);
+        if (!bp || !bp->transitionIn || bp->transitionIn->kind == TransitionKind::dipToBlack || !bp->playsSource() || bp->isRamped()
+            || isLocked(bp->trackID)) continue;
+        const Clip* ap = previousTouching(*bp);
+        if (!ap) continue;
+        const Clip b = *bp, a = *ap;
+        const double want = std::min({b.transitionIn->duration, a.duration, b.duration - frame});
+        const double head = headRoom(b);
+        if (!(want > std::max(head, tailRoom(a)) + 1e-6)) continue;
+        const double need = snapFrame(want - head);
+        if (!(need > 1e-9) || !(b.duration - need >= frame)) continue;
+        const IdSet group = linked({b.id});
+        const double oldEnd = b.end();
+        for (auto& c : clips) {
+            if (!group.count(c.id) || !c.playsSource() || c.isRamped()) continue;
+            c.sourceStart += need * c.speed;
+            c.duration -= need;
+            c.clampFades();
+        }
+        (void)pullLeft(b.trackID, oldEnd, need);
+    }
+}
+
+AudioCrossfade Project::audioCrossfade(const Clip& c) const {
+    AudioCrossfade x;
+    if (c.kind != ClipKind::audio || !c.linkID || c.isRamped() || c.playsBackwards() || !c.playsSource()) return x;
+    const double tol = 0.5 / fps;
+    auto picture = [&](const std::optional<Uuid>& link) -> const Clip* {
+        for (const auto& o : clips) if (link && o.linkID == link && o.kind == ClipKind::video) return &o;
+        return nullptr;
+    };
+    auto sound = [&](const Clip& v) -> const Clip* {
+        for (const auto& o : clips)
+            if (v.linkID && o.linkID == v.linkID && o.kind == ClipKind::audio && o.trackID == c.trackID) return &o;
+        return nullptr;
+    };
+    const Clip* v = picture(c.linkID);
+    if (!v) return x;
+    // Coming in.
+    if (std::abs(v->start - c.start) <= tol) {
+        if (const Clip* a = previousTouching(*v)) {
+            const Clip* aSound = sound(*a);
+            auto span = aSound ? transitionSpan(*a, *v) : std::nullopt;
+            if (aSound && std::abs(aSound->end() - c.start) <= tol && !aSound->isRamped() && span && v->transitionIn) {
+                if (v->transitionIn->kind == TransitionKind::dipToBlack) {
+                    x.fadeIn = AudioCrossfade::Fade{c.start, std::min(span->end, c.end()), false};
+                } else {
+                    const double lead = span->fromHead ? std::min(v->start - span->start, headRoom(c)) : 0;
+                    x.leadIn = std::max(0.0, lead);
+                    x.fadeIn = AudioCrossfade::Fade{c.start - x.leadIn, std::min(span->end, c.end()), true};
+                }
+            }
+        }
+    }
+    // Going out.
+    if (std::abs(v->end() - c.end()) <= tol) {
+        if (const Clip* b = nextTouching(*v)) {
+            const Clip* bSound = sound(*b);
+            auto span = bSound ? transitionSpan(*v, *b) : std::nullopt;
+            if (bSound && std::abs(bSound->start - c.end()) <= tol && !bSound->isRamped() && span && b->transitionIn) {
+                if (b->transitionIn->kind == TransitionKind::dipToBlack) {
+                    x.fadeOut = AudioCrossfade::Fade{std::max(span->start, c.start), c.end(), false};
+                } else {
+                    const double tail = span->fromHead ? 0 : std::min(span->end - v->end(), tailRoom(c));
+                    x.tailOut = std::max(0.0, tail);
+                    x.fadeOut = AudioCrossfade::Fade{std::max(span->start, c.start), c.end() + x.tailOut, true};
+                }
+            }
+        }
+    }
+    return x;
 }
 
 // MARK: Gaps
@@ -810,7 +963,7 @@ void Project::sanitize() {
         c.start = std::max(0.0, c.start);
         c.clampFades();
         const double length = c.duration;
-        if (c.transform && c.transform->zoom) c.transform->zoom->fit(length);
+        if (c.transform) c.transform->fitMoves(length);
     }
     // The caption track goes with the last captioned clip (deleted, or its captions taken off): it could
     // never show anything again. Undo brings both back.

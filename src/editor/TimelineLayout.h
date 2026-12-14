@@ -66,6 +66,8 @@ struct TimelineViewState {
     double viewWidth = 900, viewHeight = 300;
     /// Set until the timeline has reported its real size and the tracks have been centred in it.
     bool needsInitialCentering = true;
+    /// Set when a non-empty project is opened so the timeline fits its entire duration once its real width is known.
+    bool needsInitialFit = false;
 };
 
 /// RangeBarStyle: the scroll bars' thickness and their grips.

@@ -451,8 +451,11 @@ void EditorModel::didChange() {
     std::map<Uuid, bool> audible;
     for (const auto& t : project_.audioTracks) audible[t.id] = project_.isAudible(t);
     host_->setAudible(audible);
+    // A track locked (by its lock, undo or an AI app): its clips are let go of, so nothing on it can be changed from
+    // the inspector either. Clips on locked tracks can't be picked in the first place.
     IdSet valid;
-    for (const auto& id : selection_) if (project_.clip(id)) valid.insert(id);
+    for (const auto& id : selection_)
+        if (const Clip* c = project_.clip(id); c && !project_.isLocked(c->trackID)) valid.insert(id);
     if (valid != selection_) { selection_ = valid; emit selectionChanged(); }
     isDirty_ = true;
     // Adding or removing a video track moves the video/audio gap; keep it where it was on screen.
@@ -466,12 +469,16 @@ void EditorModel::didChange() {
 // MARK: Zoom
 
 void EditorModel::setViewSize(double width, double height) {
-    if (width == view_.viewWidth && height == view_.viewHeight && !view_.needsInitialCentering) return;
+    if (width == view_.viewWidth && height == view_.viewHeight && !view_.needsInitialCentering && !view_.needsInitialFit) return;
     view_.viewWidth = width;
     view_.viewHeight = height;
     if (view_.needsInitialCentering && height > 0) {
         view_.needsInitialCentering = false;
         fitRows();
+    }
+    if (view_.needsInitialFit && width > 80) {
+        view_.needsInitialFit = false;
+        zoomToFit();
     }
     clampView();
 }
@@ -540,6 +547,7 @@ void EditorModel::setView(std::optional<double> pps, std::optional<double> scrol
 }
 
 void EditorModel::setZoom(double newPPS) {
+    view_.needsInitialFit = false;
     const double old = view_.pps;
     const double pps = std::min(TimelineViewState::maxPPS, std::max(minPPS(), newPPS));
     if (std::abs(pps - old) <= 1e-9) return;
@@ -1022,10 +1030,7 @@ void EditorModel::toggleZoom(const Uuid& id) {
         });
         return;
     }
-    QSettings s;
-    const QString raw = s.value(QLatin1String(ZoomMove::modeKey)).toString();
-    const ZoomMove::Mode mode = raw == QStringLiteral("out") ? ZoomMove::Mode::zoomOut
-                              : raw == QStringLiteral("inOut") ? ZoomMove::Mode::inOut : ZoomMove::Mode::zoomIn;
+    const ZoomMove::Mode mode = ZoomMove::newMode;
     mutate([&](Project& p) {
         auto i = p.index(id);
         if (!i) return;
@@ -1035,6 +1040,85 @@ void EditorModel::toggleZoom(const Uuid& id) {
         p.clips[*i].transform = t;
     });
     showZoomed(id);
+}
+
+void EditorModel::toggleZoom(const std::vector<Uuid>& ids) {
+    if (ids.size() <= 1) { if (!ids.empty()) toggleZoom(ids.front()); return; }
+    IdSet set;
+    bool allOn = true;
+    for (const auto& id : ids)
+        if (const Clip* c = project_.clip(id); c && c->isTransformable()) { set.insert(id); allOn = allOn && c->transform && c->transform->zoom; }
+    if (set.empty()) return;
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!set.count(c.id)) continue;
+            if (allOn) {
+                if (c.transform) { c.transform->zoom.reset(); if (c.transform->isIdentity()) c.transform.reset(); }
+            } else if (!c.transform || !c.transform->zoom) {
+                ClipTransform t = c.transform.value_or(ClipTransform());
+                if (t.scale <= 1.01) t.scale = 2;
+                t.zoom = ZoomMove::starter(ZoomMove::newMode, c.duration);
+                c.transform = t;
+            }
+        }
+    });
+}
+
+void EditorModel::toggleAxisMove(TransformAxis axis, const std::vector<Uuid>& ids) {
+    std::vector<Uuid> picked;
+    for (const auto& id : ids) if (const Clip* c = project_.clip(id); c && c->isTransformable()) picked.push_back(id);
+    if (picked.empty()) return;
+    auto has = [axis](const Clip& c) { return c.transform && (axis == TransformAxis::x ? c.transform->xMove.has_value() : c.transform->yMove.has_value()); };
+    bool allOn = true;
+    for (const auto& id : picked) allOn = allOn && has(*project_.clip(id));
+    const IdSet set(picked.begin(), picked.end());
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!set.count(c.id)) continue;
+            if (allOn) {
+                if (c.transform) {
+                    if (axis == TransformAxis::x) c.transform->xMove.reset(); else c.transform->yMove.reset();
+                    if (c.transform->isIdentity()) c.transform.reset();
+                }
+            } else if (!has(c)) {
+                ClipTransform t = c.transform.value_or(ClipTransform());
+                const double cur = axis == TransformAxis::x ? t.x : t.y;
+                const double reach = t.axisReach();
+                // Centered clips get a modest starter offset so turning the keyframe on shows a clear ramp;
+                // already-positioned clips move from 0 to their current offset losslessly.
+                if (std::abs(cur) < 1e-4 && reach > 1e-4) {
+                    const double nudge = t.fills() ? -std::min(0.25, reach * 0.5) : std::min(0.25, reach * 0.5);
+                    if (axis == TransformAxis::x) t.x = nudge; else t.y = nudge;
+                }
+                const AxisMove move = AxisMove::starter(ZoomMove::newMode, 0, c.duration);
+                if (axis == TransformAxis::x) t.xMove = move; else t.yMove = move;
+                c.transform = t;
+            }
+        }
+    });
+    if (!allOn && picked.size() == 1) showAxisTarget(picked.front(), axis);
+}
+
+void EditorModel::showAxisTarget(const Uuid& id, TransformAxis axis) {
+    const Clip* c = project_.clip(id);
+    if (isPlaying_ || !c) return;
+    const std::optional<AxisMove> move = c->transform ? (axis == TransformAxis::x ? c->transform->xMove : c->transform->yMove) : std::nullopt;
+    if (!move) {
+        if (c->transform && c->transform->zoom) showZoomed(id);
+        return;
+    }
+    const double u = playhead_ - c->start;
+    if (u >= 0 && u < c->duration && move->amount(u) > 0.999) return;
+    seek(c->start + move->targetTime(c->duration));
+}
+
+void EditorModel::renameTrack(const Uuid& id, const QString& name) {
+    const Track* t = project_.track(id);
+    if (!t) return;
+    Track renamed = *t;
+    renamed.rename(name);
+    if (renamed.name == t->name) return;
+    mutate([&](Project& p) { p.updateTrack(id, [&](Track& x) { x.rename(name); }); });
 }
 
 void EditorModel::showZoomed(const Uuid& id) {
@@ -1092,6 +1176,7 @@ bool EditorModel::captionsWaiting() const {
 }
 
 void EditorModel::transcriptsChanged() {
+    checkForSpeech();
     if (!project_.captions) return;
     ++transcriptVersion_;
     setNeedsRebuild();
@@ -1100,12 +1185,14 @@ void EditorModel::transcriptsChanged() {
 
 int EditorModel::addCaptions(const std::optional<IdSet>& idsIn) {
     const IdSet picked = idsIn.value_or(selection_);
-    // Everything picked (Ctrl+A), or nothing: everyone talking, not the music.
+    // Everything picked (Ctrl+A), or nothing: everyone talking, not the music. With nobody talking in the cut (a song
+    // or a recording on its own, say), picking everything means what was picked.
     bool everything = picked.empty();
     if (!everything) {
         everything = std::all_of(project_.clips.begin(), project_.clips.end(), [&](const Clip& c) { return picked.count(c.id) > 0; });
     }
-    const IdSet targets = project_.unlocked(everything ? project_.defaultCaptionTargets() : project_.captionTargets(picked));
+    const IdSet talking = project_.defaultCaptionTargets();
+    const IdSet targets = project_.unlocked(everything && !talking.empty() ? talking : project_.captionTargets(picked));
     if (targets.empty()) return 0;
     // No speech model yet: offered (only downloaded when the person says so).
     if (!host_->transcriptsAvailable() && !host_->offerSpeechModel()) return -1;
@@ -1115,16 +1202,69 @@ int EditorModel::addCaptions(const std::optional<IdSet>& idsIn) {
 }
 
 QString EditorModel::captionsMenuTitle() const {
-    return !selection_.empty() && hasCaptions(selection_) ? QStringLiteral("Remove Captions") : QStringLiteral("Add Captions");
+    return !selection_.empty() && allCaptioned(selection_) ? QStringLiteral("Remove Captions") : QStringLiteral("Add Captions");
 }
 
 void EditorModel::captionsFromMenu() {
-    if (!selection_.empty() && hasCaptions(selection_)) return removeCaptions();
-    if (addCaptions() != 0) return;   // (-1: the speech model was offered and declined)
+    if (!selection_.empty() && allCaptioned(selection_)) return removeCaptions();
+    IdSet before;
+    for (const auto& c : project_.clips) if (c.captioned == true) before.insert(c.id);
+    const int added = addCaptions();
+    if (added < 0) return;   // the speech model was offered and declined
+    if (added > 0) {
+        IdSet now;
+        for (const auto& c : project_.clips) if (c.captioned == true && !before.count(c.id)) now.insert(c.id);
+        if (!now.empty()) { speechCheck_ = SpeechCheck{now, project_}; checkForSpeech(); }
+        return;
+    }
+    // Nothing could be captioned: say why, rather than nothing happening.
+    const IdSet sound = project_.captionTargets(selection_);
     host_->alert(QStringLiteral("Nothing to caption"),
                  selection_.empty()
                      ? QStringLiteral("Captions come from what's said in clips of people talking. Add some to the timeline, or pick a clip with sound.")
-                     : QStringLiteral("The picked clips have no sound to caption."),
+                     : sound.empty() ? QStringLiteral("The picked clips have no sound to caption.")
+                     : project_.unlocked(sound).empty() ? QStringLiteral("The picked clips are on locked tracks. Unlock them to add captions.")
+                     : QStringLiteral("The picked clips have nothing said in them to caption."),
+                 {QStringLiteral("OK")});
+}
+
+/// Once the clips just captioned have been heard: if none of them has anything said in it (music, say), their
+/// captions come off again, and why is said, rather than an empty caption track being left. When nothing else has
+/// changed meanwhile it's as if Add Captions never happened (no undo step for it). If a transcript can't be made, or
+/// some speech is found, the captions stay. Run again each time a transcript becomes ready.
+void EditorModel::checkForSpeech() {
+    if (!speechCheck_) return;
+    std::vector<Clip> clips;
+    for (const auto& c : project_.clips) if (speechCheck_->ids.count(c.id)) clips.push_back(c);
+    if (clips.empty()) { speechCheck_.reset(); return; }
+    for (const auto& c : clips) {
+        if (!c.assetID) { speechCheck_.reset(); return; }
+        if (host_->transcriptPending(*c.assetID)) return; // not heard yet: asked again when it is
+        const auto heard = host_->transcript(*c.assetID);
+        if (!heard) { speechCheck_.reset(); return; }
+        const double lo = c.sourceStart, hi = c.sourceStart + c.sourceLength();
+        if (std::any_of(heard->words.begin(), heard->words.end(), [&](const Transcript::Word& w) { return w.end > lo && w.start < hi; })) {
+            speechCheck_.reset();
+            return;
+        }
+    }
+    const SpeechCheck check = *speechCheck_;
+    speechCheck_.reset();
+    if (project_ == check.after) {
+        undo();
+        redoStack_.clear();
+        redoKnown_.clear();
+    } else {
+        mutate([&](Project& p) { p.removeCaptions(check.ids); });
+    }
+    // (Not while the self-test runs, which would wait on it.)
+    if (testLaunch) return;
+    std::optional<QString> name;
+    if (clips.size() == 1 && clips[0].assetID)
+        if (const MediaAsset* a = project_.asset(clips[0].assetID)) name = a->name;
+    host_->alert(QStringLiteral("No speech found"),
+                 (name ? QStringLiteral("Nothing is said in %1").arg(*name) : QStringLiteral("Nothing is said in the picked clips"))
+                     + QStringLiteral(". Captions come from what's said, and this seems to be only music or other sound."),
                  {QStringLiteral("OK")});
 }
 
@@ -1137,6 +1277,12 @@ void EditorModel::removeCaptions(const std::optional<IdSet>& ids) {
 void EditorModel::removeCaptionTrack() {
     captionSelection_.clear();
     mutate([](Project& p) { p.removeCaptionTrack(); });
+}
+
+bool EditorModel::allCaptioned(const IdSet& ids) const {
+    const IdSet targets = project_.captionTargets(ids);
+    return !targets.empty() && !std::any_of(project_.clips.begin(), project_.clips.end(),
+                                            [&](const Clip& c) { return targets.count(c.id) && c.captioned != true; });
 }
 
 bool EditorModel::hasCaptions(const IdSet& ids) const {
@@ -1301,30 +1447,148 @@ void EditorModel::closeAllGaps(const std::optional<std::vector<Uuid>>& tracks) {
 
 // MARK: Copy, paste, grade
 
+/// Selected clips that take a colour grade (video and photos: not sound, titles or solids), on unlocked tracks.
 std::vector<Clip> EditorModel::gradableSelection() const {
     const IdSet ids = project_.unlocked(selection_);
     std::vector<Clip> out;
-    for (const auto& c : project_.clips) if (ids.count(c.id) && c.kind != ClipKind::audio) out.push_back(c);
+    for (const auto& c : project_.clips)
+        if (ids.count(c.id) && (c.kind == ClipKind::video || c.kind == ClipKind::image)) out.push_back(c);
     return out;
 }
 
 bool EditorModel::canCopyGrade() const { return gradableSelection().size() == 1; }
 bool EditorModel::canPasteGrade() const { return copiedGrade_.has_value() && !gradableSelection().empty(); }
 
+/// Copies the selected clip's grade: its Color (look, adjustments, wheels), Hue/Saturation and Levels.
 void EditorModel::copyGrade() {
     const auto g = gradableSelection();
     if (g.empty()) return;
-    copiedGrade_ = g.front().grade;
+    copiedGrade_ = GradeCopy{g.front().grade, g.front().hueSaturation, g.front().levels};
     emit changed();
 }
 
+/// Gives every selected clip the copied grade, replacing theirs, as one undoable edit.
 void EditorModel::pasteGrade() {
     if (!copiedGrade_) return;
     IdSet ids;
     for (const auto& c : gradableSelection()) ids.insert(c.id);
     if (ids.empty()) return;
     const auto copied = *copiedGrade_;
-    mutate([&](Project& p) { for (auto& c : p.clips) if (ids.count(c.id)) c.grade = copied; });
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!ids.count(c.id)) continue;
+            c.grade = copied.color; c.hueSaturation = copied.hueSaturation; c.levels = copied.levels;
+        }
+    });
+}
+
+// MARK: Copy and paste properties
+
+/// The picked clip to copy from: one clip (a video and its own sound count as one).
+std::optional<EditorModel::PropertiesCopy> EditorModel::propertiesSource() const {
+    std::vector<const Clip*> picked;
+    std::set<Uuid> groups;
+    for (const auto& c : project_.clips) if (selection_.count(c.id)) { picked.push_back(&c); groups.insert(c.linkID.value_or(c.id)); }
+    if (groups.size() != 1 || picked.empty()) return std::nullopt;
+    PropertiesCopy out;
+    for (auto* c : picked) if (c->kind != ClipKind::audio) { out.picture = *c; break; }
+    for (auto* c : picked) if (c->kind == ClipKind::audio) { out.sound = *c; break; }
+    if (!out.sound && !out.picture) out.sound = *picked.front();
+    return out;
+}
+
+void EditorModel::copyProperties() {
+    auto s = propertiesSource();
+    if (!s) return;
+    copiedProperties_ = s;
+    emit changed();
+}
+
+void EditorModel::pasteProperties() {
+    if (!copiedProperties_) return;
+    const PropertiesCopy copied = *copiedProperties_;
+    const IdSet ids = project_.unlocked(selection_);
+    if (ids.empty()) return;
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!ids.count(c.id)) continue;
+            if (c.kind == ClipKind::audio) {
+                if (!copied.sound) continue;
+                const Clip& s = *copied.sound;
+                c.gainDB = s.gainDB;
+                c.fadeIn = std::min(s.fadeIn, c.duration); c.fadeOut = std::min(s.fadeOut, c.duration);
+                c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve;
+                c.voiceIsolation = s.voiceIsolation;
+                c.eq = s.eq;
+            } else if (copied.picture) {
+                const Clip& s = *copied.picture;
+                c.fadeIn = std::min(s.fadeIn, c.duration); c.fadeOut = std::min(s.fadeOut, c.duration);
+                c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve;
+                if (c.isTransformable() && s.isTransformable()) {
+                    c.transform = s.transform; c.mask = s.mask; c.grain = s.grain; c.blend = s.blend;
+                }
+                const bool footage = c.kind == ClipKind::video || c.kind == ClipKind::image;
+                if (footage && (s.kind == ClipKind::video || s.kind == ClipKind::image)) {
+                    c.grade = s.grade; c.hueSaturation = s.hueSaturation; c.levels = s.levels; c.greenScreen = s.greenScreen;
+                }
+            }
+        }
+    });
+}
+
+bool EditorModel::canResetProperties() const {
+    for (const auto& c : project_.clips) {
+        if (!selection_.count(c.id)) continue;
+        VoiceIsolation same; if (c.voiceIsolation) same.on = c.voiceIsolation->on;
+        if ((c.transform && !c.transform->isIdentity()) || c.fadeIn > 0 || c.fadeOut > 0 || c.gainDB != 0
+            || (c.grade && !c.grade->isNeutral()) || (c.hueSaturation && !c.hueSaturation->isNeutral())
+            || (c.levels && !c.levels->isNeutral()) || (c.mask && !(*c.mask == ClipMask()))
+            || (c.greenScreen && !(*c.greenScreen == ChromaKey())) || (c.grain && !(*c.grain == FilmGrain()))
+            || (c.blend && !(*c.blend == ClipBlend())) || (c.voiceIsolation && !(*c.voiceIsolation == same))
+            || (c.eq && !c.eq->same(Equalizer())))
+            return true;
+    }
+    return false;
+}
+
+bool EditorModel::canRemoveEffects() const {
+    for (const auto& c : project_.clips)
+        if (selection_.count(c.id) && (c.grade || c.hueSaturation || c.levels || c.mask || c.greenScreen || c.grain || c.blend
+                                       || c.dropShadow || c.voiceIsolation || c.eq))
+            return true;
+    return false;
+}
+
+void EditorModel::resetProperties() {
+    const IdSet ids = project_.unlocked(selection_);
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!ids.count(c.id)) continue;
+            c.transform.reset();
+            c.fadeIn = 0; c.fadeOut = 0;
+            c.gainDB = 0;
+            if (c.grade) c.grade = ColorGrade();
+            if (c.hueSaturation) c.hueSaturation = HueSaturation();
+            if (c.levels) c.levels = LevelsAdjust();
+            if (c.mask) c.mask = ClipMask();
+            if (c.greenScreen) c.greenScreen = ChromaKey();
+            if (c.grain) c.grain = FilmGrain();
+            if (c.blend) c.blend = ClipBlend();
+            if (c.voiceIsolation) c.voiceIsolation = VoiceIsolation();
+            if (c.eq) c.eq = Equalizer();
+        }
+    });
+}
+
+void EditorModel::removeEffects() {
+    const IdSet ids = project_.unlocked(selection_);
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!ids.count(c.id)) continue;
+            c.grade.reset(); c.hueSaturation.reset(); c.levels.reset(); c.mask.reset(); c.greenScreen.reset();
+            c.grain.reset(); c.blend.reset(); c.dropShadow.reset(); c.voiceIsolation.reset(); c.eq.reset();
+        }
+    });
 }
 
 std::vector<Clip> EditorModel::selectedForCopy() const {
@@ -1495,7 +1759,26 @@ void EditorModel::duck(const Uuid& track, const std::optional<Uuid>& voice, std:
 }
 
 void EditorModel::setTransition(const Uuid& into, const std::optional<Transition>& t) {
-    mutate([&](Project& p) { if (auto i = p.index(into)) p.clips[*i].transitionIn = t; });
+    mutate([&](Project& p) {
+        if (auto i = p.index(into)) p.clips[*i].transitionIn = t;
+        p.makeRoomForTransitions({into});
+    });
+}
+
+void EditorModel::setTransitions(const IdSet& intoIn, const std::function<void(std::optional<Transition>&)>& change) {
+    const IdSet ids = project_.unlocked(intoIn);
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) if (ids.count(c.id)) change(c.transitionIn);
+        p.makeRoomForTransitions(ids);
+    });
+}
+
+void EditorModel::makeRoomForTransitions(const IdSet& intoIn) {
+    const IdSet ids = project_.unlocked(intoIn);
+    Project p = project_;
+    p.makeRoomForTransitions(ids);
+    if (p == project_) return;
+    mutate([&](Project& q) { q.makeRoomForTransitions(ids); });
 }
 
 std::optional<Clip> EditorModel::dissolveTarget() const {
@@ -1739,7 +2022,14 @@ void EditorModel::load(const Project& p, const QString& path, bool offerLocate) 
     project_ = p;
     fileUrl_ = path;
     isDirty_ = false;
-    setView(std::nullopt, 0.0);
+    if (p.duration() > 0) {
+        // Fit the entire timeline and its contents on open (and re-fit once the window reports its real width).
+        view_.needsInitialFit = true;
+        zoomToFit();
+    } else {
+        view_.needsInitialFit = false;
+        setView(80.0, 0.0);
+    }
     fitRows();
     setNeedsRebuild();
     emit selectionChanged();

@@ -205,7 +205,19 @@ public:
     void rippleTrim(bool head);
     bool canRippleTrim() const;
     void toggleZoom(const Uuid& id);
+    /// Scale's diamond with several clips picked: a zoom on for all of them (each fitted to its own length), or off
+    /// for all when they all have one, as one step.
+    void toggleZoom(const std::vector<Uuid>& ids);
+    enum class TransformAxis { x, y };
+    /// X or Y's diamond: turns an animated move on for one or several clips (each fitted to its own length),
+    /// or off when they all have one, as one undo step.
+    void toggleAxisMove(TransformAxis axis, const std::vector<Uuid>& ids);
+    void showAxisTarget(const Uuid& id, TransformAxis axis);
     void showZoomed(const Uuid& id);
+    /// The track whose name is being typed in its header (the headers' column is wide meanwhile).
+    std::optional<Uuid> namingTrack;
+    void setNamingTrack(std::optional<Uuid> id) { if (id != namingTrack) { namingTrack = id; emit changed(); } }
+    void renameTrack(const Uuid& id, const QString& name);
     /// Set while a speed or zoom dot is dragged in the inspector: the playhead, which follows the dot, shows
     /// its time on the timeline as when it's dragged itself.
     bool showPlayheadTime() const { return showPlayheadTime_; }
@@ -223,6 +235,8 @@ public:
     void removeCaptions(const std::optional<IdSet>& ids = std::nullopt);
     void removeCaptionTrack();
     bool hasCaptions(const IdSet& ids) const;
+    /// Every picked clip with sound has captions.
+    bool allCaptioned(const IdSet& ids) const;
     void selectCaptions(const std::set<QString>& ids);
     void releaseCaptions();
     void focusCaptions();
@@ -268,10 +282,37 @@ public:
     bool canPasteGrade() const;
     void copyGrade();
     void pasteGrade();
+    /// A clip's grade: its Grade, Hue/Saturation and Levels together (what the colour wheel on a timeline clip means).
+    struct GradeCopy {
+        std::optional<ColorGrade> color;
+        std::optional<HueSaturation> hueSaturation;
+        std::optional<LevelsAdjust> levels;
+        bool isEmpty() const { return !color && !hueSaturation && !levels; }
+    };
+    // Copy and paste properties (Edit › Copy Properties ⌥⌘C / Paste Properties ⌥⌘V)
+    struct PropertiesCopy { std::optional<Clip> picture, sound; };
+    const std::optional<PropertiesCopy>& copiedProperties() const { return copiedProperties_; }
+    bool canCopyProperties() const { return propertiesSource().has_value(); }
+    bool canPasteProperties() const { return copiedProperties_ && !project_.unlocked(selection_).empty(); }
+    void copyProperties();
+    /// Everything about how a clip looks and sounds onto every picked clip it fits, as one undo step.
+    void pasteProperties();
+    bool canResetProperties() const;
+    bool canRemoveEffects() const;
+    /// Every picked clip back to how a new one starts, keeping the effects it has (at their starting values).
+    void resetProperties();
+    void removeEffects();
+    /// A section's values copied from a clip (its ⋯ menu), by the section's name: the whole clip is kept, and
+    /// pasting takes from it only what that section shows.
+    std::map<QString, Clip> sectionCopies;
     void evenOutLevels();
     std::map<Uuid, double> levelGains(const std::vector<Clip>& clips, bool matchOutput = false) const;
     void duck(const Uuid& track, const std::optional<Uuid>& voice, std::optional<double> amount = std::nullopt);
     void setTransition(const Uuid& into, const std::optional<Transition>& t);
+    /// A change to the transition into each of several clips (unlocked ones), as one step.
+    void setTransitions(const IdSet& into, const std::function<void(std::optional<Transition>&)>& change);
+    /// After a transition's length is dragged: room made for it where there isn't enough footage.
+    void makeRoomForTransitions(const IdSet& into);
     void addTransitionAtPlayhead();
 
     // What the Clip menu can do with what's picked
@@ -387,6 +428,11 @@ private:
     std::optional<Clip> dissolveTarget() const;
     std::vector<Clip> selectedForCopy() const;
     std::vector<Clip> gradableSelection() const;
+    std::optional<PropertiesCopy> propertiesSource() const;
+    /// Clips just captioned, checked for speech once they've been heard (EditorModel.checkForSpeech).
+    struct SpeechCheck { IdSet ids; Project after; };
+    std::optional<SpeechCheck> speechCheck_;
+    void checkForSpeech();
     void setLastSession(const std::optional<QString>& v);
     std::optional<QString> lastSession() const;
     std::optional<QString> recoveryFor() const;
@@ -426,8 +472,9 @@ private:
     std::optional<Project> lastRecovered_;
     QString slot_;
     quint64 serial_ = 0;
-    /// A grade copied from a clip; the inner nullopt means the clip had no grade, so pasting clears grades.
-    std::optional<std::optional<ColorGrade>> copiedGrade_;
+    /// A grade copied from a clip. What the clip hadn't got is taken off where it's pasted, so they match.
+    std::optional<GradeCopy> copiedGrade_;
+    std::optional<PropertiesCopy> copiedProperties_;
     std::set<Uuid> importingFolders_;
     int transcriptVersion_ = 0;
     mutable std::optional<std::pair<QByteArray, std::vector<CaptionBlock>>> captionCache_;

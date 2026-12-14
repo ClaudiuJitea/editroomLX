@@ -25,6 +25,13 @@ RAW(FadeCurve, {FadeCurve::linear, "linear"}, {FadeCurve::easeIn, "easeIn"}, {Fa
 RAW(TransitionKind, {TransitionKind::dissolve, "dissolve"}, {TransitionKind::dipToBlack, "dipToBlack"},
     {TransitionKind::wipe, "wipe"})
 RAW(ZoomMove::Mode, {ZoomMove::Mode::zoomIn, "in"}, {ZoomMove::Mode::inOut, "inOut"}, {ZoomMove::Mode::zoomOut, "out"})
+RAW(CaptionAlign, {CaptionAlign::left, "left"}, {CaptionAlign::center, "center"}, {CaptionAlign::right, "right"})
+RAW(BlendMode, {BlendMode::normal, "normal"}, {BlendMode::darken, "darken"}, {BlendMode::multiply, "multiply"},
+    {BlendMode::colorBurn, "colorBurn"}, {BlendMode::linearBurn, "linearBurn"}, {BlendMode::lighten, "lighten"},
+    {BlendMode::screen, "screen"}, {BlendMode::colorDodge, "colorDodge"}, {BlendMode::add, "add"},
+    {BlendMode::overlay, "overlay"}, {BlendMode::softLight, "softLight"}, {BlendMode::hardLight, "hardLight"},
+    {BlendMode::difference, "difference"}, {BlendMode::exclusion, "exclusion"}, {BlendMode::hue, "hue"},
+    {BlendMode::saturation, "saturation"}, {BlendMode::color, "color"}, {BlendMode::luminosity, "luminosity"})
 RAW(Marker::Tint, {Marker::Tint::white, "white"}, {Marker::Tint::yellow, "yellow"}, {Marker::Tint::green, "green"},
     {Marker::Tint::blue, "blue"}, {Marker::Tint::purple, "purple"}, {Marker::Tint::red, "red"})
 #undef RAW
@@ -160,7 +167,7 @@ QJsonObject enc(const Track& t) {
     Writer w(t.extra);
     w.set("id", t.id); w.set("kind", rawValue(t.kind)); w.set("hidden", t.hidden); w.set("muted", t.muted);
     w.set("gainDB", t.gainDB); w.set("solo", t.solo); w.set("locked", t.locked);
-    w.opt("duckUnder", t.duckUnder); w.set("duckDB", t.duckDB);
+    w.opt("duckUnder", t.duckUnder); w.set("duckDB", t.duckDB); w.opt("name", t.name);
     return w.done();
 }
 Track decTrack(const QJsonValue& v, const QString& path) {
@@ -175,23 +182,64 @@ Track decTrack(const QJsonValue& v, const QString& path) {
     t.locked = r.boolean("locked", false);
     t.duckUnder = r.optUuid("duckUnder");
     t.duckDB = r.num("duckDB", -12);
+    t.name = r.optStr("name");
     t.extra = r.extras();
     return t;
+}
+
+QJsonObject enc(const TextOutline& o) {
+    Writer w(o.extra);
+    w.set("on", o.on); w.set("color", enc(o.color)); w.set("width", o.width);
+    return w.done();
+}
+TextOutline decOutline(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    TextOutline o;
+    o.on = r.boolean("on", true);
+    if (r.has("color")) o.color = decRGBA(r.get("color"), r.at("color"));
+    o.width = r.num("width", 6);
+    o.extra = r.extras();
+    return o;
+}
+
+QJsonObject enc(const TextShadow& s) {
+    Writer w(s.extra);
+    w.set("on", s.on); w.set("color", enc(s.color)); w.set("opacity", s.opacity); w.set("blur", s.blur);
+    w.set("distance", s.distance); w.opt("angle", s.angle);
+    return w.done();
+}
+TextShadow decShadow(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    TextShadow s;
+    s.on = r.boolean("on", true);
+    if (r.has("color")) s.color = decRGBA(r.get("color"), r.at("color"));
+    s.opacity = r.num("opacity", 0.6); s.blur = r.num("blur", 14); s.distance = r.num("distance", 5);
+    s.angle = r.optNum("angle");
+    s.extra = r.extras();
+    return s;
 }
 
 QJsonObject enc(const TextStyle& s) {
     Writer w(s.extra);
     w.set("string", s.string); w.set("fontName", s.fontName); w.set("bold", s.bold); w.set("size", s.size);
     w.set("color", enc(s.color)); w.set("x", s.x); w.set("y", s.y);
+    if (s.outline) w.set("outline", enc(*s.outline)); else w.opt<double>("outline", std::nullopt);
+    if (s.shadow) w.set("shadow", enc(*s.shadow)); else w.opt<double>("shadow", std::nullopt);
+    w.opt("tracking", s.tracking);
     return w.done();
 }
 TextStyle decTextStyle(const QJsonValue& v, const QString& path) {
     Reader r(v, path);
     TextStyle s;
+    // fontName defaults to "" when a file lacks it (the Mac's synthesized decoder needs it; "Helvetica" is only
+    // what new titles start in).
     s.string = r.str("string", s.string); s.fontName = r.str("fontName"); s.bold = r.boolean("bold", true);
     s.size = r.num("size", 110);
     if (r.has("color")) s.color = decRGBA(r.get("color"), r.at("color"));
     s.x = r.num("x", 0.5); s.y = r.num("y", 0.5);
+    if (r.has("outline")) s.outline = decOutline(r.get("outline"), r.at("outline"));
+    if (r.has("shadow")) s.shadow = decShadow(r.get("shadow"), r.at("shadow"));
+    s.tracking = r.optNum("tracking");
     s.extra = r.extras();
     return s;
 }
@@ -209,7 +257,7 @@ QJsonObject enc(const ColorGrade& g) {
     w.set("contrast", g.contrast); w.set("saturation", g.saturation); w.set("temperature", g.temperature);
     w.set("tint", g.tint); w.set("shadows", enc(g.shadows)); w.set("midtones", enc(g.midtones));
     w.set("highlights", enc(g.highlights)); w.set("shadowsLevel", g.shadowsLevel); w.set("midtonesLevel", g.midtonesLevel);
-    w.set("highlightsLevel", g.highlightsLevel); w.set("off", g.off);
+    w.set("highlightsLevel", g.highlightsLevel); w.set("off", g.off); w.opt("lookIsLog", g.lookIsLog);
     return w.done();
 }
 ColorGrade decGrade(const QJsonValue& v, const QString& path) {
@@ -224,13 +272,14 @@ ColorGrade decGrade(const QJsonValue& v, const QString& path) {
     // Read field by field, each left at its default when a project doesn't have it (saved before it existed).
     g.shadowsLevel = r.num("shadowsLevel", 0); g.midtonesLevel = r.num("midtonesLevel", 0);
     g.highlightsLevel = r.num("highlightsLevel", 0); g.off = r.boolean("off", false);
+    g.lookIsLog = r.optBool("lookIsLog");
     g.extra = r.extras();
     return g;
 }
 
 QJsonObject enc(const ZoomMove& z) {
     Writer w(z.extra);
-    w.set("mode", rawValue(z.mode)); w.set("p1", z.p1); w.set("p2", z.p2); w.set("p3", z.p3); w.set("p4", z.p4);
+    w.set("mode", rawValue(z.mode)); w.opt("from", z.from); w.set("p1", z.p1); w.set("p2", z.p2); w.set("p3", z.p3); w.set("p4", z.p4);
     w.set("smooth", z.smooth);
     return w.done();
 }
@@ -238,16 +287,36 @@ ZoomMove decZoom(const QJsonValue& v, const QString& path) {
     Reader r(v, path);
     ZoomMove z;
     z.mode = r.enumeration("mode", ZoomMove::Mode::zoomIn);
+    z.from = r.optNum("from");
     z.p1 = r.num("p1", 0); z.p2 = r.num("p2", 0); z.p3 = r.num("p3", 0); z.p4 = r.num("p4", 0);
     z.smooth = r.boolean("smooth", true);
     z.extra = r.extras();
     return z;
 }
 
+QJsonObject enc(const AxisMove& a) {
+    Writer w(a.extra);
+    w.set("mode", rawValue(a.mode)); w.set("from", a.from); w.set("p1", a.p1); w.set("p2", a.p2); w.set("p3", a.p3);
+    w.set("p4", a.p4); w.set("smooth", a.smooth);
+    return w.done();
+}
+AxisMove decAxis(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    AxisMove a;
+    a.mode = r.enumeration("mode", ZoomMove::Mode::zoomIn);
+    a.from = r.num("from", 0);
+    a.p1 = r.num("p1", 0); a.p2 = r.num("p2", 0); a.p3 = r.num("p3", 0); a.p4 = r.num("p4", 0);
+    a.smooth = r.boolean("smooth", true);
+    a.extra = r.extras();
+    return a;
+}
+
 QJsonObject enc(const ClipTransform& t) {
     Writer w(t.extra);
     w.set("scale", t.scale); w.set("x", t.x); w.set("y", t.y);
     if (t.zoom) w.set("zoom", enc(*t.zoom)); else w.opt<double>("zoom", std::nullopt);
+    if (t.xMove) w.set("xMove", enc(*t.xMove)); else w.opt<double>("xMove", std::nullopt);
+    if (t.yMove) w.set("yMove", enc(*t.yMove)); else w.opt<double>("yMove", std::nullopt);
     return w.done();
 }
 ClipTransform decTransform(const QJsonValue& v, const QString& path) {
@@ -255,6 +324,8 @@ ClipTransform decTransform(const QJsonValue& v, const QString& path) {
     ClipTransform t;
     t.scale = r.num("scale", 1); t.x = r.num("x", 0); t.y = r.num("y", 0);
     if (r.has("zoom")) t.zoom = decZoom(r.get("zoom"), r.at("zoom"));
+    if (r.has("xMove")) t.xMove = decAxis(r.get("xMove"), r.at("xMove"));
+    if (r.has("yMove")) t.yMove = decAxis(r.get("yMove"), r.at("yMove"));
     t.extra = r.extras();
     return t;
 }
@@ -301,6 +372,154 @@ SpeedRamp decRamp(const QJsonValue& v, const QString& path) {
     return s;
 }
 
+QJsonObject enc(const ClipMask& m) {
+    Writer w(m.extra);
+    w.set("on", m.on); w.set("x", m.x); w.set("y", m.y); w.set("width", m.width); w.set("height", m.height);
+    w.set("rotation", m.rotation); w.set("feather", m.feather); w.set("corners", m.corners);
+    w.set("keepOutside", m.keepOutside); w.opt("shadow", m.shadow);
+    return w.done();
+}
+ClipMask decMask(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    ClipMask m;
+    m.on = r.boolean("on", true); m.x = r.num("x", 0.5); m.y = r.num("y", 0.5); m.width = r.num("width", 0.6);
+    m.height = r.num("height", 0.6); m.rotation = r.num("rotation", 0); m.feather = r.num("feather", 0);
+    m.corners = r.num("corners", 0); m.keepOutside = r.boolean("keepOutside", false); m.shadow = r.optNum("shadow");
+    m.extra = r.extras();
+    return m;
+}
+
+QJsonObject enc(const ChromaKey& k) {
+    Writer w(k.extra);
+    w.set("on", k.on); w.set("blue", k.blue); w.set("threshold", k.threshold); w.set("feather", k.feather);
+    return w.done();
+}
+ChromaKey decKey(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    ChromaKey k;
+    k.on = r.boolean("on", true); k.blue = r.boolean("blue", false); k.threshold = r.num("threshold", 40);
+    k.feather = r.num("feather", 10);
+    k.extra = r.extras();
+    return k;
+}
+
+QJsonObject enc(const HueSaturation::Shift& s) {
+    Writer w(s.extra);
+    w.set("hue", s.hue); w.set("saturation", s.saturation); w.set("lightness", s.lightness);
+    return w.done();
+}
+QJsonObject enc(const HueSaturation& h) {
+    Writer w(h.extra);
+    w.set("on", h.on);
+    // `[Range: Shift]` with a String-backed CodingKeyRepresentable key: Swift writes a keyed object.
+    QJsonObject shifts;
+    for (const auto& [range, shift] : h.shifts) shifts.insert(HueSaturation::key(range), enc(shift));
+    w.set("shifts", shifts);
+    return w.done();
+}
+HueSaturation decHueSat(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    HueSaturation h;
+    h.on = r.boolean("on", true);
+    if (r.has("shifts")) {
+        const QJsonValue raw = r.get("shifts");
+        auto one = [&](const QString& key, const QJsonValue& val) {
+            auto range = HueSaturation::range(key);
+            if (!range) r.fail(QStringLiteral("unknown value \"%1\"").arg(key), QStringLiteral("shifts"));
+            Reader sr(val, r.at("shifts") + u'.' + key);
+            HueSaturation::Shift s;
+            s.hue = sr.num("hue", 0); s.saturation = sr.num("saturation", 0); s.lightness = sr.num("lightness", 0);
+            s.extra = sr.extras();
+            h.shifts[*range] = s;
+        };
+        if (raw.isObject()) {
+            const QJsonObject o = raw.toObject();
+            for (auto it = o.begin(); it != o.end(); ++it) one(it.key(), it.value());
+        } else if (raw.isArray()) {
+            // The flat [key, value…] form, in case a writer used it.
+            const QJsonArray a = raw.toArray();
+            for (qsizetype i = 0; i + 1 < a.size(); i += 2) one(a[i].toString(), a[i + 1]);
+        } else {
+            r.fail(QStringLiteral("expected an object"), QStringLiteral("shifts"));
+        }
+    }
+    h.extra = r.extras();
+    return h;
+}
+
+QJsonObject enc(const LevelsAdjust& l) {
+    Writer w(l.extra);
+    w.set("on", l.on); w.set("black", l.black); w.set("white", l.white); w.opt("midtones", l.midtones);
+    return w.done();
+}
+LevelsAdjust decLevels(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    LevelsAdjust l;
+    l.on = r.boolean("on", true); l.black = r.num("black", 0); l.white = r.num("white", 255); l.midtones = r.optNum("midtones");
+    l.extra = r.extras();
+    return l;
+}
+
+QJsonObject enc(const FilmGrain& g) {
+    Writer w(g.extra);
+    w.set("on", g.on); w.set("amount", g.amount); w.set("size", g.size); w.set("roughness", g.roughness);
+    w.opt("chroma", g.chroma);
+    return w.done();
+}
+FilmGrain decGrain(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    FilmGrain g;
+    g.on = r.boolean("on", true); g.amount = r.num("amount", 45); g.size = r.num("size", 30);
+    g.roughness = r.num("roughness", 10); g.chroma = r.optNum("chroma");
+    g.extra = r.extras();
+    return g;
+}
+
+QJsonObject enc(const ClipBlend& b) {
+    Writer w(b.extra);
+    w.set("on", b.on); w.set("mode", rawValue(b.mode)); w.set("opacity", b.opacity);
+    return w.done();
+}
+ClipBlend decBlend(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    ClipBlend b;
+    b.on = r.boolean("on", true); b.mode = r.enumeration("mode", BlendMode::screen); b.opacity = r.num("opacity", 100);
+    b.extra = r.extras();
+    return b;
+}
+
+QJsonObject enc(const VoiceIsolation& vi) {
+    Writer w(vi.extra);
+    w.set("on", vi.on); w.set("amount", vi.amount);
+    return w.done();
+}
+VoiceIsolation decVoice(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    VoiceIsolation vi;
+    vi.on = r.boolean("on", true); vi.amount = r.num("amount", 100);
+    vi.extra = r.extras();
+    return vi;
+}
+
+QJsonObject enc(const Equalizer& e) {
+    Writer w(e.extra);
+    w.set("on", e.on); w.set("cutRumble", e.cutRumble); w.set("bass", e.bass); w.set("mid", e.mid); w.set("treble", e.treble);
+    return w.done();
+}
+Equalizer decEq(const QJsonValue& v, const QString& path) {
+    Reader r(v, path);
+    Equalizer e;
+    auto db = [&](const char* k) { return std::min(std::max(r.num(k, 0), Equalizer::dbMin), Equalizer::dbMax); };
+    e.on = r.boolean("on", true); e.cutRumble = r.boolean("cutRumble", false);
+    e.bass = db("bass"); e.mid = db("mid"); e.treble = db("treble");
+    e.extra = r.extras();
+    return e;
+}
+
+template <class T> void optObj(Writer& w, const char* k, const std::optional<T>& v) {
+    if (v) w.set(k, enc(*v)); else w.opt<double>(k, std::nullopt);
+}
+
 QJsonObject enc(const Clip& c) {
     Writer w(c.extra);
     w.set("id", c.id); w.set("trackID", c.trackID); w.set("kind", rawValue(c.kind)); w.opt("assetID", c.assetID);
@@ -317,6 +536,9 @@ QJsonObject enc(const Clip& c) {
     w.opt("reversed", c.reversed);
     if (c.ramp) w.set("ramp", enc(*c.ramp)); else w.opt<double>("ramp", std::nullopt);
     w.opt("captioned", c.captioned);
+    optObj(w, "mask", c.mask); optObj(w, "greenScreen", c.greenScreen); optObj(w, "dropShadow", c.dropShadow);
+    optObj(w, "hueSaturation", c.hueSaturation); optObj(w, "levels", c.levels); optObj(w, "grain", c.grain);
+    optObj(w, "blend", c.blend); optObj(w, "voiceIsolation", c.voiceIsolation); optObj(w, "eq", c.eq);
     return w.done();
 }
 Clip decClip(const QJsonValue& v, const QString& path) {
@@ -338,6 +560,15 @@ Clip decClip(const QJsonValue& v, const QString& path) {
     c.reversed = r.optBool("reversed");
     if (r.has("ramp")) c.ramp = decRamp(r.get("ramp"), r.at("ramp"));
     c.captioned = r.optBool("captioned");
+    if (r.has("mask")) c.mask = decMask(r.get("mask"), r.at("mask"));
+    if (r.has("greenScreen")) c.greenScreen = decKey(r.get("greenScreen"), r.at("greenScreen"));
+    if (r.has("dropShadow")) c.dropShadow = decShadow(r.get("dropShadow"), r.at("dropShadow"));
+    if (r.has("hueSaturation")) c.hueSaturation = decHueSat(r.get("hueSaturation"), r.at("hueSaturation"));
+    if (r.has("levels")) c.levels = decLevels(r.get("levels"), r.at("levels"));
+    if (r.has("grain")) c.grain = decGrain(r.get("grain"), r.at("grain"));
+    if (r.has("blend")) c.blend = decBlend(r.get("blend"), r.at("blend"));
+    if (r.has("voiceIsolation")) c.voiceIsolation = decVoice(r.get("voiceIsolation"), r.at("voiceIsolation"));
+    if (r.has("eq")) c.eq = decEq(r.get("eq"), r.at("eq"));
     c.extra = r.extras();
     return c;
 }
@@ -391,6 +622,10 @@ QJsonObject enc(const CaptionStyle& s) {
     Writer w(s.extra);
     w.set("size", s.size); w.set("y", s.y); w.set("highlight", s.highlight); w.set("textColor", enc(s.textColor));
     w.set("highlightColor", enc(s.highlightColor)); w.set("outline", s.outline); w.set("outlineColor", enc(s.outlineColor));
+    w.opt("fontName", s.fontName); w.opt("bold", s.bold); w.opt("tracking", s.tracking);
+    if (s.shadow) w.set("shadow", enc(*s.shadow)); else w.opt<double>("shadow", std::nullopt);
+    if (s.align) w.set("align", rawValue(*s.align)); else w.opt<double>("align", std::nullopt);
+    w.opt("x", s.x); w.opt("reveal", s.reveal);
     return w.done();
 }
 CaptionStyle decCaptionStyle(const QJsonValue& v, const QString& path) {
@@ -402,6 +637,9 @@ CaptionStyle decCaptionStyle(const QJsonValue& v, const QString& path) {
     if (r.has("highlightColor")) s.highlightColor = decRGBA(r.get("highlightColor"), r.at("highlightColor"));
     s.outline = r.boolean("outline", d.outline);
     if (r.has("outlineColor")) s.outlineColor = decRGBA(r.get("outlineColor"), r.at("outlineColor"));
+    s.fontName = r.optStr("fontName"); s.bold = r.optBool("bold"); s.tracking = r.optNum("tracking");
+    if (r.has("shadow")) s.shadow = decShadow(r.get("shadow"), r.at("shadow"));
+    s.align = r.optEnum<CaptionAlign>("align"); s.x = r.optNum("x"); s.reveal = r.optBool("reveal");
     s.extra = r.extras();
     return s;
 }

@@ -3,6 +3,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QStringList>
+#include <QStringDecoder>
 #include <QRegularExpression>
 #include <cmath>
 #include <map>
@@ -16,13 +17,16 @@ bool ColorGrade::sameGrade(const ColorGrade& o) const {
            shadows.x == o.shadows.x && shadows.y == o.shadows.y && midtones.x == o.midtones.x &&
            midtones.y == o.midtones.y && highlights.x == o.highlights.x && highlights.y == o.highlights.y &&
            shadowsLevel == o.shadowsLevel && midtonesLevel == o.midtonesLevel && highlightsLevel == o.highlightsLevel &&
-           off == o.off;
+           off == o.off && lookIsLog == o.lookIsLog;
 }
+
+bool ColorGrade::hasCubeLook() const { return look && !BuiltInLook::named(*look); }
 
 bool ColorGrade::isNeutral() const {
     ColorGrade g = *this;
     if (!g.look) g.lookIntensity = ColorGrade().lookIntensity;
     g.off = false;
+    g.lookIsLog.reset();
     return g.sameGrade(ColorGrade());
 }
 
@@ -205,7 +209,12 @@ std::optional<GradeRecipe> BuiltInLook::named(const QString& name) {
 std::shared_ptr<CubeLUT> CubeLUT::load(const QString& path) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return nullptr;
-    return parse(QString::fromUtf8(f.readAll()));
+    // UTF-8, or failing that Latin-1 (an older LUT with a © in a comment, say), which reads any bytes.
+    const QByteArray data = f.readAll();
+    QStringDecoder utf8(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
+    QString text = utf8.decode(data);
+    if (utf8.hasError()) text = QString::fromLatin1(data);
+    return parse(text);
 }
 
 std::shared_ptr<CubeLUT> CubeLUT::parse(const QString& text) {
@@ -213,9 +222,13 @@ std::shared_ptr<CubeLUT> CubeLUT::parse(const QString& text) {
     std::vector<float> values;
     // Swift splits on any newline character and drops empty lines.
     for (const QString& raw : text.split(QRegularExpression(QStringLiteral("[\\n\\r\\x0B\\x0C\\x{85}\\x{2028}\\x{2029}]")), Qt::SkipEmptyParts)) {
-        const QString line = raw.trimmed();
-        if (line.isEmpty() || line.startsWith(u'#')) continue;
-        const QStringList parts = line.split(u' ', Qt::SkipEmptyParts);
+        // The .cube format as Resolve and Adobe write it: any spaces or tabs between words, `#` comments and blank
+        // lines anywhere (issue #23), keywords such as TITLE and DOMAIN_MIN passed over.
+        QString line = raw;
+        if (const qsizetype hash = line.indexOf(u'#'); hash >= 0) line.truncate(hash);
+        static const QRegularExpression space(QStringLiteral("\\s+"));
+        const QStringList parts = line.split(space, Qt::SkipEmptyParts);
+        if (parts.isEmpty()) continue;
         if (parts[0] == QStringLiteral("LUT_3D_SIZE") && parts.size() > 1) {
             bool ok = false;
             size = parts[1].toInt(&ok);
@@ -284,9 +297,13 @@ std::shared_ptr<CubeLUT> GradeBaker::cubeFile(const QString& path) {
     return lut;
 }
 
-std::shared_ptr<const std::vector<float>> GradeBaker::cube(const std::optional<ColorGrade>& gradeIn) {
-    if (!gradeIn || gradeIn->isNeutral() || gradeIn->off) return nullptr;
+std::shared_ptr<const std::vector<float>> GradeBaker::cube(const std::optional<ColorGrade>& gradeIn, bool log) {
+    if (!gradeIn) return nullptr;
     ColorGrade grade = *gradeIn;
+    if (log) { grade.exposure = 0; grade.temperature = 0; }
+    // Which image the look gets is settled before this cube.
+    grade.lookIsLog.reset();
+    if (grade.isNeutral() || grade.off) return nullptr;
     grade.extra = {};
     {
         std::lock_guard lock(bakerLock);

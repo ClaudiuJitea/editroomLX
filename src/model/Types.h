@@ -40,7 +40,35 @@ QString fadeCurveLabel(FadeCurve c);
 double applyFadeCurve(FadeCurve c, double x);
 QString transitionKindLabel(TransitionKind k);
 
+/// A title's outline. `width` is in points of a 1080-pixel-tall frame, like the text's size.
+struct TextOutline {
+    bool on = true;
+    RGBA color = {0, 0, 0, 1, {}};
+    double width = 6;
+    Extra extra;
+    bool operator==(const TextOutline&) const = default;
+};
+
+/// A title's drop shadow: `distance` away towards `angle`, softened by `blur`, both in points of a 1080-pixel-tall
+/// frame; `opacity` 0-1.
+struct TextShadow {
+    bool on = true;
+    RGBA color = {0, 0, 0, 1, {}};
+    double opacity = 0.6;
+    double blur = 14;
+    double distance = 5;
+    /// Which way the shadow falls, in degrees clockwise from straight up: 90 is right, 180 (and nil) straight down.
+    std::optional<double> angle;
+    Extra extra;
+    /// The shadow's offset at `scale` points per point, in y-DOWN coordinates (LX draws y-down; the Mac's
+    /// `offset(scale:)` is the same vector with y flipped).
+    std::pair<double, double> offset(double scale) const;
+    bool operator==(const TextShadow&) const = default;
+};
+
 // MARK: Captions (Captions.swift)
+
+enum class CaptionAlign { left, center, right };
 
 /// How every caption looks. One style for the whole track.
 struct CaptionStyle {
@@ -55,8 +83,32 @@ struct CaptionStyle {
     /// A dark edge around the letters, so they read over anything.
     bool outline = true;
     RGBA outlineColor = RGBA::black();
+    // Everything below is nil until it's set, so a project that doesn't use it reads, draws and saves as before.
+    /// Font family; nil is the heavy system font.
+    std::optional<QString> fontName;
+    /// With a font: its bold face (nil is bold).
+    std::optional<bool> bold;
+    /// Space added between letters, as a percentage of the size, like a title's.
+    std::optional<double> tracking;
+    /// A soft shadow under the letters, like a title's, in points of a frame 1080 pixels on its shorter side.
+    std::optional<TextShadow> shadow;
+    /// Which edge of the caption sits at `x`; nil is its middle.
+    std::optional<CaptionAlign> align;
+    /// Where the captions sit across the frame, as a fraction; nil is the middle, or the margin on the side they're aligned to.
+    std::optional<double> x;
+    /// Words appear as they're said, the caption filling in.
+    std::optional<bool> reveal;
     Extra extra;
-    static constexpr double sizeMin = 28.0, sizeMax = 140.0;
+    static constexpr double sizeMin = 28.0, sizeMax = 400.0;
+    static constexpr double trackingMin = -50.0, trackingMax = 100.0;
+    bool isBold() const { return bold.value_or(true); }
+    CaptionAlign alignment() const { return align.value_or(CaptionAlign::center); }
+    double across() const { return x.value_or(restingAcross(alignment())); }
+    /// Where captions sit until they're moved: centred ones in the middle, left and right ones at the margin
+    /// a full-width line leaves.
+    static double restingAcross(CaptionAlign a) { return a == CaptionAlign::left ? 0.07 : a == CaptionAlign::right ? 0.93 : 0.5; }
+    bool reveals() const { return reveal == true; }
+    bool showsShadow() const { return shadow && shadow->on; }
     bool operator==(const CaptionStyle&) const = default;
 };
 
