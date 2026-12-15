@@ -1,5 +1,6 @@
 #include "MagicPlan.h"
 #include <cmath>
+#include <map>
 #include <numeric>
 
 namespace er {
@@ -8,6 +9,52 @@ Project MagicPlan::result() const {
     Project p = base;
     for (const auto& t : tasks) t.edit.apply(p);
     return p;
+}
+
+MagicPlan MagicPlan::inSteps() const {
+    // Every clip's link, including clips made along the way.
+    std::map<Uuid, Uuid> links;
+    Project p = base;
+    auto note = [&] { for (const auto& c : p.clips) if (c.linkID) links[c.id] = *c.linkID; };
+    note();
+    for (const auto& t : tasks) { t.edit.apply(p); note(); }
+    auto groups = [&](const std::vector<Uuid>& ids) {
+        std::vector<std::vector<Uuid>> out;
+        std::map<Uuid, size_t> at;
+        for (const auto& id : ids) {
+            auto l = links.find(id);
+            if (l != links.end()) {
+                if (auto i = at.find(l->second); i != at.end()) { out[i->second].push_back(id); continue; }
+                at[l->second] = out.size();
+            }
+            out.push_back({id});
+        }
+        return out;
+    };
+    MagicPlan result{base, {}};
+    std::vector<std::vector<int>> newIndex;
+    for (const auto& t : tasks) {
+        std::vector<MagicEdit> parts;
+        if (t.edit.kind == MagicEdit::Kind::trimHead || t.edit.kind == MagicEdit::Kind::trimTail || t.edit.kind == MagicEdit::Kind::remove) {
+            for (const auto& g : groups(t.edit.ids)) {
+                MagicEdit e = t.edit;
+                e.ids = g;
+                parts.push_back(e);
+            }
+        } else {
+            parts.push_back(t.edit);
+        }
+        std::vector<int> after;
+        for (int a : t.after) if (a >= 0 && size_t(a) < newIndex.size()) after.insert(after.end(), newIndex[size_t(a)].begin(), newIndex[size_t(a)].end());
+        std::vector<int> made;
+        for (size_t k = 0; k < parts.size(); ++k) {
+            made.push_back(int(result.tasks.size()));
+            // Side by side, a touch apart.
+            result.tasks.push_back({parts[k], after, t.delay + double(k) * 0.07});
+        }
+        newIndex.push_back(made);
+    }
+    return result;
 }
 
 namespace {

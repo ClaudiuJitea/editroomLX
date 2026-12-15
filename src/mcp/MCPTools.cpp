@@ -4,6 +4,7 @@
 #include "model/Effects.h"
 #include "LocalMagic.h"
 #include "MagicShow.h"
+#include "AgentPresence.h"
 #include <QTimer>
 #include "model/Captions.h"
 #include "analysis/MediaAnalyzer.h"
@@ -447,7 +448,7 @@ void perform(const std::vector<MagicEdit>& edits, EditorModel& m, MCPDraft* draf
         for (size_t i = 0; i < edits.size(); ++i) plan.tasks.push_back({edits[i], i > 0 ? std::vector<int>{int(i) - 1} : std::vector<int>{}, 0});
         bool over = false;
         QEventLoop loop;
-        MagicShow::play(*performing, plan, [&](bool) { over = true; loop.quit(); }, MagicShow::Performer{performer, MagicShow::color(performer)});
+        MagicShow::play(*performing, plan, [&](bool) { over = true; loop.quit(); }, MagicShow::Performer{performer, MagicShow::color(performer), AgentPresence::take(performer)});
         if (!over) loop.exec();
         return;
     }

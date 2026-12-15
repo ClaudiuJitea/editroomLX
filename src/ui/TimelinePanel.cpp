@@ -144,7 +144,7 @@ public:
         auto chip = [&](const QString& t, const QString& help, std::function<bool()> on, std::function<void()> act) {
             h->addWidget(toggleChip(t, help, on, [this, act] { act(); refresh(); }));
         };
-        chip(QStringLiteral("Strip"), QStringLiteral("Filmstrip: pictures in clips. Off shows clips as flat colour by type"),
+        chip(QStringLiteral("Strip"), QStringLiteral("Filmstrip: pictures in clips. Off shows clips as flat color by type"),
              [&m] { return m.thumbnails(); }, [&m] { m.setThumbnails(!m.thumbnails()); });
         chip(QStringLiteral("Snap"), QStringLiteral("Snapping (S)"), [&m] { return m.snapping; }, [&m] { m.snapping = !m.snapping; });
         chip(QStringLiteral("Sticky"), QStringLiteral("Sticky Edges (R): clips touching a clip that changes length move with it"),

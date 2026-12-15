@@ -234,4 +234,28 @@ const char* SourceColors::name(SourceColor kind) {
     return "?";
 }
 
+std::shared_ptr<const std::vector<float>> SourceColors::cameraOnRec709(const SourceCamera& camera) {
+    if (camera.isNone()) return nullptr;
+    static std::mutex lock;
+    static std::vector<std::pair<SourceCamera, std::shared_ptr<const std::vector<float>>>> tables;
+    std::lock_guard g(lock);
+    for (const auto& [k, v] : tables) if (k == camera) return v;
+    const int n = cameraOnRec709Dimension;
+    // Rec.709's curve undone, the camera stage in linear light, rolled off and encoded again.
+    auto lin = [&](int v) { const double x = double(v) / (n - 1); return x < 0.081 ? x / 4.5 : std::pow((x + 0.099) / 1.099, 1 / 0.45); };
+    auto values = std::make_shared<std::vector<float>>(size_t(n) * n * n * 4, 1.0f);
+    for (int b = 0; b < n; ++b)
+        for (int gg = 0; gg < n; ++gg)
+            for (int r = 0; r < n; ++r) {
+                double c[3] = {lin(r), lin(gg), lin(b)};
+                camera.apply(c);
+                rollOff(c, knee);
+                const size_t i = ((size_t(b) * n + gg) * n + r) * 4;
+                (*values)[i] = float(rec709(c[0])); (*values)[i + 1] = float(rec709(c[1])); (*values)[i + 2] = float(rec709(c[2]));
+            }
+    if (tables.size() > 100) tables.clear();
+    tables.emplace_back(camera, values);
+    return values;
+}
+
 } // namespace er

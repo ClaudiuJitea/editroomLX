@@ -188,6 +188,39 @@ private slots:
         }
     }
 
+    /// An HDR project on an HDR screen (the viewer's extended-linear swapchain): linear light, SDR white at 1 and the
+    /// HLG highlights above it, the same on the GPU and the CPU, and below white the picture the SDR viewer shows.
+    void hdrScreen() {
+        const auto cs = cases();
+        const auto it = std::find_if(cs.begin(), cs.end(), [](const auto& c) { return c.name == QLatin1String("hdr-view"); });
+        QVERIFY(it != cs.end());
+        FrameJob view = describeFrame(it->plan, 2.0, it->frames);
+        QCOMPARE(view.frame.hdr, ER_HDR_VIEW);
+        FrameJob screen = view;
+        screen.frame.hdr = ER_HDR_SCREEN;
+        const auto g = gpu->renderFloat(screen);
+        const auto c = CpuRenderer::renderFloat(screen);
+        QCOMPARE(g.size(), c.size());
+        double worst = 0, peak = 0;
+        for (size_t i = 0; i < g.size(); ++i) worst = std::max(worst, std::abs(double(g[i]) - c[i]) / std::max(1.0, double(c[i])));
+        for (size_t i = 0; i < c.size(); i += 4) peak = std::max(peak, 0.2126 * c[i] + 0.7152 * c[i + 1] + 0.0722 * c[i + 2]);
+        qInfo().noquote() << QStringLiteral("hdr-screen: max relative |Δ| %1, brightest %2× SDR white").arg(worst, 0, 'g', 3).arg(peak, 0, 'f', 2);
+        QVERIFY2(worst < 2e-3, qPrintable(QString::number(worst)));
+        QVERIFY2(peak > 2, qPrintable(QString::number(peak)));
+        // Below white, what the SDR viewer shows, Rec.709-encoded.
+        const auto sdr = CpuRenderer::render(view);
+        int off = 0, compared = 0;
+        auto enc = [](double v) { v = std::clamp(v, 0.0, 1.0); return v < 0.018 ? 4.5 * v : 1.099 * std::pow(v, 0.45) - 0.099; };
+        for (size_t px = 0; px * 4 < c.size(); ++px) {
+            const float* f = &c[px * 4];
+            if (f[0] > 0.95f || f[1] > 0.95f || f[2] > 0.95f) continue;
+            ++compared;
+            for (int k = 0; k < 3; ++k) off = std::max(off, std::abs(int(std::lround(enc(f[k]) * 255)) - int(sdr[px * 4 + size_t(k)])));
+        }
+        QVERIFY(compared > 1000);
+        QVERIFY2(off <= 2, qPrintable(QString::number(off)));
+    }
+
     void reusesUploads() {
         // The same job twice: the second skips copying pictures and gives the same pixels.
         const auto cs = cases();

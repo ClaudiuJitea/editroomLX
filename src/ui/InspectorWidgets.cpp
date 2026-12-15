@@ -168,7 +168,9 @@ void InspectorSection::add(QWidget* w) { body_->addWidget(w); }
 
 void InspectorSection::setMenu(std::function<void(QMenu*)> fill) {
     if (menu_) { top_->removeWidget(menu_); menu_->deleteLater(); }
-    menu_ = new GlyphMenuButton(GlyphMenuButton::Glyph::ellipsis, title_, std::move(fill), this);
+    // The menu carries the section's name, for its items ("Copy Opacity", "Paste Opacity").
+    menu_ = new GlyphMenuButton(GlyphMenuButton::Glyph::ellipsis, QStringLiteral("%1 options").arg(title_),
+                                [title = title_, fill = std::move(fill)](QMenu* m) { m->setTitle(title); fill(m); }, this);
     menu_->setFixedSize(22, 18);
     top_->addWidget(menu_);
 }
@@ -628,7 +630,13 @@ void MenuField::paintEvent(QPaintEvent*) {
     p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
     p.setFont(Theme::font(11.5));
     p.setPen(Theme::text());
-    const QRectF tr(11, 0, width() - 11 - 11 - 8 - 4, height());
+    double left = 11;
+    if (!symbol_.isEmpty()) {
+        Symbols::draw(p, symbol_, QPointF(left + 6, height() / 2.0), 12, Theme::accent(), 500);
+        left += 12 + 8;
+    }
+    p.setPen(Theme::text());
+    const QRectF tr(left, 0, width() - left - 11 - 8 - 4, height());
     p.drawText(tr, Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(Theme::font(11.5)).elidedText(label_, Qt::ElideMiddle, int(tr.width())));
     Symbols::draw(p, QStringLiteral("chevron.down"), QPointF(width() - 11 - 4, height() / 2.0), 8.5, Theme::textDim(), 700);
 }

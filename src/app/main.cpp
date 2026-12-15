@@ -23,6 +23,8 @@
 #include "SingleInstance.h"
 #include <QIcon>
 #include "mcp/MCPTools.h"
+#include "mcp/MagicButton.h"
+#include <QLabel>
 #include "mcp/MagicPopover.h"
 #include <QFileInfo>
 #include <QDir>
@@ -36,6 +38,10 @@
 #include <chrono>
 #include <thread>
 #include "audio/AudioStream.h"
+#include "rendering/GpuRenderer.h"
+#include "ui/HdrScreens.h"
+#include <QVulkanInstance>
+#include <QWindow>
 
 using namespace er;
 
@@ -172,6 +178,52 @@ int main(int argc, char** argv) {
         stream.pause();
         return 0;
     }
+    // `--hdr-screen`: whether the viewer can show an HDR project with the screen's headroom: the formats its window's
+    // Vulkan surface offers (the window is made, not shown).
+    if (raw.contains(QStringLiteral("--hdr-screen"))) {
+        QGuiApplication app(argc, argv);
+        QString why;
+        auto gpu = er::GpuRenderer::create(false, &why);
+        if (!gpu || !gpu->vkInstance()) {
+            std::printf("HDR screen: no (no Vulkan device that can present%s)\n", why.isEmpty() ? "" : qPrintable(QStringLiteral(": ") + why));
+            return 0;
+        }
+        QVulkanInstance vk;
+        vk.setVkInstance(reinterpret_cast<VkInstance>(gpu->vkInstance()));
+        if (!vk.create()) { std::printf("HDR screen: no (no Vulkan window surfaces)\n"); return 0; }
+        QWindow window;
+        window.setSurfaceType(QSurface::VulkanSurface);
+        window.setVulkanInstance(&vk);
+        window.resize(64, 64);
+        window.create();
+        void* surface = reinterpret_cast<void*>(QVulkanInstance::surfaceForWindow(&window));
+        if (!surface || !gpu->setSurface(surface, 64, 64)) { std::printf("HDR screen: no (this device can't present to %s)\n", qPrintable(QGuiApplication::platformName())); return 0; }
+        auto name = [](int f, int cs) {
+            const char* format = f == VK_FORMAT_R16G16B16A16_SFLOAT ? "R16G16B16A16_SFLOAT" : f == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8_UNORM"
+                               : f == VK_FORMAT_R8G8B8A8_UNORM ? "R8G8B8A8_UNORM" : f == VK_FORMAT_B8G8R8A8_SRGB ? "B8G8R8A8_SRGB"
+                               : f == VK_FORMAT_R8G8B8A8_SRGB ? "R8G8B8A8_SRGB" : f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? "A2B10G10R10_UNORM"
+                               : f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? "A2R10G10B10_UNORM" : nullptr;
+            const char* space = cs == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ? "sRGB" : cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? "extended linear sRGB"
+                              : cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10 (PQ)" : cs == VK_COLOR_SPACE_BT2020_LINEAR_EXT ? "BT.2020 linear"
+                              : cs == VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT ? "Display P3" : cs == VK_COLOR_SPACE_PASS_THROUGH_EXT ? "pass-through" : nullptr;
+            return QStringLiteral("%1 in %2").arg(format ? QString::fromLatin1(format) : QString::number(f), space ? QString::fromLatin1(space) : QString::number(cs));
+        };
+        std::printf("Window system: %s; device: %s\n", qPrintable(QGuiApplication::platformName()), qPrintable(gpu->info().device));
+        for (const auto& [f, cs] : gpu->surfaceFormats()) std::printf("  %s\n", qPrintable(name(f, cs)));
+        const bool takes = gpu->screenHasHDR();
+        std::printf("Desktop takes HDR frames: %s\n", takes ? "yes" : "no");
+        bool any = false;
+        for (QScreen* screen : QGuiApplication::screens()) {
+            const bool on = er::HdrScreens::instance().on(screen);
+            any = any || on;
+            std::printf("Screen %s: HDR %s\n", qPrintable(screen->name()), on ? "on" : "off");
+        }
+        std::printf("HDR in the viewer: %s\n", takes && any ? "yes (an HDR project is shown with the screen's headroom)"
+                    : takes ? "not now (turn HDR on for the screen in the desktop's display settings; until then an HDR project is shown as SDR)"
+                            : "no (this desktop doesn't take HDR frames; an HDR project is shown as SDR)");
+        gpu->setSurface(nullptr, 0, 0);
+        return 0;
+    }
     // `--bench`: drawing titles needs a GUI application, which runs offscreen here.
     if (const auto b = raw.indexOf(QStringLiteral("--bench")); b >= 0) {
         if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -300,13 +352,21 @@ int main(int argc, char** argv) {
         },
         [&mcp] { return mcp.endpoint(); },
     };
+    // The Magic button: opens the panel under it; names who's working, with Stop, while Magic runs.
+    auto* magicButton = new er::MagicButton(agent);
+    magicButton->setController(window.controller());
+    window.setMagicButton(magicButton, magicButton->statusLabel());
+    QObject::connect(&window, &er::MainWindow::controllerChanged, magicButton, [magicButton](er::Controller& c) { magicButton->setController(c); });
     QPointer<er::MagicPopover> popover;
-    QObject::connect(&window, &er::MainWindow::magicRequested, &window, [&] {
+    auto openMagic = [&window, &agent, &popover, magicButton] {
+        if (popover) { popover->close(); return; }
         auto* pop = new er::MagicPopover(window.controller(), agent, &window);
         pop->setAttribute(Qt::WA_DeleteOnClose);
         popover = pop;
-        pop->show();
-    });
+        pop->popUp(magicButton);
+    };
+    QObject::connect(magicButton, &er::MagicButton::openRequested, &window, openMagic);
+    QObject::connect(&window, &er::MainWindow::magicRequested, &window, openMagic);
     // The Magic panel belongs to the tab it was opened over.
     QObject::connect(&workspace, &er::Workspace::aboutToSwitch, &window, [&popover] { if (popover) popover->close(); });
     if (args.contains(QStringLiteral("--dump-menu"))) return dumpMenu(window);

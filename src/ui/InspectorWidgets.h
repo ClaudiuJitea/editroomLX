@@ -235,6 +235,8 @@ public:
     explicit MenuField(const QString& label, int height = 28, QWidget* parent = nullptr);
     QMenu* menu() const { return menu_; }
     void setLabel(const QString& l) { label_ = l; update(); }
+    /// A symbol before the label, in the accent colour (the export sheet's Format menu).
+    void setSymbol(const QString& s) { symbol_ = s; update(); }
     QSize sizeHint() const override { return {160, height_}; }
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -242,6 +244,7 @@ protected:
     void leaveEvent(QEvent*) override { update(); }
 private:
     QString label_;
+    QString symbol_;
     int height_;
     QMenu* menu_;
 };

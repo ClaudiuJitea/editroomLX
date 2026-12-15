@@ -80,22 +80,20 @@ std::function<void(QMenu*)> InspectorPanel::sectionMenu(const QString& key, std:
     const IdSet ids = model().project().unlocked(idsOf(targets));
     return [this, key, source, ids, apply, resettable, reset, remove](QMenu* menu) {
         EditorModel& m = model();
-        addMenuAction(menu, QStringLiteral("Copy"), source ? std::function<void()>([&m, key, s = *source] { m.sectionCopies[key] = s; }) : nullptr);
+        // As the Mac's SectionMenuButton: Copy and Paste name the section, then a divider, Reset and Remove Effect.
+        const QString title = menu->title();
+        const auto named = [&title](const QString& verb) { return title.isEmpty() ? verb : verb + u' ' + title; };
+        addMenuAction(menu, named(QStringLiteral("Copy")), source ? std::function<void()>([&m, key, s = *source] { m.sectionCopies[key] = s; }) : nullptr);
         std::function<void()> paste;
         if (auto it = m.sectionCopies.find(key); it != m.sectionCopies.end() && !ids.empty()) {
             paste = [&m, ids, apply, s = it->second] {
                 m.mutate([&](Project& p) { for (auto& c : p.clips) if (ids.count(c.id)) apply(c, s); });
             };
         }
-        addMenuAction(menu, QStringLiteral("Paste"), paste);
-        if (resettable) {
-            menu->addSeparator();
-            addMenuAction(menu, QStringLiteral("Reset"), reset);
-        }
-        if (remove) {
-            menu->addSeparator();
-            addMenuAction(menu, QStringLiteral("Remove"), remove);
-        }
+        addMenuAction(menu, named(QStringLiteral("Paste")), paste);
+        if (resettable || remove) menu->addSeparator();
+        if (resettable) addMenuAction(menu, QStringLiteral("Reset"), reset);
+        if (remove) addMenuAction(menu, QStringLiteral("Remove Effect"), remove);
     };
 }
 

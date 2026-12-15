@@ -6,6 +6,8 @@
 #include "ui/MainWindow.h"
 #include "ui/Workspace.h"
 #include "ui/Theme.h"
+#include "ui/HdrScreens.h"
+#include "rendering/ColorMath.h"
 #include <QApplication>
 #include <QElapsedTimer>
 #include "rendering/RenderPlan.h"
@@ -117,6 +119,80 @@ private slots:
         });
         const double presentMs = timeIt([&] { gpu->present(job); });
         qInfo().noquote() << QStringLiteral("1920x1080: read back + image %1 ms, presented %2 ms").arg(readBack, 0, 'f', 2).arg(presentMs, 0, 'f', 2);
+    }
+
+    /// An HDR project in a viewer on a screen in HDR mode: presented to an HDR swapchain (extended linear or HDR10),
+    /// the HLG clip's highlights above SDR white, as the Mac's EDR viewer; with the screen's HDR off, as SDR again.
+    void presentsHDR() {
+        const QString platform = QGuiApplication::platformName();
+        if (platform != QLatin1String("wayland")) QSKIP("Needs Wayland (HDR goes through its colour management)");
+        qunsetenv("QT_QTESTLIB_RUNNING");
+        const QString path = QStringLiteral(ER_TEST_MEDIA "/hlg_hevc10.mov");
+        if (!QFile::exists(path)) QSKIP("Run scripts/make-test-clips.py --set tests/media first");
+        Controller c;
+        if (!c.engine().presentInstance()) QSKIP("No Vulkan device that can present");
+        auto a = c.media().importFile(path);
+        QVERIFY(a);
+        c.model().changeLibrary([&](Project& p) { p.assets.push_back(*a); p.hdr = true; });
+        Clip v(c.model().project().videoTracks[0].id, ClipKind::video, 0, 2);
+        v.assetID = a->id;
+        // The test patches are graded with white at SDR white; a stop up puts it well above.
+        ColorGrade up;
+        up.exposure = 1;
+        v.grade = up;
+        c.model().mutate([&](Project& p) { p.clips = {v}; });
+        HdrScreens::instance().setForTest({});
+        PreviewPanel panel(c);
+        panel.resize(800, 560);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        QTRY_VERIFY_WITH_TIMEOUT(panel.viewer()->presenting(), 5000);
+        GpuRenderer* gpu = c.engine().gpu();
+        if (!gpu->screenHasHDR()) QSKIP("This desktop doesn't take HDR frames");
+        QSignalSpy presented(&c.engine(), &PlaybackEngine::framePresented);
+        c.engine().seek(1.0);
+        QVERIFY(presented.wait(5000));
+        // The screen's HDR off: SDR, as before.
+        QVERIFY(!panel.viewer()->hdrScreen());
+        QVERIFY(!gpu->presentsHDR());
+        // On: an HDR swapchain, the highlights above white.
+        HdrScreens::instance().setForTest({{panel.screen()->name(), true}});
+        QVERIFY(panel.viewer()->hdrScreen());
+        QTRY_VERIFY_WITH_TIMEOUT(gpu->presentsHDR(), 5000);
+        gpu->capturePresented();
+        c.engine().redraw();
+        QTRY_VERIFY_WITH_TIMEOUT(!gpu->presentedImage().isNull(), 5000);
+        const QImage shown = gpu->presentedImage();
+        const int encoding = gpu->hdrEncoding();
+        // Each sample's light in cd/m², SDR white at 203.
+        auto nits = [&](QColor c) {
+            const double r = c.redF(), g = c.greenF(), b = c.blueF();
+            if (encoding == ER_HDR_SCREEN) return (0.2126 * r + 0.7152 * g + 0.0722 * b) * 203;
+            auto pq = [](double v) {
+                const double p = std::pow(std::max(v, 0.0), 1 / 78.84375);
+                return std::pow(std::max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1 / 0.1593017578125) * 10000;
+            };
+            return 0.2627 * pq(r) + 0.6780 * pq(g) + 0.0593 * pq(b);
+        };
+        double peak = 0, sum = 0;
+        int n = 0;
+        for (int y = 2; y < shown.height(); y += 6)
+            for (int x = 2; x < shown.width(); x += 6) {
+                const double l = nits(shown.pixelColor(x, y));
+                peak = std::max(peak, l);
+                sum += l;
+                ++n;
+            }
+        qInfo().noquote() << QStringLiteral("HDR viewer: %1, %2×%3, brightest %4 cd/m², average %5")
+            .arg(encoding == ER_HDR_SCREEN ? QStringLiteral("extended linear sRGB") : QStringLiteral("HDR10 (PQ)"))
+            .arg(shown.width()).arg(shown.height()).arg(peak, 0, 'f', 0).arg(sum / std::max(1, n), 0, 'f', 0);
+        if (const QString dir = qEnvironmentVariable("ER_SHOTS"); !dir.isEmpty()) shown.save(dir + QStringLiteral("/present-hdr.png"));
+        QVERIFY2(peak > 300, qPrintable(QString::number(peak)));
+        QVERIFY(sum / std::max(1, n) > 5);
+        // Off again: SDR.
+        HdrScreens::instance().setForTest({{panel.screen()->name(), false}});
+        c.engine().redraw();
+        QTRY_VERIFY_WITH_TIMEOUT(!gpu->presentsHDR(), 5000);
     }
 
     void presentsZoomed() {

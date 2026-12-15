@@ -48,6 +48,11 @@ std::tuple<double, double, double> convert(SourceColor kind, double r, double g,
 /// RGBA float data (64³·4, red fastest), or null for `standard`. Made once per kind.
 std::shared_ptr<const std::vector<float>> cube(SourceColor kind);
 const char* name(SourceColor kind);
+/// Points per axis of the camera table for frames already in Rec.709.
+inline constexpr int cameraOnRec709Dimension = 33;
+/// A Log clip's camera settings, roughly, for frames already converted to Rec.709 (the timeline's thumbnails), so
+/// they follow the viewer (SourceColor.Camera.onRec709): RGBA float, 33³, red fastest. Null when it changes nothing.
+std::shared_ptr<const std::vector<float>> cameraOnRec709(const SourceCamera& camera);
 /// HDR that an HDR project keeps as HDR (HLG and PQ, with Dolby Vision or not).
 inline bool isHDR(SourceColor k) { return k == SourceColor::hlg || k == SourceColor::pq || k == SourceColor::hlgVision || k == SourceColor::pqVision; }
 inline bool isPQ(SourceColor k) { return k == SourceColor::pq || k == SourceColor::pqVision; }

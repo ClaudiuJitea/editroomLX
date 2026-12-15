@@ -18,6 +18,7 @@
 #include <QPainterPath>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QTextDocument>
 #include <QLinearGradient>
 #include <QTimer>
 #include <QPropertyAnimation>
@@ -54,6 +55,32 @@ QStringList phrasesIn(const QString& search) {
         if (!p.isEmpty()) out << p;
     }
     return out;
+}
+
+/// What a clip says around the words being searched for (SaidLine): “before **match** after”, 10 px, two lines at most.
+QTextDocument* saidDoc(const Transcript::Snippet& s, double width) {
+    static QTextDocument doc;
+    doc.setDocumentMargin(0);
+    doc.setDefaultFont(Theme::font(10));
+    const QString html = QStringLiteral("<span style=\"color:%1\">“%2<b style=\"color:%3\">%4</b>%5”</span>")
+                             .arg(Theme::textDim().name(), s.before.isEmpty() ? QString() : s.before.toHtmlEscaped() + u' ', Theme::text().name(),
+                                  s.match.toHtmlEscaped(), s.after.isEmpty() ? QString() : u' ' + s.after.toHtmlEscaped());
+    doc.setHtml(html);
+    doc.setTextWidth(std::max(10.0, width));
+    return &doc;
+}
+
+double saidHeight(const Transcript::Snippet& s, double width) {
+    const double line = QFontMetricsF(Theme::font(10)).lineSpacing();
+    return std::min(saidDoc(s, width)->size().height(), line * 2);
+}
+
+void drawSaid(QPainter& p, const Transcript::Snippet& s, QRectF r) {
+    QTextDocument* doc = saidDoc(s, r.width());
+    p.save();
+    p.translate(r.topLeft());
+    doc->drawContents(&p, QRectF(0, 0, r.width(), r.height()));
+    p.restore();
 }
 
 /// A button drawn by a function.
@@ -229,6 +256,9 @@ void MediaGrid::relayout() {
         it.asset = a;
         // Where an item found by searching is, when that's not the folder open.
         if (searching) if (auto at = tree.folderOf(a); at && at != folder) it.place = tree.label(*at);
+        // Where it says the first quoted phrase, to show under it.
+        if (searching) if (const QStringList ph = phrasesIn(search_); !ph.isEmpty())
+            if (auto t = c_.media().transcript(a.id)) it.said = t->snippet(ph.front(), true);
         items_.push_back(it);
     }
     const double W = width();
@@ -243,7 +273,8 @@ void MediaGrid::relayout() {
             double rowH = 0;
             for (int c = 0; c < columns && i < items_.size(); ++c, ++i) {
                 Item& it = items_[i];
-                const double h = 3 + pictureH + 5 + 14 + (it.place ? 12 : 0) + 3;
+                it.saidH = it.said ? saidHeight(*it.said, tw - 14) : 0;
+                const double h = 3 + pictureH + 5 + 14 + (it.place ? 12 : 0) + (it.said ? it.saidH + 2 : 0) + 3;
                 it.rect = QRectF(c * (tw + 8), y, tw, h);
                 it.picture = QRectF(it.rect.left() + 3, y + 3, tw - 6, pictureH);
                 rowH = std::max(rowH, h);
@@ -254,7 +285,8 @@ void MediaGrid::relayout() {
     } else {
         const double th = thumbWidth(), ph = std::round(th * 9 / 16);
         for (auto& it : items_) {
-            const double h = 4 + std::max(ph, 30.0 + (it.place ? 13 : 0)) + 4;
+            it.saidH = it.said ? saidHeight(*it.said, W - (4 + th + 9) - 4) : 0;
+            const double h = 4 + std::max(ph, 30.0 + (it.place ? 13 : 0) + (it.said ? it.saidH + 3 : 0)) + 4;
             it.rect = QRectF(0, y, W, h);
             it.picture = QRectF(4, y + 4, th, ph);
             y += h + 3;
@@ -388,6 +420,7 @@ void MediaGrid::paintEvent(QPaintEvent* e) {
                     p.drawText(QRectF(nameR.left(), nameR.bottom() - 2, nameR.width(), 13), Qt::AlignVCenter | Qt::AlignLeft,
                                QFontMetrics(p.font()).elidedText(*it.place, Qt::ElideLeft, int(nameR.width())));
                 }
+                if (it.said) drawSaid(p, *it.said, QRectF(nameR.left() + 2, nameR.bottom() + (it.place ? 11 : 0) + 1, nameR.width() - 4, it.saidH));
             }
         } else {
             if (picked || selected) {
@@ -396,7 +429,7 @@ void MediaGrid::paintEvent(QPaintEvent* e) {
                 p.drawRoundedRect(it.rect.adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
             }
             const double tx = it.picture.right() + 9;
-            const double top = it.rect.center().y() - (it.place ? 21 : 14);
+            const double top = it.rect.center().y() - (it.place ? 21 : 14) - (it.said ? (it.saidH + 3) / 2 : 0);
             const QRectF nameR(tx, top, it.rect.right() - tx - 4, 15);
             p.setFont(Theme::font(11.5, 500));
             p.setPen(nameColor);
@@ -417,6 +450,7 @@ void MediaGrid::paintEvent(QPaintEvent* e) {
                 p.drawText(QRectF(tx, nameR.bottom() + 16, nameR.width(), 13), Qt::AlignVCenter | Qt::AlignLeft,
                            QFontMetrics(p.font()).elidedText(*it.place, Qt::ElideLeft, int(nameR.width())));
             }
+            if (it.said) drawSaid(p, *it.said, QRectF(tx, nameR.bottom() + (it.place ? 30 : 16), nameR.width(), it.saidH));
         }
     }
 }
@@ -697,7 +731,9 @@ LibraryPanel::LibraryPanel(Controller& c, QWidget* parent) : QWidget(parent), c_
     spinner->setObjectName(QStringLiteral("importSpinner"));
     h->addWidget(spinner);
     h->addStretch(1);
-    h->addWidget(new AddButton(c_, QStringLiteral("textframe"), DragPayload::text(), QStringLiteral("Text: click to add at the playhead, or drag to the timeline"), header_));
+    auto* addText = new AddButton(c_, QStringLiteral("textframe"), DragPayload::text(), QStringLiteral("Text: click to add at the playhead, or drag to the timeline"), header_);
+    addText->setObjectName(QStringLiteral("addText"));
+    h->addWidget(addText);
     h->addWidget(new AddButton(c_, QStringLiteral("solid"), DragPayload::solid(), QStringLiteral("Solid: click to add at the playhead, or drag to the timeline"), header_));
     auto* import = new Painted(QSize(26, 26), [](QPainter& p, const QRectF& r, bool hovering) {
         if (hovering) { p.setPen(Qt::NoPen); p.setBrush(Theme::hover()); p.drawRoundedRect(r, 7, 7); }

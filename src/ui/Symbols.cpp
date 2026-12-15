@@ -385,6 +385,136 @@ const std::map<QString, Draw>& table() {
             k.poly({{-0.9, 0.7}, {-0.9, -0.7}, {-0.3, -0.7}, {-0.15, -0.45}, {0.9, -0.45}, {0.9, 0.7}}, true);
             k.line(-0.9, -0.2, 0.9, -0.2);
         }},
+        // The export sheet's and queue's (1.3.x).
+        {"doc", [](const Ctx& k) {
+            k.poly({{-0.65, -0.9}, {0.2, -0.9}, {0.65, -0.45}, {0.65, 0.9}, {-0.65, 0.9}}, true);
+            k.poly({{0.2, -0.9}, {0.2, -0.45}, {0.65, -0.45}});
+        }},
+        {"display", [](const Ctx& k) {
+            k.rect(-0.9, -0.75, 0.9, 0.45, 0.12);
+            k.line(0, 0.45, 0, 0.75);
+            k.line(-0.4, 0.8, 0.4, 0.8);
+        }},
+        {"chevron.left.forwardslash.chevron.right", [](const Ctx& k) {
+            k.poly({{-0.45, -0.5}, {-0.95, 0}, {-0.45, 0.5}});
+            k.poly({{0.45, -0.5}, {0.95, 0}, {0.45, 0.5}});
+            k.line(0.18, -0.75, -0.18, 0.75);
+        }},
+        {"clock", [](const Ctx& k) {
+            k.circle(0, 0, 0.85);
+            k.line(0, 0, 0, -0.5);
+            k.line(0, 0, 0.35, 0.22);
+        }},
+        {"checkmark.circle.fill", [](const Ctx& k) {
+            QPainterPath c;
+            c.addEllipse(k.at(0, 0), k.len(0.9), k.len(0.9));
+            QPainterPath v;
+            v.moveTo(k.at(-0.42, 0.02)); v.lineTo(k.at(-0.12, 0.34)); v.lineTo(k.at(0.44, -0.32));
+            QPainterPathStroker st;
+            st.setWidth(k.len(0.2));
+            st.setCapStyle(Qt::RoundCap);
+            st.setJoinStyle(Qt::RoundJoin);
+            k.fill(c.subtracted(st.createStroke(v)));
+        }},
+        {"xmark.circle", [](const Ctx& k) {
+            k.circle(0, 0, 0.85);
+            k.line(-0.32, -0.32, 0.32, 0.32);
+            k.line(0.32, -0.32, -0.32, 0.32);
+        }},
+        // Magic's (1.3.x): the button's Stop, the Ideas and the ideas' own.
+        {"stop.fill", [](const Ctx& k) {
+            QPainterPath s;
+            s.addRoundedRect(QRectF(k.at(-0.7, -0.7), k.at(0.7, 0.7)), k.len(0.18), k.len(0.18));
+            k.fill(s);
+        }},
+        {"sparkles", [](const Ctx& k) {
+            auto star = [&](double x, double y, double r) {
+                QPainterPath s;
+                s.moveTo(k.at(x, y - r));
+                s.quadTo(k.at(x, y), k.at(x + r, y));
+                s.quadTo(k.at(x, y), k.at(x, y + r));
+                s.quadTo(k.at(x, y), k.at(x - r, y));
+                s.quadTo(k.at(x, y), k.at(x, y - r));
+                k.fill(s);
+            };
+            star(-0.2, 0.15, 0.7);
+            star(0.55, -0.55, 0.35);
+        }},
+        {"lightbulb", [](const Ctx& k) {
+            QPainterPath b;
+            b.moveTo(k.at(-0.3, 0.35));
+            b.cubicTo(k.at(-0.3, 0.05), k.at(-0.65, -0.1), k.at(-0.65, -0.4));
+            b.arcTo(QRectF(k.at(-0.65, -1.05), k.at(0.65, 0.25)), 180, -180);
+            b.cubicTo(k.at(0.65, -0.1), k.at(0.3, 0.05), k.at(0.3, 0.35));
+            b.closeSubpath();
+            k.p.drawPath(b);
+            k.line(-0.25, 0.6, 0.25, 0.6);
+            k.line(-0.15, 0.85, 0.15, 0.85);
+        }},
+        {"book", [](const Ctx& k) {
+            k.poly({{0, -0.6}, {-0.35, -0.8}, {-0.9, -0.8}, {-0.9, 0.7}, {-0.35, 0.7}, {0, 0.9}, {0.35, 0.7}, {0.9, 0.7}, {0.9, -0.8}, {0.35, -0.8}}, true);
+            k.line(0, -0.6, 0, 0.9);
+        }},
+        {"person.wave.2", [](const Ctx& k) {
+            k.circle(-0.15, -0.5, 0.28);
+            k.arc(-0.15, 0.85, 0.6, 20, 140);
+            k.arc(-0.15, -0.2, 0.75, -30, 60);
+            k.arc(-0.15, -0.2, 1.0, -25, 50);
+        }},
+        {"iphone", [](const Ctx& k) {
+            k.rect(-0.5, -0.9, 0.5, 0.9, 0.18);
+            k.line(-0.12, -0.72, 0.12, -0.72);
+        }},
+        {"metronome", [](const Ctx& k) {
+            k.poly({{-0.3, -0.85}, {0.3, -0.85}, {0.7, 0.85}, {-0.7, 0.85}}, true);
+            k.line(0, 0.5, 0.55, -0.45);
+            k.line(-0.55, 0.5, 0.55, 0.5);
+        }},
+        {"wind", [](const Ctx& k) {
+            QPainterPath w;
+            w.moveTo(k.at(-0.9, -0.3)); w.lineTo(k.at(0.35, -0.3));
+            w.arcTo(QRectF(k.at(0.1, -0.8), k.at(0.6, -0.3)), 270, 180);
+            w.moveTo(k.at(-0.9, 0.05)); w.lineTo(k.at(0.55, 0.05));
+            w.arcTo(QRectF(k.at(0.3, 0.05), k.at(0.8, 0.55)), 90, -180);
+            w.moveTo(k.at(-0.9, 0.4)); w.lineTo(k.at(-0.1, 0.4));
+            k.p.drawPath(w);
+        }},
+        {"music.note", [](const Ctx& k) {
+            QPainterPath n;
+            n.addEllipse(k.at(-0.3, 0.6), k.len(0.3), k.len(0.22));
+            k.fill(n);
+            k.line(0, 0.6, 0, -0.85);
+            k.poly({{0, -0.85}, {0.55, -0.6}, {0.55, -0.3}, {0, -0.5}});
+        }},
+        {"star", [](const Ctx& k) {
+            QPainterPath s;
+            for (int i = 0; i < 10; ++i) {
+                const double a = -M_PI / 2 + i * M_PI / 5, r = i % 2 ? 0.38 : 0.9;
+                const QPointF q = k.at(std::cos(a) * r, std::sin(a) * r + 0.05);
+                if (i == 0) s.moveTo(q); else s.lineTo(q);
+            }
+            s.closeSubpath();
+            k.p.drawPath(s);
+        }},
+        {"tortoise", [](const Ctx& k) {
+            k.arc(-0.1, 0.3, 0.65, 0, 180);
+            k.line(-0.75, 0.3, 0.55, 0.3);
+            k.circle(0.75, 0.1, 0.18);
+            k.line(-0.5, 0.3, -0.5, 0.6);
+            k.line(0.3, 0.3, 0.3, 0.6);
+        }},
+        {"gauge.with.dots.needle.33percent", [](const Ctx& k) {
+            k.arc(0, 0.15, 0.85, -20, 220);
+            k.line(0, 0.15, -0.38, -0.3);
+            k.circle(0, 0.15, 0.08);
+        }},
+        {"wand.and.stars", [](const Ctx& k) {
+            k.line(-0.85, 0.85, 0.3, -0.3);
+            k.line(0.55, -0.85, 0.55, -0.45);
+            k.line(0.35, -0.65, 0.75, -0.65);
+            k.line(0.75, 0.05, 0.75, 0.35);
+            k.line(0.6, 0.2, 0.9, 0.2);
+        }},
         {"textframe", [](const Ctx& k) {
             // TextFrameIcon: a rounded frame with a T, on the frame's 17 × 13 grid (drawn 1.15 × 0.86 of the size).
             const double w = 1.15, h = 0.86;

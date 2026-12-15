@@ -56,6 +56,9 @@ public:
     /// Frames go to the surface (true) or come back as images (false).
     void setPresenting(bool on);
     bool presenting() const { return presenting_; }
+    /// Whether the viewer's screen is in HDR mode (HdrScreens): an HDR project is then shown with the screen's
+    /// headroom, as the Mac's EDR viewer.
+    void setHdrScreen(bool on);
     /// The frame showing now, composed again (after the viewer switched between presenting and painting).
     void redraw();
     GpuRenderer* gpu() { return gpu_.get(); }

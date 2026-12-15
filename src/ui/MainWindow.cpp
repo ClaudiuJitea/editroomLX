@@ -7,6 +7,7 @@
 #include <QDialog>
 #include "Alert.h"
 #include "ExportDialog.h"
+#include "ExportProgress.h"
 #include "InspectorPanel.h"
 #include "LibraryPanel.h"
 #include "PreviewPanel.h"
@@ -58,14 +59,22 @@ MainWindow::MainWindow(Workspace& w, QWidget* parent)
     tabs_ = tabs;
     sh->addWidget(tabs, 1);
     sh->addSpacing(14);
-    exportPill_ = new QLabel;
-    exportPill_->setFont(Theme::font(11, 600));
-    exportPill_->hide();
-    sh->addWidget(exportPill_);
-    auto* magic = new PillButton(QStringLiteral("Magic"));
-    magic->setObjectName(QStringLiteral("magicButton"));
-    magic->setToolTip(QStringLiteral("Magic"));
-    connect(magic, &QPushButton::clicked, this, &MainWindow::magicRequested);
+    // The export pill, made for the tab in front's queue (buildEditor), then a gap before Magic.
+    pillHost_ = new QHBoxLayout;
+    pillHost_->setContentsMargins(0, 0, 6, 0);
+    pillHost_->setSpacing(0);
+    sh->addLayout(pillHost_);
+    // Magic: what it's doing, then the button. A plain button until the app puts in its own (setMagicButton).
+    auto* magic = new QWidget;
+    magic->setObjectName(QStringLiteral("magicHost"));
+    magicHost_ = new QHBoxLayout(magic);
+    magicHost_->setContentsMargins(0, 0, 0, 0);
+    magicHost_->setSpacing(8);
+    auto* plain = new PillButton(QStringLiteral("Magic"));
+    plain->setObjectName(QStringLiteral("magicButton"));
+    plain->setToolTip(QStringLiteral("Magic"));
+    connect(plain, &QPushButton::clicked, this, &MainWindow::magicRequested);
+    magicHost_->addWidget(plain);
     sh->addWidget(magic);
     sh->addSpacing(8);
     magicButton_ = magic;
@@ -98,7 +107,8 @@ void MainWindow::tearDownEditor() {
     timeline_ = nullptr;
     top_ = nullptr;
     vertical_ = nullptr;
-    exportPill_->hide();
+    delete exportPill_;
+    exportPill_ = nullptr;
 }
 
 void MainWindow::buildEditor() {
@@ -148,40 +158,8 @@ void MainWindow::buildEditor() {
     connect(&c_->model(), &EditorModel::viewerOnlyChanged, ctx, [this](bool on) { setViewerOnly(on); });
     connect(&c_->model(), &EditorModel::selectionChanged, ctx, [this] { rebuildMenus(); });
     connect(&c_->model(), &EditorModel::changed, ctx, [this] { rebuildMenus(); });
-    auto pill = [this] {
-        const auto* cur = c_->exports().current();
-        if (!cur) {
-            // The last one just done, for a moment: its loudness when it had a target, or that it was cancelled.
-            const auto& items = c_->exports().items();
-            if (!items.empty() && items.back().status != ExportQueue::Status::waiting) {
-                const auto& last = items.back();
-                QString kind = last.settings.format == ExportSettings::Format::wav ? QStringLiteral("WAV")
-                             : last.settings.format == ExportSettings::Format::fcpxml ? QStringLiteral("FCPXML")
-                             : QStringLiteral("%1 · %2p").arg(ExportSettings::label(last.settings.codec)).arg(last.settings.renderSize(last.project).second);
-                if (last.status == ExportQueue::Status::done) {
-                    exportPill_->setText(kind + QStringLiteral(" · ") + last.loudnessNote().value_or(QStringLiteral("done")));
-                    exportPill_->show();
-                    return;
-                }
-                if (last.status == ExportQueue::Status::cancelled) {
-                    exportPill_->setText(QStringLiteral("Cancelled"));
-                    exportPill_->show();
-                    return;
-                }
-            }
-            exportPill_->hide();
-            return;
-        }
-        QString t = QStringLiteral("Exporting %1%").arg(int(c_->exports().progress() * 100));
-        if (c_->exports().waiting()) t += QStringLiteral("  +%1").arg(c_->exports().waiting());
-        exportPill_->setText(t);
-        exportPill_->show();
-    };
-    connect(&c_->exports(), &ExportQueue::changed, ctx, pill);
-    connect(&c_->exports(), &ExportQueue::finished, ctx, [this](const QString& path, bool ok, const QString& msg) {
-        if (!ok && !msg.isEmpty()) Alert::run(this, QStringLiteral("Couldn't export “%1”").arg(QFileInfo(path).fileName()), msg, {QStringLiteral("OK")});
-    });
-    pill();
+    exportPill_ = new ExportProgressPill(c_->exports());
+    pillHost_->addWidget(exportPill_);
     refreshTitle();
     rebuildMenus();
 }
@@ -353,11 +331,17 @@ void MainWindow::rebuildMenus() {
     });
 }
 
-void MainWindow::showExport() {
-    if (c_->model().project().clips.empty()) {
-        Alert::run(this, QStringLiteral("The timeline is empty."), QString(), {QStringLiteral("OK")});
-        return;
+void MainWindow::setMagicButton(QWidget* button, QWidget* status) {
+    while (QLayoutItem* it = magicHost_->takeAt(0)) {
+        if (QWidget* w = it->widget()) w->deleteLater();
+        delete it;
     }
+    if (status) magicHost_->addWidget(status);
+    magicHost_->addWidget(button);
+}
+
+void MainWindow::showExport() {
+    // An empty timeline opens it too, with Export turned off (ExportSheet).
     ExportDialog d(*c_, this);
     d.exec();
 }

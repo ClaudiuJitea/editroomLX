@@ -1,4 +1,5 @@
 #include "Widgets.h"
+#include "Symbols.h"
 #include "Theme.h"
 #include <QPainter>
 
@@ -23,6 +24,27 @@ void PillButton::paintEvent(QPaintEvent*) {
     p.setPen(prominent_ ? Theme::onText() : Theme::text());
     p.setFont(font());
     p.drawText(rect(), Qt::AlignCenter, text());
+}
+
+IconButton::IconButton(const QString& symbol, int size, const QString& help, QWidget* parent)
+    : QAbstractButton(parent), symbol_(symbol), size_(size) {
+    setFixedSize(size, size);
+    setCursor(Qt::PointingHandCursor);
+    setToolTip(help);
+}
+
+void IconButton::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const bool hover = underMouse() && isEnabled();
+    if (hover) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(Theme::hover());
+        p.drawRoundedRect(QRectF(rect()), 7, 7);
+    }
+    QColor c = hover ? Theme::text() : Theme::textDim();
+    if (!isEnabled()) c.setAlphaF(0.35f);
+    Symbols::draw(p, symbol_, QPointF(width() / 2.0, height() / 2.0), size_ * 0.46, c);
 }
 
 ToggleChip::ToggleChip(const QString& title, QWidget* parent) : QPushButton(title, parent) {

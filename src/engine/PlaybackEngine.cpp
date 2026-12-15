@@ -72,6 +72,15 @@ bool PlaybackEngine::setPresentSurface(void* surface, int w, int h) {
     return ok;
 }
 
+void PlaybackEngine::setHdrScreen(bool on) {
+    if (!gpu_) return;
+    {
+        std::lock_guard gl(gpuLock());
+        gpu_->setHdrScreen(on);
+    }
+    redraw();
+}
+
 void PlaybackEngine::setPresentRegion(double x0, double y0, double x1, double y1) {
     if (!gpu_) return;
     const std::array<double, 4> r{x0, y0, x1, y1};

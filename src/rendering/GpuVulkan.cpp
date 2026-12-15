@@ -48,6 +48,26 @@ int rank(VkPhysicalDeviceType t) {
 
 } // namespace
 
+/// The viewer's swapchain format. For HDR when asked and the surface has it: half floats in extended linear sRGB
+/// (KDE), else HDR10, PQ in Rec.2020 (GNOME), half floats or 10-bit. Otherwise 8-bit UNORM in sRGB. VK_FORMAT_UNDEFINED
+/// when there's none of them.
+static VkSurfaceFormatKHR pickSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& formats, bool hdr) {
+    if (hdr) {
+        for (const auto& sf : formats)
+            if (sf.format == VK_FORMAT_R16G16B16A16_SFLOAT && sf.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) return sf;
+        for (VkFormat f : {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32})
+            for (const auto& sf : formats) if (sf.format == f && sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) return sf;
+    }
+    for (VkFormat f : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM})
+        for (const auto& sf : formats) if (sf.format == f && sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return sf;
+    return VkSurfaceFormatKHR{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+}
+
+/// How an HDR swapchain's colour space wants the frame written (ER_HDR_SCREEN or ER_HDR_SCREEN_PQ), or 0 for SDR.
+static int encodingOf(VkColorSpaceKHR cs) {
+    return cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? ER_HDR_SCREEN : cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ? ER_HDR_SCREEN_PQ : 0;
+}
+
 struct GpuRenderer::Impl {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -75,6 +95,8 @@ struct GpuRenderer::Impl {
     std::mutex lock;
     // Presenting (the viewer's swapchain): what the instance and device can do, and the swapchain on one surface.
     bool surfaceExt = false, swapchainExt = false;
+    /// VK_EXT_swapchain_colorspace: swapchains in colour spaces other than sRGB (the extended-linear one, for HDR).
+    bool colorspaceExt = false;
     // DMA-BUF frames imported: each layer an image on the dma-buf's memory, kept for a few frames (a paused frame
     // isn't imported again).
     bool dmabufExt = false;
@@ -221,10 +243,18 @@ struct GpuRenderer::Impl {
         VkExtent2D extent{0, 0};
         std::vector<VkImage> images;
         VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
-        // The composite as an image, for the blit (which scales and swaps channels as the window needs).
+        // The composite as an image, for the blit (which scales and swaps channels as the window needs): 8-bit, or
+        // 32-bit floats for an HDR swapchain.
         VkImage staging = VK_NULL_HANDLE;
         VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
         int stagingW = 0, stagingH = 0;
+        bool stagingFloat = false;
+        // An HDR project's frames: shown with the screen's headroom when the surface has an extended-linear format
+        // (wantHdr asks for it; hdr is whether the swapchain has it).
+        bool wantHdr = false;
+        // Whether the window's screen is in HDR mode now (the desktop says; GpuRenderer::setHdrScreen).
+        bool hdrScreen = false;
+        int hdr = 0;   // ER_HDR_SCREEN or ER_HDR_SCREEN_PQ while the swapchain is HDR
         bool stale = true;
         int wantW = 0, wantH = 0;
         // The part of the composite shown (a zoomed viewer shows what's in view).
@@ -234,6 +264,8 @@ struct GpuRenderer::Impl {
         Buffer captured;
         std::vector<uint8_t> lastCapture;
         bool capturedBgr = false;
+        int capturedHdr = 0;
+        VkFormat capturedFormat = VK_FORMAT_UNDEFINED;
         int capturedW = 0, capturedH = 0;
     } present;
 
@@ -293,13 +325,18 @@ struct GpuRenderer::Impl {
         vkGetPhysicalDeviceSurfaceFormatsKHR(physical, present.surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         vkGetPhysicalDeviceSurfaceFormatsKHR(physical, present.surface, &n, formats.data());
-        // Plain 8-bit UNORM, as the painted QImage is: the composite's values go to the screen as they are.
-        VkSurfaceFormatKHR pick{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
-        for (VkFormat f : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM})
-            for (const auto& sf : formats) if (sf.format == f && sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && pick.format == VK_FORMAT_UNDEFINED) pick = sf;
+        // An HDR project on a screen that has HDR: half floats in extended linear sRGB (SDR white at 1, the highlights
+        // above it), as the Mac's EDR layer. Otherwise plain 8-bit UNORM, as the painted QImage is: the composite's
+        // values go to the screen as they are.
+        VkSurfaceFormatKHR pick = pickSurfaceFormat(formats, present.wantHdr && colorspaceExt);
         if (pick.format == VK_FORMAT_UNDEFINED) return false;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, pick.format, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) && encodingOf(pick.colorSpace)) {
+            pick = pickSurfaceFormat(formats, false);
+            if (pick.format == VK_FORMAT_UNDEFINED) return false;
+            vkGetPhysicalDeviceFormatProperties(physical, pick.format, &fp);
+        }
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return false;
         VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         ci.surface = present.surface;
@@ -330,6 +367,7 @@ struct GpuRenderer::Impl {
         if (r != VK_SUCCESS) return false;
         present.swapchain = made;
         present.format = pick.format;
+        present.hdr = encodingOf(pick.colorSpace);
         present.extent = extent;
         uint32_t count = 0;
         vkGetSwapchainImagesKHR(device, made, &count, nullptr);
@@ -344,12 +382,12 @@ struct GpuRenderer::Impl {
         return true;
     }
 
-    bool makeStaging(int w, int h) {
-        if (present.staging && present.stagingW == w && present.stagingH == h) return true;
+    bool makeStaging(int w, int h, bool floats) {
+        if (present.staging && present.stagingW == w && present.stagingH == h && present.stagingFloat == floats) return true;
         dropStaging();
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.format = floats ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
         ii.extent = VkExtent3D{uint32_t(w), uint32_t(h), 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
@@ -369,6 +407,7 @@ struct GpuRenderer::Impl {
         vkBindImageMemory(device, present.staging, present.stagingMemory, 0);
         present.stagingW = w;
         present.stagingH = h;
+        present.stagingFloat = floats;
         return true;
     }
 
@@ -474,6 +513,7 @@ struct GpuRenderer::Impl {
             for (const char* e : {"VK_KHR_xcb_surface", "VK_KHR_xlib_surface", "VK_KHR_wayland_surface"}) if (has(e)) exts.push_back(e);
             surfaceExt = exts.size() > 1;
             if (!surfaceExt) exts.clear();
+            if (surfaceExt && has("VK_EXT_swapchain_colorspace")) { exts.push_back("VK_EXT_swapchain_colorspace"); colorspaceExt = true; }
         }
         ci.enabledExtensionCount = uint32_t(exts.size());
         ci.ppEnabledExtensionNames = exts.data();
@@ -670,6 +710,20 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     I.uploadedOffsets = base;
     for (size_t i = 0; i < job.pictures.size(); ++i) I.uploadedKeys[i] = job.pictures[i].key;
 
+    // Presenting: the swapchain for this frame (HDR for an HDR project, when the screen has it), made before the frame
+    // is described, as an HDR swapchain changes how the frame is written out.
+    cm::ErFrame frame = job.frame;
+    bool hdrShow = false;
+    if (mode == 3) {
+        auto& P = I.present;
+        if (!P.surface) return {};
+        const bool wantHdr = job.frame.hdr != ER_HDR_OFF && P.hdrScreen;
+        if (wantHdr != P.wantHdr) { P.wantHdr = wantHdr; P.stale = true; }
+        if ((P.stale || !P.swapchain) && !I.makeSwapchain(P.wantW, P.wantH)) return {};
+        hdrShow = P.hdr && wantHdr;
+        if (hdrShow) frame.hdr = P.hdr;
+        if (!I.makeStaging(w, h, hdrShow)) return {};
+    }
     std::vector<cm::ErSource> sources = job.sources;
     for (size_t i = 0; i < sources.size(); ++i) {
         sources[i].offset0 += base[i];
@@ -681,12 +735,12 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     // P010 (mode 4, an HDR export): 16-bit samples, the Y plane then interleaved CbCr.
     const size_t p010Bytes = (pixelsOut + size_t((w + 1) / 2) * ((h + 1) / 2) * 2) * 2;
     const size_t outBytes = mode == 2 ? align4(nv12Bytes) : mode == 4 ? align4(p010Bytes) : pixelsOut * 4;
-    const bool floats = mode == 1 || mode == 2 || mode == 4;
+    const bool floats = mode == 1 || mode == 2 || mode == 4 || hdrShow;
     if (!I.ensure(0, sizeof(cm::ErFrame)) || !I.ensure(1, job.layers.size() * sizeof(cm::ErLayer)) ||
         !I.ensure(2, sources.size() * sizeof(cm::ErSource)) || !I.ensure(4, job.cubes.size() * sizeof(float)) ||
         !I.ensure(5, outBytes) || !I.ensure(6, floats ? pixelsOut * 16 : 16))
         return {};
-    std::memcpy(I.bufs[0].mapped, &job.frame, sizeof(cm::ErFrame));
+    std::memcpy(I.bufs[0].mapped, &frame, sizeof(cm::ErFrame));
     if (!job.layers.empty()) std::memcpy(I.bufs[1].mapped, job.layers.data(), job.layers.size() * sizeof(cm::ErLayer));
     if (!sources.empty()) std::memcpy(I.bufs[2].mapped, sources.data(), sources.size() * sizeof(cm::ErSource));
     if (!job.cubes.empty()) std::memcpy(I.bufs[4].mapped, job.cubes.data(), job.cubes.size() * sizeof(float));
@@ -696,9 +750,6 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     uint32_t imageIndex = 0;
     if (mode == 3) {
         auto& P = I.present;
-        if (!P.surface) return {};
-        if ((P.stale || !P.swapchain) && !I.makeSwapchain(P.wantW, P.wantH)) return {};
-        if (!I.makeStaging(w, h)) return {};
         VkResult r = vkAcquireNextImageKHR(I.device, P.swapchain, UINT64_C(1000000000), P.acquired, VK_NULL_HANDLE, &imageIndex);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             if (!I.makeSwapchain(P.wantW, P.wantH)) return {};
@@ -795,7 +846,7 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = VkExtent3D{uint32_t(w), uint32_t(h), 1};
-        vkCmdCopyBufferToImage(I.cmd, I.bufs[5].buffer, P.staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyBufferToImage(I.cmd, hdrShow ? I.bufs[6].buffer : I.bufs[5].buffer, P.staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         layout(P.staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         layout(swap, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -809,11 +860,18 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
         blit.srcOffsets[1] = VkOffset3D{sx1, sy1, 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[1] = VkOffset3D{int32_t(P.extent.width), int32_t(P.extent.height), 1};
-        vkCmdBlitImage(I.cmd, P.staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        // 32-bit floats can't always be filtered; then nearest (the viewer is the frame's size or near it).
+        VkFilter filter = VK_FILTER_LINEAR;
+        if (hdrShow) {
+            VkFormatProperties sp;
+            vkGetPhysicalDeviceFormatProperties(I.physical, VK_FORMAT_R32G32B32A32_SFLOAT, &sp);
+            if (!(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) filter = VK_FILTER_NEAREST;
+        }
+        vkCmdBlitImage(I.cmd, P.staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
         VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         VkSurfaceCapabilitiesKHR caps{};
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(I.physical, P.surface, &caps);
-        if (P.capture && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && I.ensureCapture(size_t(P.extent.width) * P.extent.height * 4)) {
+        if (P.capture && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && I.ensureCapture(size_t(P.extent.width) * P.extent.height * (P.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4))) {
             layout(swap, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy back{};
@@ -865,8 +923,10 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     if (mode == 3) {
         auto& P = I.present;
         if (P.capture && P.captured.mapped) {
-            P.lastCapture.assign(static_cast<uint8_t*>(P.captured.mapped), static_cast<uint8_t*>(P.captured.mapped) + size_t(P.extent.width) * P.extent.height * 4);
+            P.lastCapture.assign(static_cast<uint8_t*>(P.captured.mapped), static_cast<uint8_t*>(P.captured.mapped) + size_t(P.extent.width) * P.extent.height * (P.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4));
             P.capturedBgr = P.format == VK_FORMAT_B8G8R8A8_UNORM;
+            P.capturedHdr = P.hdr;
+            P.capturedFormat = P.format;
             P.capturedW = int(P.extent.width);
             P.capturedH = int(P.extent.height);
             P.capture = false;
@@ -932,6 +992,36 @@ bool GpuRenderer::setSurface(void* surface, int width, int height) {
 
 bool GpuRenderer::present(const FrameJob& job) { return !run(job, 3).empty(); }
 
+bool GpuRenderer::presentsHDR() const { return hdrEncoding() != 0; }
+
+void GpuRenderer::setHdrScreen(bool on) { std::lock_guard g(d->lock); d->present.hdrScreen = on; }
+
+int GpuRenderer::hdrEncoding() const { std::lock_guard g(d->lock); return d->present.swapchain ? d->present.hdr : 0; }
+
+bool GpuRenderer::screenHasHDR() const {
+    std::lock_guard g(d->lock);
+    const Impl& I = *d;
+    if (!I.present.surface || !I.colorspaceExt) return false;
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(I.physical, I.present.surface, &n, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(n);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(I.physical, I.present.surface, &n, formats.data());
+    return encodingOf(pickSurfaceFormat(formats, true).colorSpace) != 0;
+}
+
+std::vector<std::pair<int, int>> GpuRenderer::surfaceFormats() const {
+    std::lock_guard g(d->lock);
+    const Impl& I = *d;
+    std::vector<std::pair<int, int>> out;
+    if (!I.present.surface) return out;
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(I.physical, I.present.surface, &n, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(n);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(I.physical, I.present.surface, &n, formats.data());
+    for (const auto& f : formats) out.emplace_back(int(f.format), int(f.colorSpace));
+    return out;
+}
+
 void GpuRenderer::setPresentRegion(double x0, double y0, double x1, double y1) {
     std::lock_guard g(d->lock);
     d->present.x0 = std::clamp(x0, 0.0, 1.0);
@@ -948,6 +1038,13 @@ QImage GpuRenderer::presentedImage() const {
     std::lock_guard g(d->lock);
     const auto& P = d->present;
     if (P.lastCapture.empty()) return {};
+    // An HDR swapchain's image, its values as they are (linear with SDR white at 1, or PQ): half floats, or 10-bit.
+    if (P.capturedFormat == VK_FORMAT_R16G16B16A16_SFLOAT)
+        return QImage(P.lastCapture.data(), P.capturedW, P.capturedH, P.capturedW * 8, QImage::Format_RGBA16FPx4).copy();
+    if (P.capturedFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+        return QImage(P.lastCapture.data(), P.capturedW, P.capturedH, P.capturedW * 4, QImage::Format_A2BGR30_Premultiplied).copy();
+    if (P.capturedFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+        return QImage(P.lastCapture.data(), P.capturedW, P.capturedH, P.capturedW * 4, QImage::Format_A2RGB30_Premultiplied).copy();
     QImage img(P.lastCapture.data(), P.capturedW, P.capturedH, P.capturedW * 4, P.capturedBgr ? QImage::Format_ARGB32 : QImage::Format_RGBA8888);
     return img.convertToFormat(QImage::Format_RGBX8888);
 }

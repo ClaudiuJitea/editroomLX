@@ -46,12 +46,27 @@ public:
     bool setSurface(void* surface, int width, int height);
     /// Composes the frame and presents it in the window: nothing read back. False when it couldn't (then render).
     bool present(const FrameJob& job);
+    /// Whether the viewer's swapchain is HDR now: an HDR project's frames presented as linear light with SDR white at 1
+    /// and the highlights above it, for the screen's headroom (the Mac's EDR viewer).
+    bool presentsHDR() const;
+    /// How it's written now: ER_HDR_SCREEN (extended linear sRGB), ER_HDR_SCREEN_PQ (HDR10), or 0 (SDR).
+    int hdrEncoding() const;
+    /// Whether the window's desktop takes HDR frames: the surface has extended linear sRGB or HDR10 (Wayland with
+    /// colour management: GNOME 48 or later, KDE Plasma 6). The desktop shows them with the screen's headroom, or
+    /// maps them to SDR on a screen without HDR (SDR white stays white).
+    bool screenHasHDR() const;
+    /// Whether the window's screen is in HDR mode now (GNOME's or KDE's HDR switch for it): an HDR project's frames
+    /// then go to an HDR swapchain where the desktop takes one. Off, they're shown as SDR, as before.
+    void setHdrScreen(bool on);
+    /// The surface's formats and colour spaces (VkFormat, VkColorSpaceKHR), for `--hdr-screen`.
+    std::vector<std::pair<int, int>> surfaceFormats() const;
     /// The part of the frame the window shows (0…1 across and down): all of it, or what's in view of a zoomed viewer.
     void setPresentRegion(double x0, double y0, double x1, double y1);
 
     /// DMA-BUF frames imported so far (decoded frames that never went through memory).
     long long dmabufImports() const;
-    /// Tests: the next presented image is copied back; then presentedImage() has it (as the window shows it).
+    /// Tests: the next presented image is copied back; then presentedImage() has it (as the window shows it: RGBX8888,
+    /// or an HDR swapchain's values as they are, as hdrEncoding() says).
     void capturePresented();
     QImage presentedImage() const;
 

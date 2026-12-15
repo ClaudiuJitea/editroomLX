@@ -36,6 +36,9 @@ public:
         MediaAsset asset;
         QRectF rect, picture;
         std::optional<QString> place;
+        /// Searching for what's said: the words around it, the match in bold (SaidLine).
+        std::optional<Transcript::Snippet> said;
+        double saidH = 0;
         MediaPick pick() const { return folder ? MediaPick::ofFolder(folderPath) : MediaPick::ofAsset(asset.id); }
     };
     const std::vector<Item>& items() const { return items_; }

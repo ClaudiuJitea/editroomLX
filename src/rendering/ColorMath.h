@@ -95,6 +95,9 @@ inline float log(float v) { return std::log(v); }
 #define ER_HDR_OFF 0       // SDR (Rec.709), unmanaged, as every project was before
 #define ER_HDR_HLG 1       // HDR: put together in linear Rec.2020 and written as HLG (the export)
 #define ER_HDR_VIEW 2      // the same composite, shown on a screen without HDR: Rec.709 with highlights clipped at white
+#define ER_HDR_SCREEN 3    // the same composite, shown on an HDR screen (the viewer's extended-linear swapchain): linear
+                           // Rec.709 with SDR white at 1 and highlights above it, as the Mac's EDR viewer
+#define ER_HDR_SCREEN_PQ 4 // the same, for a screen that takes HDR10 instead: PQ in Rec.2020, SDR white at 203 cd/m²
 
 #define ER_LAYER_PICTURE 0 // a video frame or a still, fitted to the canvas
 #define ER_LAYER_SOLID 1
@@ -408,6 +411,11 @@ ER_INLINE float er_pq_to_nits(float v) {
     return pow(l, 1.0 / 0.1593017578125) * 10000.0;
 }
 ER_INLINE vec3 er_pq_to_linear(vec3 c) { return vec3(er_pq_to_nits(c.x), er_pq_to_nits(c.y), er_pq_to_nits(c.z)) / 203.0; }
+/// Absolute light (cd/m²) to a PQ signal (SMPTE ST 2084).
+ER_INLINE float er_nits_to_pq(float nits) {
+    float y = pow(clamp(nits / 10000.0, 0.0, 1.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
 
 /// A layer's colour (premultiplied, as it's encoded) into the working space (premultiplied, linear Rec.2020).
 ER_INLINE vec4 er_to_working(vec4 c, int transfer) {
@@ -421,11 +429,22 @@ ER_INLINE vec4 er_to_working(vec4 c, int transfer) {
     return vec4(l * c.w, c.w);
 }
 
-/// The working space to what's written out: HLG for the export, or Rec.709 for a screen without HDR (SDR white
-/// stays white; brighter highlights are clipped at it, as on a display with no headroom).
+/// The working space to what's written out: HLG for the export, linear light for an HDR screen (SDR white at 1, the
+/// highlights above it for the screen's headroom), or Rec.709 for a screen without HDR (SDR white stays white;
+/// brighter highlights are clipped at it, as on a display with no headroom).
 ER_INLINE vec4 er_from_working(vec4 c, int hdr) {
     vec3 v = er_unpremultiply(c);
     if (hdr == ER_HDR_HLG) return vec4(er_linear_to_hlg(v) * c.w, c.w);
+    if (hdr == ER_HDR_SCREEN_PQ) {
+        vec3 n = vec3(max(v.x, 0.0), max(v.y, 0.0), max(v.z, 0.0)) * 203.0;
+        return vec4(vec3(er_nits_to_pq(n.x), er_nits_to_pq(n.y), er_nits_to_pq(n.z)) * c.w, c.w);
+    }
+    if (hdr == ER_HDR_SCREEN) {
+        vec3 e = er_2020_to_709(v);
+        // Colours outside Rec.709 kept as they are would be negative; the screen's colour space has room for them,
+        // but not every compositor takes them, so they're brought to its edge.
+        return vec4(vec3(max(e.x, 0.0), max(e.y, 0.0), max(e.z, 0.0)) * c.w, c.w);
+    }
     vec3 s = er_2020_to_709(v);
     s = vec3(er_clamp01(s.x), er_clamp01(s.y), er_clamp01(s.z));
     return vec4(vec3(er_linear_to_709(s.x), er_linear_to_709(s.y), er_linear_to_709(s.z)) * c.w, c.w);

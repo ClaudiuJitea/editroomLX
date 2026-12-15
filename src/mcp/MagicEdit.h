@@ -2,6 +2,7 @@
 // the Mac applies it at the end of its cursor animation (`apply(_, 1)`).
 #pragma once
 #include "model/Project.h"
+#include <cmath>
 #include <functional>
 #include <variant>
 
@@ -30,7 +31,24 @@ struct MagicEdit {
 
     static MagicEdit place(std::vector<Clip> clips, std::optional<Uuid> asset);
     static MagicEdit change(std::optional<Uuid> clip, QString label, std::function<void(Project&)> body);
-    void apply(Project& p) const;
+    void apply(Project& p) const { apply(p, 1); }
+    /// Applies the edit `progress` of the way through (MagicEdit.apply(_, p)): a trim's edge, a move, a level or a
+    /// fade follows the drag, a title is typed a letter at a time, and the rest happens at the end (a transition at
+    /// 85%, as its menu item is clicked).
+    void apply(Project& p, double progress) const;
+    /// What the cursor's tag says while it does this, `progress` of the way through ("Trim", "−6 dB", "Hel|").
+    QString tagLabel(double progress = 1) const;
+    /// How long the drag or click itself takes, in seconds.
+    double performTime() const;
+    /// Every clip it works on (MagicEdit.clipIDs).
+    std::vector<Uuid> clipIDs() const;
+    /// MagicEase.inOut: slow out, slow in.
+    static double easeInOut(double x) { return x < 0.5 ? 4 * x * x * x : 1 - std::pow(-2 * x + 2, 3) / 2; }
+    /// A grade's value for a key (MagicGradeKey.value): none is 0.
+    static double gradeValue(const std::optional<ColorGrade>& g, MagicGradeKey key) {
+        if (!g) return 0;
+        return key == MagicGradeKey::exposure ? g->exposure : key == MagicGradeKey::contrast ? g->contrast : g->saturation;
+    }
 };
 
 } // namespace er

@@ -5,6 +5,8 @@
 // undo step, and what it said is shown. AgentConnect adds Editroom to Claude Code (`claude mcp add`) and
 // to Codex (`~/.codex/config.toml`) for people's own sessions.
 #pragma once
+#include <QElapsedTimer>
+#include <cmath>
 #include "MagicMentions.h"
 #include "MCPServer.h"
 #include "MCPTools.h"
@@ -50,6 +52,19 @@ public:
     /// The tab in front (Magic works on it; switching tabs waits while it does).
     void setController(Controller& c) { if (!running()) c_ = &c; }
     QString status() const { return status_; }
+    /// The AI working now (or last).
+    Kind kind() const { return kind_; }
+    /// "Opus 5.5 · Low": the model and how hard it thinks (MagicAgent.modelLabel).
+    QString modelLabel(Kind k) const;
+    static QString effortName(const QString& e);
+    /// The last run's model and how long it took, for the note: "Opus 5.5 · Low · 54s".
+    QString detail() const { return QStringLiteral("%1 · %2s").arg(runDetail_).arg(int(std::round(lastSeconds_))); }
+    /// Editroom's connection is open to AI apps and this one has Editroom added (MagicAgent.connected).
+    bool connected(Kind k) const;
+    /// Connecting it from the Magic panel: AI apps are let in, and Editroom is added to the app's settings.
+    bool connectApp(Kind k, QString* error = nullptr);
+    /// What's being typed in the Magic box, kept while it's closed and cleared when it's sent.
+    QString prompt;
 
 signals:
     void statusChanged(const QString& status);
@@ -79,6 +94,9 @@ private:
     QByteArray pending_, errors_;
     QString lastMessage_, failure_, status_, request_;
     bool stopped_ = false;
+    QElapsedTimer started_;
+    QString runDetail_;
+    double lastSeconds_ = 0;
 };
 
 namespace AgentConnect {

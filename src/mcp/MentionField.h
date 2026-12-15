@@ -4,6 +4,7 @@
 #pragma once
 #include "MagicMentions.h"
 #include <QPlainTextEdit>
+#include <functional>
 
 class QListWidget;
 
@@ -29,6 +30,9 @@ class MentionField : public QPlainTextEdit {
 public:
     MentionField(const EditorModel& model, QWidget* parent = nullptr);
     bool listShown() const;
+    /// No list open: ↑ and ↓ ask this first (Magic's history: ↑ in an empty box brings back the last prompt); false
+    /// lets the key move the cursor as usual.
+    std::function<bool(bool back)> recall;
 signals:
     /// Return with the list closed (Shift+Return is a new line).
     void submitted();

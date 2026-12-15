@@ -42,10 +42,15 @@ public:
     /// read-back frame is painted. EDITROOM_PRESENT=0 always paints.
     void updatePresenting();
     bool presenting() const;
+    /// Whether this viewer's screen is in HDR mode (HdrScreens), as last told to the player.
+    bool hdrScreen() const { return hdrScreen_; }
 private:
     std::unique_ptr<QVulkanInstance> vulkan_;
     QWindow* present_ = nullptr;
     QWidget* presentBox_ = nullptr;
+    bool hdrScreen_ = false;
+    /// Tells the player whether the screen the viewer is on is in HDR mode.
+    void updateHdrScreen();
     /// The one visual clip in the selection, which dragging in the viewer moves.
     std::optional<Clip> target() const;
     void drawEmptyPrompt(QPainter& p, const QRectF& r);

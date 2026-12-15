@@ -63,6 +63,7 @@ QString signed2(double v) { return QString::asprintf("%+.2f", v); }
 } // namespace
 
 InspectorPanel::InspectorPanel(Controller& c, QWidget* parent) : QWidget(parent), c_(c) {
+    setObjectName(QStringLiteral("inspector"));
     setAutoFillBackground(false);
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);

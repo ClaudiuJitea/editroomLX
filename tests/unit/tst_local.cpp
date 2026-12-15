@@ -19,6 +19,7 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTest>
+#include <QElapsedTimer>
 
 using namespace er;
 
@@ -376,6 +377,259 @@ private slots:
         MagicShow::stopAll();
         QVERIFY(over && !finished);
         QCOMPARE(c.model().project().clips.size(), p.clips.size());
+    }
+
+    /// Grades are made on cards over the Inspector: the card slides in, its sliders are dragged and its look picked,
+    /// and the clip is graded only as the card leaves for it. The swarm's timeline ends fitted to the finished cut.
+    /// An AI's show: a click or key skips to the end, its edit kept.
+    void gradeCards() {
+        Controller c;
+        std::vector<MediaAsset> as;
+        const Project p = threeShots(as);
+        c.model().mutate([&](Project& q) { q = p; });
+        QWidget window;
+        window.resize(1300, 800);
+        auto* inspector = new QWidget(&window);
+        inspector->setObjectName(QStringLiteral("inspector"));
+        inspector->setGeometry(980, 40, 320, 440);
+        auto* canvas = new TimelineCanvas(c, &window);
+        canvas->setGeometry(0, 500, 1300, 300);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTest::qWait(30);
+        const Clip* first = nullptr;
+        for (const auto& cl : c.model().project().clips) if (cl.kind == ClipKind::video && (!first || cl.start < first->start)) first = &cl;
+        QVERIFY(first);
+        const Uuid id = first->id;
+        auto grade = [&](MagicGradeKey key, double to) {
+            MagicEdit e;
+            e.kind = MagicEdit::Kind::grade;
+            e.clip = id;
+            e.key = key;
+            e.to = to;
+            return e;
+        };
+        MagicEdit look;
+        look.kind = MagicEdit::Kind::look;
+        look.clip = id;
+        look.text = QStringLiteral("Film print");
+        MagicPlan plan{c.model().project(), {{look, {}, 0}, {grade(MagicGradeKey::exposure, 0.6), {}, 0.05}, {grade(MagicGradeKey::contrast, 20), {}, 0.1}}};
+        const size_t undo = c.model().undoDepth();
+        bool over = false, finished = false, sawCard = false, gradedEarly = false;
+        MagicShow::play(c, plan, [&](bool f) { finished = f; over = true; });
+        QVERIFY(MagicShow::running());
+        QVERIFY(MagicShow::startZoom() > 0);
+        QElapsedTimer guard;
+        guard.start();
+        while (!over && guard.elapsed() < 10000) {
+            QTest::qWait(15);
+            const auto shown = MagicShow::cardsShown();
+            if (!shown.empty() && !sawCard) {
+                sawCard = shown.front() == id;
+                const Clip* now = c.model().project().clip(id);
+                gradedEarly = now && now->grade && now->grade->exposure != 0;
+                if (const QString dir = qEnvironmentVariable("ER_SHOTS"); !dir.isEmpty()) {
+                    QTest::qWait(qEnvironmentVariableIntValue("ER_CARD_WAIT") > 0 ? qEnvironmentVariableIntValue("ER_CARD_WAIT") : 260);
+                    window.grab().save(dir + QStringLiteral("/magic-grade-card.png"));
+                }
+            }
+        }
+        QVERIFY(over && finished);
+        QVERIFY(sawCard);
+        QVERIFY(!gradedEarly);
+        const Clip* done = c.model().project().clip(id);
+        QVERIFY(done && done->grade);
+        QCOMPARE(done->grade->exposure, 0.6);
+        QCOMPARE(done->grade->contrast, 20.0);
+        QCOMPARE(done->grade->look, std::optional<QString>(QStringLiteral("Film print")));
+        QCOMPARE(c.model().undoDepth(), undo + 1);
+        // Zoomed out to the finished cut as the cursors went home.
+        const double fit = (c.model().view().viewWidth - 80) / c.model().project().duration();
+        QVERIFY(std::abs(c.model().view().pps - fit) < 0.5);
+        QTRY_VERIFY(!MagicShow::running());
+        c.model().undo();
+        // An AI's edit: a key skips to the end and the edit stands.
+        over = finished = false;
+        MagicShow::play(c, plan, [&](bool f) { finished = f; over = true; }, MagicShow::Performer{QStringLiteral("Claude"), MagicShow::color(QStringLiteral("Claude"))});
+        QVERIFY(MagicShow::running());
+        QTest::qWait(30);
+        QTest::keyClick(&window, Qt::Key_A);
+        QTRY_VERIFY_WITH_TIMEOUT(over, 3000);
+        QVERIFY(finished);
+        QCOMPARE(c.model().project().clip(id)->grade->exposure, 0.6);
+        QTRY_VERIFY(!MagicShow::running());
+    }
+
+    /// The cursors' touches: each says what it's doing ("Trim", "−6 dB", "Fade in", "✂ Cut", the title typed a letter at
+    /// a time), a trim's edge follows the drag, the timeline lights what's held (the edge, the level, the fade handle,
+    /// snap lines, the blade's line), a clip being placed is carried as its picture, and a transition is picked
+    /// from a menu.
+    void cursorTouches() {
+        Controller c;
+        std::vector<MediaAsset> as;
+        const Project p = threeShots(as);
+        Uuid titles;
+        c.model().mutate([&](Project& q) { q = p; titles = q.addTrack(TrackKind::video); });
+        QWidget window;
+        window.resize(1300, 800);
+        auto* canvas = new TimelineCanvas(c, &window);
+        canvas->setGeometry(0, 500, 1300, 300);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTest::qWait(30);
+        std::vector<const Clip*> v, a;
+        for (const auto& cl : c.model().project().clips) (cl.kind == ClipKind::video ? v : a).push_back(&cl);
+        QCOMPARE(v.size(), size_t(3));
+        auto byStart = [](const Clip* x, const Clip* y) { return x->start < y->start; };
+        std::sort(v.begin(), v.end(), byStart);
+        std::sort(a.begin(), a.end(), byStart);
+        MagicEdit trim;
+        trim.kind = MagicEdit::Kind::trimTail;
+        trim.ids = {v[2]->id};
+        trim.from = v[2]->end();
+        trim.to = v[2]->end() - 1.5;
+        MagicEdit gain;
+        gain.kind = MagicEdit::Kind::gain;
+        gain.clip = a[0]->id;
+        gain.from = 0;
+        gain.to = -6;
+        MagicEdit fade;
+        fade.kind = MagicEdit::Kind::fadeIn;
+        fade.clip = v[0]->id;
+        fade.to = 0.8;
+        MagicEdit blade;
+        blade.kind = MagicEdit::Kind::blade;
+        blade.ids = {v[1]->id};
+        blade.at = v[1]->start + 1;
+        blade.pieces = {{v[1]->id, newUuid()}};
+        MagicEdit dissolve;
+        dissolve.kind = MagicEdit::Kind::transition;
+        dissolve.clip = v[1]->id;
+        dissolve.transition.kind = TransitionKind::dissolve;
+        Clip title(titles, ClipKind::text, 0, 2);
+        title.text.string = QString();
+        auto place = MagicEdit::place({title}, std::nullopt);
+        MagicEdit typing;
+        typing.kind = MagicEdit::Kind::type;
+        typing.clip = title.id;
+        typing.text = QStringLiteral("Hello");
+        MagicPlan plan{c.model().project(), {{trim, {}, 0}, {gain, {}, 0.02}, {fade, {}, 0.04}, {blade, {}, 0.06}, {dissolve, {3}, 0.02}, {place, {}, 0.08}, {typing, {5}, 0}}};
+        bool over = false, finished = false;
+        QSet<QString> seen;
+        bool midTrim = false, rightLit = false, gainLit = false, fadeLit = false, cutLine = false, snap = false, carried = false, menu = false;
+        MagicShow::play(c, plan, [&](bool f) { finished = f; over = true; });
+        QVERIFY(MagicShow::running());
+        QElapsedTimer guard;
+        guard.start();
+        while (!over && guard.elapsed() < 15000) {
+            QTest::qWait(10);
+            for (const QString& tag : MagicShow::tags()) seen.insert(tag);
+            if (!rightLit && canvas->magicMarks().right.size() && !qEnvironmentVariableIsEmpty("ER_SHOTS")) {
+                QTest::qWait(90);
+                window.grab().save(qEnvironmentVariable("ER_SHOTS") + QStringLiteral("/magic-touch-trim.png"));
+            }
+            const auto& m = canvas->magicMarks();
+            rightLit |= m.right.count(trim.ids.front()) > 0;
+            gainLit |= m.gain.count(*gain.clip) > 0;
+            fadeLit |= m.fadeIn.count(*fade.clip) > 0;
+            cutLine |= !m.cuts.empty();
+            snap |= !m.snaps.empty();
+            const QString shots = qEnvironmentVariable("ER_SHOTS");
+            if (!carried && MagicShow::carrying() && !shots.isEmpty()) { QTest::qWait(120); window.grab().save(shots + QStringLiteral("/magic-touch-place.png")); }
+            if (!menu && MagicShow::menuOpen() && !shots.isEmpty()) { QTest::qWait(140); window.grab().save(shots + QStringLiteral("/magic-touch-menu.png")); }
+            carried |= MagicShow::carrying();
+            menu |= MagicShow::menuOpen();
+            if (const Clip* now = c.model().project().clip(trim.ids.front())) midTrim |= now->end() < trim.from - 0.05 && now->end() > trim.to + 0.05;
+        }
+        QVERIFY(over && finished);
+        for (const char* want : {"Trim", "Fade in", "✂ Cut", "Dissolve", "Title", "Hello"}) QVERIFY2(seen.contains(QString::fromUtf8(want)), want);
+        QVERIFY(seen.contains(QStringLiteral("−6 dB")));
+        // Typed a letter at a time.
+        QVERIFY(seen.contains(QStringLiteral("He|")) || seen.contains(QStringLiteral("Hel|")) || seen.contains(QStringLiteral("Hell|")));
+        QVERIFY(midTrim);
+        QVERIFY(rightLit && gainLit && fadeLit && cutLine && snap);
+        QVERIFY(carried && menu);
+        // Marks gone once it's over; the edit is one undo step.
+        QVERIFY(canvas->magicMarks() == TimelineCanvas::MagicMarks{});
+        QVERIFY(c.model().project().clip(title.id) && c.model().project().clip(title.id)->text.string == QLatin1String("Hello"));
+        QVERIFY(c.model().project().clip(*dissolve.clip)->transitionIn);
+        QCOMPARE(c.model().project().clip(*dissolve.clip)->transitionIn->kind, TransitionKind::dissolve);
+        QTRY_VERIFY(!MagicShow::running());
+    }
+
+    /// The cursors' paths and pace: a swarm is stretched to last about seven seconds (a small edit isn't); a cursor
+    /// swings out of the button on a curve, not a straight line.
+    void cursorPaths() {
+        Controller c;
+        std::vector<MediaAsset> as;
+        const Project p = threeShots(as);
+        c.model().mutate([&](Project& q) { q = p; });
+        QWidget window;
+        window.resize(1300, 800);
+        auto* canvas = new TimelineCanvas(c, &window);
+        canvas->setGeometry(0, 500, 1300, 300);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTest::qWait(30);
+        std::vector<Uuid> ids;
+        for (const auto& cl : c.model().project().clips) ids.push_back(cl.id);
+        // A swarm's worth: a fade in and out and a level on every clip.
+        MagicPlan many{c.model().project(), {}};
+        for (const auto& id : ids) {
+            MagicEdit in, out, gain;
+            in.kind = MagicEdit::Kind::fadeIn;
+            out.kind = MagicEdit::Kind::fadeOut;
+            gain.kind = MagicEdit::Kind::gain;
+            in.clip = out.clip = gain.clip = id;
+            in.to = out.to = 0.4;
+            gain.to = -3;
+            many.tasks.push_back({in, {}, 0});
+            many.tasks.push_back({out, {}, 0});
+            many.tasks.push_back({gain, {}, 0});
+        }
+        QVERIFY(many.tasks.size() > 6);
+        bool over = false;
+        QElapsedTimer took;
+        took.start();
+        MagicShow::play(c, many, [&](bool) { over = true; });
+        QVERIFY(MagicShow::running());
+        const double planned = MagicShow::plannedLength(), wall = MagicShow::wallLength();
+        QVERIFY2(planned < wall, qPrintable(QStringLiteral("%1 %2").arg(planned).arg(wall)));
+        QVERIFY2(std::abs(wall - MagicShow::targetLength) < 0.25, qPrintable(QString::number(wall)));
+        QTRY_VERIFY_WITH_TIMEOUT(over, 12000);
+        QVERIFY2(took.elapsed() > 6000 && took.elapsed() < 9000, qPrintable(QString::number(took.elapsed())));
+        const Project made = c.model().project();
+        for (const auto& id : ids) QVERIFY(made.clip(id)->fadeIn > 0.39 && made.clip(id)->fadeOut > 0.39);
+        QTRY_VERIFY(!MagicShow::running());
+
+        // One edit: played as it is, the cursor's first trip a curve.
+        c.model().undo();
+        MagicEdit one;
+        one.kind = MagicEdit::Kind::fadeIn;
+        one.clip = ids.back();
+        one.to = 0.5;
+        over = false;
+        MagicShow::play(c, MagicPlan{c.model().project(), {{one, {}, 0}}}, [&](bool) { over = true; });
+        QCOMPARE(MagicShow::plannedLength(), MagicShow::wallLength());
+        std::vector<QPointF> path;
+        while (!over) {
+            const auto at = MagicShow::cursorPositions();
+            if (at.size() == 1) path.push_back(at.front());
+            QTest::qWait(5);
+        }
+        QVERIFY(path.size() > 6);
+        // Off the straight line from where it set out to where it took hold.
+        const QPointF a = path.front();
+        QPointF b = a;
+        for (const auto& q : path) if (QLineF(a, q).length() > QLineF(a, b).length()) b = q;
+        double off = 0;
+        const QLineF chord(a, b);
+        for (const auto& q : path) {
+            const double cross = std::abs((b.x() - a.x()) * (q.y() - a.y()) - (b.y() - a.y()) * (q.x() - a.x()));
+            off = std::max(off, cross / std::max(1.0, chord.length()));
+        }
+        QVERIFY2(off > 8, qPrintable(QString::number(off)));
+        QTRY_VERIFY(!MagicShow::running());
     }
 
     /// The thinking scene: Looking, Analyzing, Thinking (with the cut sketched), the editor locked meanwhile; Esc

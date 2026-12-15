@@ -37,6 +37,18 @@ public:
     std::optional<QRectF> rect(const Clip& c, const Project& in) const;
     /// The timeline on screen, for Magic's cursors (none when there isn't one).
     static TimelineCanvas* current();
+    /// What Magic's cursors have hold of (MagicMarks): clips shown selected, the edge, level or fade handle being
+    /// dragged lit, snap guides as clips land, and the blade's line.
+    struct MagicMarks {
+        struct Line { double time = 0; Uuid clip; bool operator==(const Line&) const = default; };
+        IdSet selected, left, right, gain, fadeIn, fadeOut;
+        std::vector<Line> snaps, cuts;
+        bool operator==(const MagicMarks&) const = default;
+    };
+    void setMagicMarks(const MagicMarks& m) { if (m == magicMarks_) return; magicMarks_ = m; update(); }
+    const MagicMarks& magicMarks() const { return magicMarks_; }
+    /// Where the gain line sits for a level, as a fraction of the clip's height from its top.
+    static double magicGainNorm(double db) { return gainNorm(db); }
     /// The wheel and pinch from the track headers beside it scroll and zoom it too.
     void scrollBy(QWheelEvent* e) { wheelEvent(e); }
 
@@ -130,7 +142,16 @@ private:
     void drawWaveform(QPainter& ctx, const Clip& c, const QRectF& r, const QRectF& visible);
     static void drawImage(QPainter& ctx, const QImage& img, const QRectF& fill);
     static void drawGradeWheel(QPainter& ctx, QPointF centre, double radius);
-    QImage graded(const QImage& img, const std::optional<ColorGrade>& grade);
+    /// How a clip's thumbnails are coloured: a Log clip's camera settings, its grade, then Hue/Saturation and Levels
+    /// (TimelineCanvas.graded), worked out once per clip drawn.
+    struct ThumbLook {
+        std::shared_ptr<const std::vector<float>> camera, cube;
+        std::vector<float> adjust;
+        QString key;
+        bool none() const { return !camera && !cube && adjust.empty(); }
+    };
+    ThumbLook thumbLook(const Clip& c);
+    QImage graded(const QImage& img, const ThumbLook& look);
     std::optional<Uuid> markerHit(QPointF p) const;
     std::optional<bool> rangeEdgeHit(QPointF p) const;
     double markerLabelWidth(const Marker& m) const;
@@ -146,6 +167,7 @@ private:
     std::optional<QString> fileGhostLabel_;
     std::optional<std::pair<Uuid, Zone>> hover_;
     std::optional<double> snapLine_;
+    MagicMarks magicMarks_;
     std::optional<double> scrubReadout_;
     /// Alt held during a move: drop copies instead of moving the clips.
     bool duplicating_ = false;

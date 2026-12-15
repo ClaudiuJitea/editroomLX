@@ -19,6 +19,9 @@ struct MagicPlan {
     std::vector<MagicTask> tasks;
     /// The project once every edit is made.
     Project result() const;
+    /// The steps a person would take (MagicPlan.inSteps): a trim or delete of several clips becomes one per clip and
+    /// its linked sound, side by side a touch apart, so each gets its own cursor.
+    MagicPlan inSteps() const;
 };
 
 /// Repeatable randomness, so the same media always gives the same cut.

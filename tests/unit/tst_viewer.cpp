@@ -3,6 +3,8 @@
 #include "ui/Controller.h"
 #include "ui/PreviewPanel.h"
 #include "ui/Theme.h"
+#include "ui/HdrScreens.h"
+#include <QScreen>
 #include <QApplication>
 #include <QFile>
 #include <QLineEdit>
@@ -157,6 +159,23 @@ private slots:
         QVERIFY(m().viewerOnly());
         m().toggleViewerFullScreen();
         QCOMPARE(spy.count(), 2);
+    }
+
+    /// The viewer follows its screen's HDR switch (HdrScreens): on, an HDR project goes to an HDR swapchain where
+    /// the desktop takes one; a screen the desktop didn't name counts when any screen is HDR.
+    void followsTheScreensHdr() {
+        Viewer* v = panel->viewer();
+        const QString name = v->screen() ? v->screen()->name() : QString();
+        HdrScreens::instance().setForTest({{name, true}});
+        QVERIFY(v->hdrScreen());
+        HdrScreens::instance().setForTest({{name, false}});
+        QVERIFY(!v->hdrScreen());
+        HdrScreens::instance().setForTest({{QStringLiteral("elsewhere-1"), true}});
+        QVERIFY(v->hdrScreen());
+        HdrScreens::instance().setForTest({{QStringLiteral("elsewhere-1"), false}});
+        QVERIFY(!v->hdrScreen());
+        HdrScreens::instance().setForTest({});
+        QVERIFY(!v->hdrScreen());
     }
 };
 

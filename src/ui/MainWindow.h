@@ -10,7 +10,11 @@
 class QLabel;
 class QSplitter;
 
+class QHBoxLayout;
+
 namespace er {
+
+class ExportProgressPill;
 
 class LibraryPanel;
 class PreviewPanel;
@@ -30,6 +34,8 @@ public:
     TimelinePanel* timeline() const { return timeline_; }
     void rebuildMenus();
     void applyTheme();
+    /// Puts the app's Magic button (and its status line, before it) in the title strip, in place of the plain one.
+    void setMagicButton(QWidget* button, QWidget* status);
 
 signals:
     /// The Magic button (the Magic panel lives with the MCP server and agents).
@@ -58,6 +64,7 @@ private:
     bool wasFullScreen_ = false;
     QWidget* strip_ = nullptr;
     QWidget* magicButton_ = nullptr;
+    QHBoxLayout* magicHost_ = nullptr;
     void showExport();
     void showAbout();
     Workspace& w_;
@@ -65,7 +72,8 @@ private:
     ShortcutStore keys_;
     QWidget* editor_ = nullptr;
     QWidget* tabs_ = nullptr;
-    QLabel* exportPill_ = nullptr;
+    ExportProgressPill* exportPill_ = nullptr;
+    QHBoxLayout* pillHost_ = nullptr;
     LibraryPanel* library_ = nullptr;
     PreviewPanel* preview_ = nullptr;
     InspectorPanel* inspector_ = nullptr;

@@ -262,6 +262,10 @@ void MentionField::keyPressEvent(QKeyEvent* e) {
         emit submitted();
         return;
     }
+    if ((e->key() == Qt::Key_Up || e->key() == Qt::Key_Down) && e->modifiers() == Qt::NoModifier && recall && recall(e->key() == Qt::Key_Up)) {
+        moveCursor(QTextCursor::End);
+        return;
+    }
     QPlainTextEdit::keyPressEvent(e);
 }
 

@@ -1,4 +1,5 @@
 #include "PreviewPanel.h"
+#include "HdrScreens.h"
 #include <QGuiApplication>
 #include <QPlatformSurfaceEvent>
 #include "LevelMeter.h"
@@ -151,6 +152,12 @@ void Viewer::updatePresenting() {
         c_.engine().setPresentRegion((place.left() - pic.left()) / pic.width(), (place.top() - pic.top()) / pic.height(),
                                      (place.right() + 1 - pic.left()) / pic.width(), (place.bottom() + 1 - pic.top()) / pic.height());
     presentBox_->setVisible(wanted);
+    // The screen may have changed too (the window moved to another one).
+    if (window() && window()->windowHandle() && !property("hdrWatch").toBool()) {
+        setProperty("hdrWatch", true);
+        connect(window()->windowHandle(), &QWindow::screenChanged, this, [this] { updateHdrScreen(); });
+    }
+    updateHdrScreen();
     c_.engine().setPresenting(wanted && ready);
 }
 
@@ -164,6 +171,15 @@ Viewer::Viewer(Controller& c, QWidget* parent) : QWidget(parent), c_(c) {
     connect(&c_.model(), &EditorModel::selectionChanged, this, [this] { updatePresenting(); update(); });
     connect(&c_.model(), &EditorModel::playingChanged, this, [this] { updatePresenting(); update(); });
     connect(&c_.model(), &EditorModel::playheadChanged, this, [this] { if (maskClip()) update(); });
+    // An HDR project is shown with the screen's headroom while the screen is in HDR mode (the Mac's EDR viewer).
+    connect(&HdrScreens::instance(), &HdrScreens::changed, this, [this] { updateHdrScreen(); });
+}
+
+void Viewer::updateHdrScreen() {
+    const bool on = HdrScreens::instance().on(screen());
+    if (on == hdrScreen_) return;
+    hdrScreen_ = on;
+    c_.engine().setHdrScreen(on);
 }
 
 QRectF Viewer::picture() const {

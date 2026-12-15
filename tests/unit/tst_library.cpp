@@ -112,6 +112,29 @@ private slots:
         settle();
         // No transcripts: nothing says it.
         QVERIFY(grid()->items().empty());
+        // A clip that says it: found, with what it says around the words under it (SaidLine), in both layouts.
+        c->media().setTranscripts([](const QString& path) -> std::optional<Transcript> {
+            if (!path.contains(QStringLiteral("main"))) return std::nullopt;
+            Transcript t;
+            double at = 0;
+            for (const char* w : {"well", "hello", "there", "everyone"}) { t.words.push_back({at, at + 0.4, QString::fromLatin1(w)}); at += 0.5; }
+            return t;
+        });
+        field->clear();
+        field->setText(QStringLiteral("\"hello\""));
+        settle();
+        QCOMPARE(grid()->items().size(), size_t(1));
+        const auto& found = grid()->items().front();
+        QVERIFY(found.said.has_value());
+        QCOMPARE(found.said->match.toLower(), QStringLiteral("hello"));
+        QVERIFY(found.saidH > 0);
+        setMediaLayout(MediaLayout::list);
+        emit m().mediaSelectionChanged();
+        settle();
+        QVERIFY(grid()->items().front().said.has_value());
+        setMediaLayout(MediaLayout::thumbnails);
+        emit m().mediaSelectionChanged();
+        c->media().setTranscripts([](const QString&) { return std::optional<Transcript>(); });
         field->clear();
         settle();
     }

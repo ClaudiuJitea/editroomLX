@@ -14,6 +14,8 @@
 #include <QStandardPaths>
 #include <QLabel>
 #include <QTest>
+#include <QTimer>
+#include <QMenu>
 #include <cmath>
 
 using namespace er;
@@ -171,6 +173,19 @@ private slots:
         eye->click();
         settle();
         QVERIFY(clip(video).mask && !clip(video).mask->on);
+        // Levels' ⋯ menu, in the Mac's words: Copy Levels, Paste Levels, a divider, Reset, Remove Effect.
+        GlyphMenuButton* more = nullptr;
+        for (auto* b : section("Levels")->findChildren<GlyphMenuButton*>()) if (b->toolTip() == QLatin1String("Levels options")) more = b;
+        QVERIFY(more);
+        QStringList items;
+        QTimer::singleShot(100, [&items] {
+            if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                for (QAction* a : menu->actions()) items << (a->isSeparator() ? QStringLiteral("-") : a->text());
+                menu->close();
+            }
+        });
+        more->click();
+        QCOMPARE(items, (QStringList{"Copy Levels", "Paste Levels", "-", "Reset", "Remove Effect"}));
         m().mutate([&](Project& p) {
             Clip& v = p.clips[*p.index(video)];
             v.mask.reset(); v.levels.reset(); v.blend.reset(); v.grain.reset(); v.greenScreen.reset(); v.hueSaturation.reset();

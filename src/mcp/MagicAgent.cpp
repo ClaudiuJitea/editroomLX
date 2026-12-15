@@ -37,8 +37,10 @@ QString MagicAgent::cli(Kind k) {
 std::vector<MagicAgent::ModelOption> MagicAgent::models(Kind k) const {
     if (k == Kind::claude) {
         const QStringList efforts{"low", "medium", "high", "xhigh", "max"};
-        return {{"claude-opus-5-5", "Opus 5.5", "Best edits", efforts, {}}, {"claude-sonnet-5-5", "Sonnet 5.5", "Fast", efforts, {}},
-                {"claude-haiku-5-5", "Haiku 5.5", "Fastest", efforts, {}}, {"claude-fable-5-2", "Fable 5.2", "Most capable", efforts, {}}};
+        // Medium unless picked, as on the Mac (ModelOption.defaultEffort).
+        const QString m = QStringLiteral("medium");
+        return {{"claude-opus-5-5", "Opus 5.5", "Best edits", efforts, m}, {"claude-sonnet-5-5", "Sonnet 5.5", "Fast", efforts, m},
+                {"claude-haiku-5-5", "Haiku 5.5", "Fastest", efforts, m}, {"claude-fable-5-2", "Fable 5.2", "Most capable", efforts, m}};
     }
     if (k == Kind::gemini) {
         // The Antigravity CLI names each model with its effort ("gemini-4-neon-medium").
@@ -83,6 +85,44 @@ QString MagicAgent::effort(Kind k) const {
     const QString saved = QSettings().value(QStringLiteral("magicEffort.") + rawValue(k)).toString();
     for (const auto& o : models(k)) if (o.id == m) return o.efforts.contains(saved) ? saved : o.defaultEffort;
     return {};
+}
+
+QString MagicAgent::effortName(const QString& e) {
+    if (e == QLatin1String("xhigh")) return QStringLiteral("Extra high");
+    if (e.isEmpty()) return e;
+    return e.left(1).toUpper() + e.mid(1);
+}
+
+QString MagicAgent::modelLabel(Kind k) const {
+    const QString id = model(k);
+    QString name = id.isEmpty() ? QStringLiteral("Default") : id;
+    for (const auto& o : models(k)) if (o.id == id) name = o.name;
+    const QString e = effort(k);
+    return e.isEmpty() ? name : name + QStringLiteral(" · ") + effortName(e);
+}
+
+bool MagicAgent::connected(Kind k) const {
+    if (!server_.enabled()) return false;
+    switch (k) {
+    case Kind::claude: return AgentConnect::claudeCodeConnected();
+    case Kind::chatgpt: return AgentConnect::codexConnected();
+    case Kind::gemini: return AgentConnect::antigravityConnected();
+    }
+    return false;
+}
+
+bool MagicAgent::connectApp(Kind k, QString* error) {
+    // Connecting an AI here means letting AI apps in.
+    if (!server_.enabled()) {
+        server_.setEnabled(true);
+        QSettings().setValue(QStringLiteral("agentsEnabled"), true);
+    }
+    switch (k) {
+    case Kind::claude: return AgentConnect::claudeCodeConnected() || AgentConnect::connectClaudeCode(error);
+    case Kind::chatgpt: return AgentConnect::codexConnected() || AgentConnect::connectCodex(error);
+    case Kind::gemini: return AgentConnect::antigravityConnected() || AgentConnect::connectAntigravity(error);
+    }
+    return false;
 }
 
 void MagicAgent::setModel(Kind k, const QString& id, const QString& effort) {
@@ -381,6 +421,7 @@ void MagicAgent::start(const QString& request, Kind k) {
     }
     // Signed in already, or signs in now if the person wants to.
     stopped_ = false;
+    kind_ = k;
     status_ = name(k) + QStringLiteral(" is getting ready");
     emit statusChanged(status_);
     runHelper(exe, signedInArgs(k), [this, request, k](const QString& out) {
@@ -447,6 +488,8 @@ void MagicAgent::launch(const QString& request, Kind k) {
     c_->model().pause();
     MagicThinking::begin(*c_, name(k), MagicShow::color(name(k)));
     kind_ = k;
+    started_.start();
+    runDetail_ = modelLabel(k);
     stopped_ = false;
     lastMessage_.clear();
     failure_.clear();
@@ -577,6 +620,7 @@ void MagicAgent::readAntigravity(const QJsonObject& j) {
 
 void MagicAgent::done(int code) {
     if (!process_) return;
+    lastSeconds_ = started_.isValid() ? started_.elapsed() / 1000.0 : 0;
     process_->deleteLater();
     process_ = nullptr;
     std::vector<MagicEdit> edits = draft_ ? draft_->edits : std::vector<MagicEdit>{};

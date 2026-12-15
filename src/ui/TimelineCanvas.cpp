@@ -3,6 +3,9 @@
 #include "Symbols.h"
 #include "Theme.h"
 #include "model/ColorGrade.h"
+#include "model/Effects.h"
+#include "rendering/RenderPlan.h"
+#include "rendering/SourceColor.h"
 #include "model/Timecode.h"
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -1475,6 +1478,24 @@ void TimelineCanvas::paintEvent(QPaintEvent*) {
         ctx.setBrush(Theme::ink(0.9));
         for (double yy : {top, bottom}) ctx.drawEllipse(QPointF(sx, yy), 3, 3);
     }
+    // The Magic show's snap guides and blade lines.
+    for (const auto& line : magicMarks_.snaps) {
+        const Clip* c = project.clip(line.clip);
+        if (!c) continue;
+        auto r = rect(*c);
+        if (!r) continue;
+        const double sx = x(line.time);
+        const double top = std::max(ruler, r->top() - 4), bottom = std::min(H, r->bottom() + 4);
+        ctx.fillRect(QRectF(sx - 0.5, top, 1, bottom - top), Theme::ink(0.9));
+        ctx.setPen(Qt::NoPen);
+        ctx.setBrush(Theme::ink(0.9));
+        for (double yy : {top, bottom}) ctx.drawEllipse(QPointF(sx, yy), 3, 3);
+    }
+    for (const auto& line : magicMarks_.cuts) {
+        const Clip* c = project.clip(line.clip);
+        if (!c) continue;
+        if (auto r = rect(*c)) ctx.fillRect(QRectF(x(line.time) - 0.75, r->top() + 2, 1.5, r->height() - 4), Qt::white);
+    }
     // Marquee
     if (marquee_) {
         QColor fill = Theme::accent(), edge = Theme::accent();
@@ -1719,9 +1740,17 @@ void TimelineCanvas::drawClip(QPainter& ctx, const Clip& c, double alpha) {
     const QRectF r = full.adjusted(inset, 2, -inset, -2);
     const bool thumbs = m.thumbnails();
     const QColor base = thumbs ? Theme::clip(c.kind) : Theme::clipType(c.kind);
-    const bool selected = m.selection().count(c.id) > 0;
+    const bool selected = m.selection().count(c.id) > 0 || magicMarks_.selected.count(c.id) > 0;
     const bool hovered = hover_ && hover_->first == c.id;
     std::optional<Zone> zone = hovered ? std::optional<Zone>(hover_->second) : std::nullopt;
+    // What Magic's cursor is dragging on it.
+    if (!hovered) {
+        if (magicMarks_.left.count(c.id)) zone = Zone::left;
+        else if (magicMarks_.right.count(c.id)) zone = Zone::right;
+        else if (magicMarks_.gain.count(c.id)) zone = Zone::gain;
+        else if (magicMarks_.fadeIn.count(c.id)) zone = Zone::fadeIn;
+        else if (magicMarks_.fadeOut.count(c.id)) zone = Zone::fadeOut;
+    }
     // Hovering a selected clip's edge shows that edge on every selected clip too, since a drag trims them all;
     // and while trimming, every clip being trimmed keeps its edge lit.
     if (!hovered && hover_ && (hover_->second == Zone::left || hover_->second == Zone::right) && m.selection().count(hover_->first)
@@ -1750,7 +1779,7 @@ void TimelineCanvas::drawClip(QPainter& ctx, const Clip& c, double alpha) {
         if (thumbs && asset) {
             const QImage still = c_.thumbnails().get(*asset, 0, 240);
             if (!still.isNull()) {
-                const QImage img = graded(still, c.grade);
+                const QImage img = graded(still, thumbLook(c));
                 const double tileW = std::max(20.0, r.height() * img.width() / std::max(1, img.height()));
                 double tx = r.left() + std::floor(std::max(0.0, visible.left() - r.left()) / tileW) * tileW;
                 ctx.setOpacity(alpha * 0.85);
@@ -1893,27 +1922,35 @@ void TimelineCanvas::drawGradeWheel(QPainter& ctx, QPointF centre, double radius
     ctx.restore();
 }
 
-/// A thumbnail with its clip's grade applied: the same 32³ colour cube the viewer and export use, on the
-/// stored values (no colour management, as the Mac's).
-QImage TimelineCanvas::graded(const QImage& img, const std::optional<ColorGrade>& grade) {
-    if (!grade || grade->isNeutral() || img.isNull()) return img;
-    auto cube = GradeBaker::cube(grade);
-    if (!cube) return img;
-    const QString key = QString::number(img.cacheKey()) + u'/'
-                      + QString::number(qHash(QByteArray(reinterpret_cast<const char*>(cube->data()), qsizetype(cube->size() * sizeof(float)))));
-    if (auto it = gradedThumbs_.find(key); it != gradedThumbs_.end()) return *it;
-    const int n = 32;
-    const std::vector<float>& lut = *cube;
-    QImage out = img.convertToFormat(QImage::Format_RGBX8888);
+TimelineCanvas::ThumbLook TimelineCanvas::thumbLook(const Clip& c) {
+    ThumbLook look;
+    const MediaRuntime* rt = c.assetID ? c_.media().runtime(*c.assetID) : nullptr;
+    // Apple Log, unless a .cube look made for Log keeps the Log picture (MediaRuntime.color(for:)), as the viewer does.
+    const bool log = rt && SourceColors::isLog(rt->color) && !(c.grade && c.grade->keepsLog());
+    if (log && c.grade && !c.grade->off)
+        look.camera = SourceColors::cameraOnRec709({c.grade->exposure, c.grade->temperature, std::min(100.0, std::max(0.0, -c.grade->highlightsLevel)) / 100});
+    if (c.grade && !c.grade->isNeutral()) look.cube = GradeBaker::cube(c.grade, log);
+    look.adjust = ClipEffectsMath::adjustTable(c.hueSaturation && c.hueSaturation->on ? c.hueSaturation : std::nullopt,
+                                               c.levels && c.levels->on ? c.levels : std::nullopt);
+    if (look.none()) return look;
+    auto hash = [](const std::vector<float>* v) {
+        return v ? qHash(QByteArrayView(reinterpret_cast<const char*>(v->data()), qsizetype(v->size() * sizeof(float)))) : size_t(0);
+    };
+    look.key = QStringLiteral("%1/%2/%3").arg(hash(look.camera.get())).arg(hash(look.cube.get())).arg(hash(look.adjust.empty() ? nullptr : &look.adjust));
+    return look;
+}
+
+namespace {
+/// One colour table (RGBA float, red fastest) over an RGBX image, trilinear, as Core Image's colour cube.
+void applyTable(QImage& out, const std::vector<float>& lut, int n) {
     for (int y = 0; y < out.height(); ++y) {
         uchar* row = out.scanLine(y);
         for (int xx = 0; xx < out.width(); ++xx) {
             uchar* px = row + xx * 4;
-            const float c[3] = {px[0] / 255.0f, px[1] / 255.0f, px[2] / 255.0f};
             int i0[3];
             float f[3];
             for (int k = 0; k < 3; ++k) {
-                const float s = std::clamp(c[k], 0.0f, 1.0f) * (n - 1);
+                const float s = std::clamp(px[k] / 255.0f, 0.0f, 1.0f) * (n - 1);
                 i0[k] = std::min(n - 2, int(s));
                 f[k] = s - float(i0[k]);
             }
@@ -1928,6 +1965,19 @@ QImage TimelineCanvas::graded(const QImage& img, const std::optional<ColorGrade>
             }
         }
     }
+}
+} // namespace
+
+/// A thumbnail as the clip will look: a Log clip's camera settings, its grade, then Hue/Saturation and Levels, with
+/// the same colour tables the viewer and export use, on the stored values (no colour management, as the Mac's).
+QImage TimelineCanvas::graded(const QImage& img, const ThumbLook& look) {
+    if (look.none() || img.isNull()) return img;
+    const QString key = QString::number(img.cacheKey()) + u'/' + look.key;
+    if (auto it = gradedThumbs_.find(key); it != gradedThumbs_.end()) return *it;
+    QImage out = img.convertToFormat(QImage::Format_RGBX8888);
+    if (look.camera) applyTable(out, *look.camera, SourceColors::cameraOnRec709Dimension);
+    if (look.cube) applyTable(out, *look.cube, GradeBaker::dimension);
+    if (!look.adjust.empty()) applyTable(out, look.adjust, ClipEffectsMath::adjustDimension);
     // Dragging a grade slider makes a new grade every frame; old ones are let go in bulk.
     if (gradedThumbs_.size() > 600) gradedThumbs_.clear();
     gradedThumbs_.insert(key, out);
@@ -1946,6 +1996,7 @@ void TimelineCanvas::drawImage(QPainter& ctx, const QImage& img, const QRectF& f
 }
 
 void TimelineCanvas::drawFilmstrip(QPainter& ctx, const Clip& c, const MediaAsset& asset, const QRectF& r, const QRectF& visible) {
+    const ThumbLook look = thumbLook(c);
     if (visible.width() <= 0 || asset.height <= 0) return;
     Thumbnails& thumbs = c_.thumbnails();
     const double aspect = double(asset.width) / asset.height;
@@ -1980,7 +2031,7 @@ void TimelineCanvas::drawFilmstrip(QPainter& ctx, const Clip& c, const MediaAsse
         while (xx < std::min(r.right(), visible.right()) && drawn < 240) {
             const double t = c.start + (xx + tileW / 2 - r.left()) / pps();
             const QImage img = frame(c.sourceTime(std::min(t, c.end())));
-            if (!img.isNull()) drawImage(ctx, graded(img, c.grade), QRectF(xx, r.top(), std::max(1.0, tileW - 1), r.height()));
+            if (!img.isNull()) drawImage(ctx, graded(img, look), QRectF(xx, r.top(), std::max(1.0, tileW - 1), r.height()));
             xx += tileW;
             ++drawn;
         }
@@ -2004,7 +2055,7 @@ void TimelineCanvas::drawFilmstrip(QPainter& ctx, const Clip& c, const MediaAsse
         const double sample = c.isFreeze() ? c.sourceStart : std::min(std::max(0.0, shown), std::max(0.0, asset.duration - 0.05));
         const QImage img = thumbs.get(asset, sample, box);
         // Frames sit side by side with a 1 px dark gap, like a contact sheet.
-        if (!img.isNull()) drawImage(ctx, graded(img, c.grade), QRectF(tx, r.top(), std::max(1.0, w - 1), r.height()));
+        if (!img.isNull()) drawImage(ctx, graded(img, look), QRectF(tx, r.top(), std::max(1.0, w - 1), r.height()));
         ++k;
         ++drawn;
     }

@@ -6,6 +6,9 @@
 #include "ui/MarkerPanel.h"
 #include "ui/Theme.h"
 #include "ui/TimelinePanel.h"
+#include "ui/TimelineCanvas.h"
+#include "rendering/RenderPlan.h"
+#include "rendering/SourceColor.h"
 #include <QApplication>
 #include <QFile>
 #include <QMimeData>
@@ -331,6 +334,74 @@ private slots:
         QApplication::sendEvent(canvas(), &dropped);
         settle();
         QCOMPARE(m().project().clips.size(), before + 1);
+    }
+
+    /// Filmstrips look as the clip will: an Apple Log clip's Exposure brightens them (it's applied in the Log
+    /// conversion, not the grade), and Hue/Saturation and Levels show too (TimelineCanvas.graded).
+    void filmstripsFollowTheLook() {
+        const QString path = QStringLiteral(ER_TEST_MEDIA "/applelog_hevc10.mov");
+        if (!QFile::exists(path)) QSKIP("no Apple Log clip");
+        Controller lc;
+        auto asset = lc.media().importFile(path);
+        QVERIFY(asset);
+        lc.model().changeLibrary([&](Project& p) { p.assets = {*asset}; });
+        auto clips = lc.model().makeClips(DragPayload::ofAsset(asset->id), 0, lc.model().project().videoTracks[0].id, lc.model().project().audioTracks[0].id);
+        QVERIFY(!clips.empty());
+        const Uuid id = clips[0].id;
+        lc.model().changeLibrary([&](Project& p) { p.clips = clips; }, true);
+        QVERIFY(lc.media().runtime(asset->id) && SourceColors::isLog(lc.media().runtime(asset->id)->color));
+        TimelinePanel tp(lc);
+        tp.resize(1000, 360);
+        tp.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tp));
+        lc.model().setView(120.0, 0.0);
+        settle();
+        TimelineCanvas* canvas = tp.findChild<TimelineCanvas*>();
+        QVERIFY(canvas);
+        // The filmstrip's lower half (the name sits at the top): its average brightness and colourfulness.
+        auto edit = [&](auto f) { lc.model().mutate([&](Project& p) { for (auto& cl : p.clips) if (cl.id == id) f(cl); }); };
+        auto measure = [&] {
+            canvas->repaint();
+            const QImage img = canvas->grab().toImage();
+            const auto r = canvas->rect(*lc.model().project().clip(id));
+            double light = 0, chroma = 0;
+            int n = 0;
+            const QRect area = r->toRect().adjusted(8, int(r->height() * 0.55), -8, -3).intersected(img.rect());
+            for (int y = area.top(); y <= area.bottom(); y += 2)
+                for (int x = area.left(); x <= area.right(); x += 3) {
+                    const QColor c = img.pixelColor(x, y);
+                    light += 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF();
+                    chroma += std::max({c.redF(), c.greenF(), c.blueF()}) - std::min({c.redF(), c.greenF(), c.blueF()});
+                    ++n;
+                }
+            return std::make_pair(light / std::max(1, n), chroma / std::max(1, n));
+        };
+        // Waits for the pictures.
+        const auto empty = measure();
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(measure().first - empty.first) > 0.01 || std::abs(measure().second - empty.second) > 0.01, 8000);
+        QTest::qWait(300);
+        const auto plain = measure();
+        edit([](Clip& cl) { ColorGrade g; g.exposure = 1.5; cl.grade = g; });
+        settle();
+        const auto brighter = measure();
+        QVERIFY2(brighter.first > plain.first + 0.04, qPrintable(QStringLiteral("%1 → %2").arg(plain.first).arg(brighter.first)));
+        edit([](Clip& cl) {
+            cl.grade.reset();
+            HueSaturation hs;
+            hs.shifts[HueSaturation::Range::master].saturation = -100;
+            cl.hueSaturation = hs;
+        });
+        settle();
+        const auto grey = measure();
+        QVERIFY2(grey.second < plain.second * 0.35 + 0.005, qPrintable(QStringLiteral("%1 → %2").arg(plain.second).arg(grey.second)));
+        edit([](Clip& cl) {
+            cl.hueSaturation.reset();
+            LevelsAdjust lv;
+            lv.white = 128;
+            cl.levels = lv;
+        });
+        settle();
+        QVERIFY(measure().first > plain.first + 0.04);
     }
 };
 
