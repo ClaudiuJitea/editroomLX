@@ -27,7 +27,7 @@ std::vector<std::pair<double, double>> AudioLevels::activity(const Uuid& trackID
     for (const auto& c : project.clips) {
         if (c.trackID != trackID || c.kind != ClipKind::audio || !c.assetID || !media.peaks) continue;
         double pps = 0;
-        const std::vector<float>* peaks = media.peaks(*c.assetID, &pps);
+        const auto peaks = media.peaks(c, &pps);
         if (!peaks || peaks->empty()) continue;
         std::optional<double> open;
         double t = c.start;
@@ -207,7 +207,8 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
         for (Clip clip : clips) {
             const auto range = clip.speedRange();
             if (!(range.second <= 32) || !(range.first >= 1.0 / 32) || !clip.assetID || !media.sound) continue;
-            auto snd = media.sound(*clip.assetID);
+            const Uuid heard = media.heard(clip);
+            auto snd = media.sound(heard);
             if (!snd) continue;
             // A transition's crossfade: the sound starts early and runs on, fading against its neighbour's.
             const AudioCrossfade x = hasTransitions ? project.audioCrossfade(clip) : AudioCrossfade();
@@ -226,7 +227,7 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
             if (clip.playsBackwards()) {
                 // The reversed sound runs from the end of the file's sound; line it up with the file's
                 // length, which a reversed clip's source time is measured from.
-                auto r = media.reversed ? media.reversed(*clip.assetID) : std::nullopt;
+                auto r = media.reversed ? media.reversed(heard) : std::nullopt;
                 const MediaAsset* a = project.asset(clip.assetID);
                 if (!r || !a) { mix(-1); continue; }
                 clip.sourceStart += r->second - a->duration;
@@ -241,7 +242,7 @@ AudioPlan AudioPlanBuilder::build(const Project& project, const AudioSources& me
             // place of the file's own sound. Until they're made it plays as it was (a rebuild follows).
             std::vector<std::pair<QString, double>> stems;
             if (clip.voiceIsolation && clip.voiceIsolation->on && !clip.playsBackwards()) {
-                auto e = media.isolated ? media.isolated(*clip.assetID) : std::nullopt;
+                auto e = media.isolated ? media.isolated(heard) : std::nullopt;
                 if (e) {
                     const auto share = clip.voiceIsolation->mix();
                     for (const auto& [path, k] : {std::make_pair(e->first.first, share.first), std::make_pair(e->first.second, share.second)})

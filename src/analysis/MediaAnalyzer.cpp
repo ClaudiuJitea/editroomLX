@@ -3,6 +3,7 @@
 #include "engine/Faces.h"
 #include "engine/SceneTagStore.h"
 #include "media/Decoder.h"
+#include "media/PlaybackGate.h"
 #include "media/Stills.h"
 #include "model/Json.h"
 #include "ui/Thumbnails.h"
@@ -173,7 +174,7 @@ void realFFTMagnitudes(const std::vector<float>& in, std::vector<float>& mag) {
 
 } // namespace
 
-std::optional<ClipAnalysis> MediaAnalyzer::clip(const QString& path, bool isImage, int orientation) {
+std::optional<ClipAnalysis> MediaAnalyzer::clip(const QString& path, bool isImage, int orientation, const std::atomic<bool>* stop) {
     const QString cache = cachePath(path, "clip");
     if (auto hit = cached(cache)) return clipFrom(*hit);
     ClipAnalysis result;
@@ -197,6 +198,7 @@ std::optional<ClipAnalysis> MediaAnalyzer::clip(const QString& path, bool isImag
         if (!dec) return std::nullopt;
         const double step = std::max(0.25, duration / 60);
         for (double t = step / 2; t < duration - 0.04; t += step) {
+            if (stop && *stop) return std::nullopt;
             auto f = dec->frameAt(t);
             if (!f) continue;
             f->orientation = orientation;
@@ -221,7 +223,7 @@ std::optional<ClipAnalysis> MediaAnalyzer::clip(const QString& path, bool isImag
     return result;
 }
 
-std::optional<MusicAnalysis> MediaAnalyzer::music(const QString& path) {
+std::optional<MusicAnalysis> MediaAnalyzer::music(const QString& path, const std::atomic<bool>* stop) {
     const QString cache = cachePath(path, "beat");
     if (auto hit = cached(cache)) {
         MusicAnalysis m;
@@ -235,7 +237,7 @@ std::optional<MusicAnalysis> MediaAnalyzer::music(const QString& path) {
     auto dec = AudioDecoder::open(path, 22050);
     if (!dec) return std::nullopt;
     std::vector<float> stereo;
-    while (dec->read(stereo, 1 << 16) > 0) {}
+    while (dec->read(stereo, 1 << 16) > 0) if (stop && *stop) return std::nullopt;
     std::vector<float> mono(stereo.size() / 2);
     for (size_t i = 0; i < mono.size(); ++i) mono[i] = 0.5f * (stereo[i * 2] + stereo[i * 2 + 1]);
     auto result = beats(mono, 22050);
@@ -246,6 +248,34 @@ std::optional<MusicAnalysis> MediaAnalyzer::music(const QString& path) {
         store(QJsonObject{{"duration", result->duration}, {"bpm", result->bpm}, {"beats", b}, {"barPhase", result->barPhase}, {"energy", e}}, cache);
     }
     return result;
+}
+
+bool MediaAnalyzer::studied(const QString& path, bool song) { return QFile::exists(cachePath(path, song ? "beat" : "clip")); }
+
+// MARK: AnalysisWarmer
+
+AnalysisWarmer& AnalysisWarmer::shared() { static AnalysisWarmer w; return w; }
+
+AnalysisWarmer::AnalysisWarmer() {
+    pool_.setMaxThreadCount(1);
+    pool_.setThreadPriority(QThread::LowestPriority);
+}
+
+void AnalysisWarmer::warm(const QString& path, bool isImage, int orientation, bool song) {
+    if (path.isEmpty() || stop_ || queued_.contains(path)) return;
+    queued_.insert(path);
+    pool_.start([this, path, isImage, orientation, song] {
+        if (stop_ || MediaAnalyzer::studied(path, song)) return;
+        PlaybackGate::waitUntilIdle(stop_);
+        if (stop_) return;
+        if (song) MediaAnalyzer::music(path, &stop_); else MediaAnalyzer::clip(path, isImage, orientation, &stop_);
+    });
+}
+
+void AnalysisWarmer::stop() {
+    stop_ = true;
+    pool_.clear();
+    pool_.waitForDone();
 }
 
 std::optional<MusicAnalysis> MediaAnalyzer::beats(const std::vector<float>& x, double rate) {

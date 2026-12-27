@@ -337,10 +337,10 @@ void LocalMagic::run(const QString& typedWithMarkers) {
     busy_ = true;
     ++run_;
     scene();
-    auto transcriptOf = [this](const Uuid& id) { return c_.media().transcript(id); };
-    auto assetsOf = [&](const IdSet& clips) {
+    auto transcriptOf = [this](const Clip& c) { return c_.media().transcript(c); };
+    auto soundsOf = [&](const IdSet& clips) {
         std::vector<Uuid> out;
-        for (const auto& c : p.clips) if (clips.count(c.id) && c.assetID) out.push_back(*c.assetID);
+        for (const auto& c : p.clips) if (clips.count(c.id) && c.assetID) out.push_back(c_.media().soundID(p.sound(c)));
         return out;
     };
     // Pauses in the talking: from what's said.
@@ -355,7 +355,7 @@ void LocalMagic::run(const QString& typedWithMarkers) {
         if (selected) only.insert(pointers.selected.begin(), pointers.selected.end());
         IdSet videos;
         for (const auto& c : p.clips) if (c.kind == ClipKind::video) videos.insert(c.id);
-        hear(assetsOf(videos), [this, only, transcriptOf] {
+        hear(soundsOf(videos), [this, only, transcriptOf] {
             perform(LocalSpeech::plan(c_.model().project(), only.empty() ? std::nullopt : std::optional<IdSet>(only), transcriptOf));
         });
         return;
@@ -372,14 +372,14 @@ void LocalMagic::run(const QString& typedWithMarkers) {
     if (parts.size() > 1) {
         std::vector<Uuid> toHear;
         if (std::find(parts.begin(), parts.end(), LocalCombined::Part::captions) != parts.end() && !LocalBrain::captionsRemoved(r))
-            toHear = assetsOf(LocalCaptions::targets(pointers, p));
+            toHear = soundsOf(LocalCaptions::targets(pointers, p));
         hear(toHear, [this, parts, r, typed, pointers, transcriptOf] {
             perform(LocalCombined::plan(parts, r, typed, pointers, c_.model().project(), transcriptOf));
         });
         return;
     }
     if (LocalCaptions::asks(r, p)) {
-        const auto toHear = LocalBrain::captionsRemoved(r) ? std::vector<Uuid>{} : assetsOf(LocalCaptions::targets(pointers, p));
+        const auto toHear = LocalBrain::captionsRemoved(r) ? std::vector<Uuid>{} : soundsOf(LocalCaptions::targets(pointers, p));
         hear(toHear, [this, r, pointers, transcriptOf] { perform(LocalCaptions::plan(r, pointers, c_.model().project(), transcriptOf)); });
         return;
     }

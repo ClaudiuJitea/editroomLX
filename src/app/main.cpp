@@ -15,6 +15,7 @@
 #include "mcp/MagicShow.h"
 #include "mcp/MagicThinking.h"
 #include <QPointer>
+#include "analysis/MediaAnalyzer.h"
 #include "mcp/MCPServer.h"
 #include "model/Effects.h"
 #include "Bench.h"
@@ -78,7 +79,7 @@ static int dumpSchema() {
     Clip c; c.assetID = newUuid(); c.fadeInCurve = FadeCurve::linear; c.fadeOutCurve = FadeCurve::linear; c.linkID = newUuid();
     c.grade = ColorGrade(); c.grade->look = "Mono"; c.transform = ClipTransform(); c.transform->zoom = ZoomMove();
     c.transitionIn = Transition(); c.freeze = true; c.reversedFrom = ReverseSource(); c.reversed = true; c.ramp = SpeedRamp();
-    c.captioned = true;
+    c.captioned = true; c.recording = 1;
     // 1.3.7: the effects, a title's outline, shadow and tracking, a LUT's log input, animated pans, a zoom's start.
     c.mask = ClipMask(); c.greenScreen = ChromaKey(); c.dropShadow = TextShadow(); c.hueSaturation = HueSaturation();
     c.levels = LevelsAdjust(); c.grain = FilmGrain(); c.blend = ClipBlend(); c.voiceIsolation = VoiceIsolation(); c.eq = Equalizer();
@@ -303,6 +304,10 @@ int main(int argc, char** argv) {
     er::EditorModel::openHandler() = [&workspace](const QString& path) { workspace.open(path); };
     er::MainWindow window(workspace);
     er::Controller& first = window.controller();
+    er::MCPTools::workspace() = &workspace;
+    er::Controller::study = [](const QString& path, bool isImage, int orientation, bool song) { er::AnalysisWarmer::shared().warm(path, isImage, orientation, song); };
+    er::Controller::studyAgain = [](const QString& path) { er::AnalysisWarmer::shared().forget(path); };
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { er::AnalysisWarmer::shared().stop(); });
     er::MCPServer mcp(first);
     mcp.setEnabled(QSettings().value(QStringLiteral("agentsEnabled"), true).toBool());
     mcp.start();

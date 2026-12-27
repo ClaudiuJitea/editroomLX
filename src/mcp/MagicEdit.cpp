@@ -120,6 +120,7 @@ void MagicEdit::apply(Project& project, double progress) const {
             right.id = piece->second;
             right.linkID = project.clips[*i].linkID ? link : std::nullopt;
             right.fadeIn = 0;
+            right.transitionIn.reset();
             right.trimHead(at);
             project.clips[*i].fadeOut = 0;
             project.clips[*i].trimTail(at);

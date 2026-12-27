@@ -1,9 +1,11 @@
 #include "Mixer.h"
 #include "Equalizer.h"
 #include "media/Decoder.h"
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <signalsmith-stretch.h>
 
 namespace er {
@@ -17,8 +19,11 @@ struct VoiceState {
     std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> stretch;
     int64_t nextFrame = -1;   // the timeline frame the next call should start at, to read on
     double inputDebt = 0;     // fractional input frames owed to the stretcher
+    bool gaveUp = false;      // the last read stopped partway
     std::vector<float> in, inL, inR, outL, outR;
-    bool failed = false;
+    /// Its file couldn't be read: when to try again (steady clock), and how often in a row it's failed.
+    double retryAt = -1;
+    int failures = 0;
 
     bool stretched() const {
         for (const auto& p : voice->pieces) if (std::abs(p.rate() - 1) > 1e-6) return true;
@@ -36,9 +41,22 @@ struct VoiceState {
         return p->s0 + (t - p->t0) * p->rate();
     }
 
+    static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+    /// A sound that can't be read is tried again shortly, then less and less often (a damaged file), rather than being
+    /// silent until Editroom is opened again.
+    void retryLater() {
+        retryAt = now() + (failures == 0 ? 0.05 : std::min(4.0, 0.25 * std::pow(2.0, std::min(failures, 5) - 1)));
+        ++failures;
+        decoder.reset();
+        nextFrame = -1;
+    }
+
     void readInput(int frames, std::vector<float>& l, std::vector<float>& r) {
         in.clear();
         const int got = decoder->read(in, frames);
+        if (got > 0) failures = 0;
+        gaveUp = got < frames && decoder->failed();
         l.assign(size_t(frames), 0.0f);
         r.assign(size_t(frames), 0.0f);
         for (int i = 0; i < got; ++i) { l[size_t(i)] = in[size_t(i) * 2]; r[size_t(i)] = in[size_t(i) * 2 + 1]; }
@@ -48,7 +66,7 @@ struct VoiceState {
     void prime(double t, int rate) {
         if (!decoder) {
             decoder = AudioDecoder::open(voice->path, rate);
-            if (!decoder) { failed = true; return; }
+            if (!decoder) return retryLater();
         }
         const double s = sourceAt(t);
         const AudioPiece* p = pieceAt(t);
@@ -71,13 +89,49 @@ struct VoiceState {
         inputDebt = 0;
     }
 
+    /// The same, all of it or not at all: read again from the start of the block when the file couldn't be read. False
+    /// when it still can't be. (Damage in the file is passed over, as when playing.)
+    bool renderExact(int64_t f0, int frames, int rate, float* l, float* r, const std::function<bool()>& cancelled) {
+        for (const double pause : {0.25, 1.0, 3.0, 0.0}) {
+            const double t0 = double(f0) / rate;
+            if (nextFrame != f0 || !decoder) prime(t0, rate);
+            if (decoder) {
+                nextFrame = f0 + frames;
+                gaveUp = false;
+                read(f0, frames, rate, l, r);
+                if (!gaveUp || !decoder->readError()) {
+                    if (gaveUp) nextFrame = -1;   // sought afresh for the next block, past the damage
+                    return true;
+                }
+            }
+            std::fill(l, l + frames, 0.0f);
+            std::fill(r, r + frames, 0.0f);
+            decoder.reset();
+            nextFrame = -1;
+            for (const double until = now() + pause; now() < until;) {
+                if (cancelled && cancelled()) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        return false;
+    }
+
     /// Adds `frames` of this voice's sound from timeline frame `f0` into `l`/`r` (unscaled).
     void render(int64_t f0, int frames, int rate, float* l, float* r) {
-        if (failed) return;
+        if (retryAt >= 0) {
+            if (now() < retryAt) return;
+            retryAt = -1;
+        }
         const double t0 = double(f0) / rate;
         if (nextFrame != f0) prime(t0, rate);
-        if (failed) return;
+        if (retryAt >= 0) return;
         nextFrame = f0 + frames;
+        gaveUp = false;
+        read(f0, frames, rate, l, r);
+        if (gaveUp) retryLater();
+    }
+
+    void read(int64_t f0, int frames, int rate, float* l, float* r) {
         if (!stretched()) {
             readInput(frames, inL, inR);
             for (int i = 0; i < frames; ++i) { l[i] += inL[size_t(i)]; r[i] += inR[size_t(i)]; }
@@ -119,6 +173,13 @@ struct Mixer::Impl {
     std::vector<std::unique_ptr<EqualizerFilter>> filters;
     std::vector<int64_t> filterNext;
 
+    bool exact = false;
+    std::function<bool()> cancelled;
+    /// (Lanes are rendered side by side.)
+    std::mutex failedLock;
+    QString failed;
+    QString failedPath() { std::lock_guard g(failedLock); return failed; }
+
     void renderLane(size_t li, int64_t f0, int frames, float* l, float* r) {
         const AudioLane& lane = plan.lanes[li];
         std::vector<float> vl(static_cast<size_t>(frames)), vr(static_cast<size_t>(frames));
@@ -134,7 +195,12 @@ struct Mixer::Impl {
             const int n = int(b - a);
             std::fill(vl.begin(), vl.begin() + n, 0.0f);
             std::fill(vr.begin(), vr.begin() + n, 0.0f);
-            voices[li][vi]->render(a, n, rate, vl.data(), vr.data());
+            if (!exact) {
+                voices[li][vi]->render(a, n, rate, vl.data(), vr.data());
+            } else if (failedPath().isEmpty() && !voices[li][vi]->renderExact(a, n, rate, vl.data(), vr.data(), cancelled)) {
+                std::lock_guard g(failedLock);
+                failed = v.path;
+            }
             for (int i = 0; i < n; ++i) {
                 const float g = float(v.volume.at(double(a + i) / rate));
                 ol[size_t(a - f0 + i)] += vl[size_t(i)] * g;
@@ -197,6 +263,14 @@ void Mixer::setPlan(const AudioPlan& plan) {
     for (size_t i = 0; i < d->plan.lanes.size(); ++i) d->filters.push_back(std::make_unique<EqualizerFilter>());
     d->filterNext.assign(d->plan.lanes.size(), -1);
 }
+
+void Mixer::setExact(std::function<bool()> cancelled) {
+    std::lock_guard g(d->lock);
+    d->exact = true;
+    d->cancelled = std::move(cancelled);
+}
+
+QString Mixer::failed() const { return d->failedPath(); }
 
 const AudioPlan& Mixer::plan() const { return d->plan; }
 int Mixer::rate() const { return d->rate; }

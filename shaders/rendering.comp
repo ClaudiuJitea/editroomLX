@@ -16,7 +16,7 @@ layout(std430, set = 0, binding = 4) readonly buffer CubeBuf { float cubes[]; };
 layout(std430, set = 0, binding = 5) writeonly buffer OutBuf { uint outWords[]; };
 layout(std430, set = 0, binding = 6) buffer FloatBuf { vec4 outFloat[]; };
 
-layout(push_constant) uniform Push { int mode; } pc; // 0: RGBA8, 1: float RGBA
+layout(push_constant) uniform Push { int mode; } pc; // 0: RGBA8, 1: float RGBA, 2: the video scopes' points
 
 ErFrame er_frame() { return frameData; }
 ErLayer er_layer(int i) { return layers[i]; }
@@ -38,10 +38,15 @@ float er_cubef(int i) { return cubes[i]; }
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= frameData.outW || p.y >= frameData.outH) return;
-    vec4 c = er_output_pixel(p.x, p.y);
-    int i = p.y * frameData.outW + p.x;
-    if (pc.mode == 1) {
+    bool scope = pc.mode == 2;
+    if (p.x >= (scope ? ER_SCOPE_W : frameData.outW) || p.y >= (scope ? ER_SCOPE_H : frameData.outH)) return;
+    // (One call to the compositor for every mode: it's inlined, and a second copy takes drivers gigabytes to compile.)
+    ivec2 at = scope ? er_scope_place(p.x, p.y, frameData.outW, frameData.outH) : p;
+    vec4 c = er_output_pixel(at.x, at.y);
+    int i = p.y * (scope ? ER_SCOPE_W : frameData.outW) + p.x;
+    if (scope) {
+        outWords[i] = uint(er_scope_levels(c, frameData.hdr)) | (255u << 24);
+    } else if (pc.mode == 1) {
         outFloat[i] = c;
     } else {
         outWords[i] = uint(er_to8(c.x)) | (uint(er_to8(c.y)) << 8) | (uint(er_to8(c.z)) << 16) | (255u << 24);

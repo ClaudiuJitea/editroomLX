@@ -3,8 +3,10 @@
 //   scrolling when it's bigger than the space. Dragging in it moves the one picked picture (a title, or a clip's
 //   framing, snapping back to centre). On an empty timeline it says how to start, and a click imports. A library
 //   item being hover-scrubbed, or a trimmed edge's frame, shows over it, labelled.
+//   Beside it, when shown, the video scopes.
 //   The transport: the time (click to type one), the length; previous edit, back a frame, play, forward a frame,
-//   next edit; loop, the output meters, the viewer zoom, the full-screen viewer.
+//   next edit; the playback speed (when it isn't normal), loop, the scopes, the output meters, the viewer zoom, the
+//   full-screen viewer. In a narrow window some are left out (TransportFit).
 #pragma once
 #include <QVulkanInstance>
 #include <QTimer>
@@ -77,11 +79,13 @@ private:
 };
 
 class TransportBar;
+class VideoScopesPanel;
 
 class PreviewPanel : public QWidget {
     Q_OBJECT
 public:
     explicit PreviewPanel(Controller& c, QWidget* parent = nullptr);
+    ~PreviewPanel() override;
     Viewer* viewer() const { return viewer_; }
     /// The viewer's zoom: none fits the frame to the space.
     void setZoom(std::optional<double> z);
@@ -91,9 +95,11 @@ protected:
     void resizeEvent(QResizeEvent*) override;
 private:
     void place();
+    void updateScopes();
     Controller& c_;
     QScrollArea* area_;
     Viewer* viewer_;
+    VideoScopesPanel* scopes_;
     TransportBar* bar_;
     std::optional<double> zoom_;
 };

@@ -31,8 +31,35 @@
 #include <QSettings>
 #include <QSplitter>
 #include <QVBoxLayout>
+#include <QWindow>
+#include <optional>
 
 namespace er {
+
+namespace {
+/// The title strip: the space between its controls moves the window; a double-click maximizes it or puts it back.
+class TitleStrip : public QWidget {
+protected:
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton) at_ = e->position().toPoint();
+        else e->ignore();
+    }
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (!at_ || !(e->buttons() & Qt::LeftButton)) return;
+        if ((e->position().toPoint() - *at_).manhattanLength() < QApplication::startDragDistance()) return;
+        at_.reset();
+        if (QWindow* w = window()->windowHandle(); w && !window()->isFullScreen()) w->startSystemMove();
+    }
+    void mouseReleaseEvent(QMouseEvent*) override { at_.reset(); }
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        at_.reset();
+        if (e->button() != Qt::LeftButton || window()->isFullScreen()) return;
+        if (window()->isMaximized()) window()->showNormal(); else window()->showMaximized();
+    }
+private:
+    std::optional<QPoint> at_;
+};
+} // namespace
 
 MainWindow::MainWindow(Workspace& w, QWidget* parent)
     : QMainWindow(parent), w_(w),
@@ -49,7 +76,7 @@ MainWindow::MainWindow(Workspace& w, QWidget* parent)
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
     // Title strip: the tabs, then the export pill, Magic and Export.
-    auto* strip = new QWidget;
+    auto* strip = new TitleStrip;
     strip_ = strip;
     strip->setFixedHeight(38);
     auto* sh = new QHBoxLayout(strip);
@@ -262,12 +289,14 @@ void MainWindow::rebuildMenus() {
     // Clip
     QMenu* clip = menuBar()->addMenu(QStringLiteral("Clip"));
     item(clip, QStringLiteral("Split at Playhead"), [&m] { m.splitAtPlayhead(); }, ShortcutAction::split);
+    item(clip, QStringLiteral("Join Clips"), [&m] { m.joinClips(); }, std::nullopt, m.canJoinClips());
     item(clip, QStringLiteral("Add Dissolve"), [&m] { m.addTransitionAtPlayhead(); }, ShortcutAction::addDissolve, m.canAddDissolve());
     item(clip, QStringLiteral("Even Out Audio Levels"), [&m] { m.evenOutLevels(); });
     item(clip, QStringLiteral("Detach Audio"), [&m] { m.detachAudio(); }, ShortcutAction::detachAudio, m.selectionIsLinked());
     item(clip, QStringLiteral("Duplicate"), [&m] { m.duplicateSelection(); }, ShortcutAction::duplicate, m.canDuplicate());
     item(clip, QStringLiteral("Freeze Frame"), [&m] { m.freezeFrame(); }, ShortcutAction::freezeFrame, m.canFreezeFrame());
     item(clip, QStringLiteral("Reverse"), [&m] { m.reverseSelection(); }, ShortcutAction::reverse, m.canReverse());
+    item(clip, QStringLiteral("Reverse as Group"), [&m] { m.reverseSelection(true); }, std::nullopt, m.canReverseAsGroup());
     clip->addSeparator();
     item(clip, QStringLiteral("Copy Properties"), [&m] { m.copyProperties(); }, ShortcutAction::copyProperties, m.canCopyProperties());
     item(clip, QStringLiteral("Paste Properties"), [&m] { m.pasteProperties(); }, ShortcutAction::pasteProperties, m.canPasteProperties());
@@ -315,6 +344,14 @@ void MainWindow::rebuildMenus() {
     toggle(QStringLiteral("Sticky Edges"), m.sticky(), [&m] { m.setSticky(!m.sticky()); }, ShortcutAction::sticky);
     toggle(QStringLiteral("Skimming"), m.skimming(), [&m] { m.setSkimming(!m.skimming()); }, ShortcutAction::skimming);
     toggle(QStringLiteral("Audio Scrubbing"), m.audioScrub(), [&m] { m.setAudioScrub(!m.audioScrub()); }, ShortcutAction::audioScrubbing);
+    toggle(QStringLiteral("Video Scopes"), m.showScopes(), [&m] { m.setShowScopes(!m.showScopes()); }, std::nullopt);
+    toggle(QStringLiteral("Loop Playback"), m.loop(), [&m] { m.setLoop(!m.loop()); }, ShortcutAction::loop);
+    QMenu* speeds = view->addMenu(QStringLiteral("Playback Speed"));
+    for (const double s : EditorModel::playbackSpeeds()) {
+        QAction* x = speeds->addAction(s == 1 ? QStringLiteral("1× (Normal)") : EditorModel::speedLabel(s), this, [&m, s] { m.setPlaybackSpeed(s); });
+        x->setCheckable(true);
+        x->setChecked(m.playbackSpeed() == s);
+    }
     view->addSeparator();
     QAction* fs = view->addAction(isFullScreen() ? QStringLiteral("Exit Full Screen") : QStringLiteral("Enter Full Screen"), this,
                                   [this] { isFullScreen() ? showNormal() : showFullScreen(); rebuildMenus(); });

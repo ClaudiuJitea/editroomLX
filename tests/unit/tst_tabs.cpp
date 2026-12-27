@@ -7,7 +7,10 @@
 #include "ui/TabStrip.h"
 #include "ui/Workspace.h"
 #include <QApplication>
+#include <QDialog>
 #include <QFile>
+#include <QFileInfo>
+#include <QMouseEvent>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -22,7 +25,9 @@ class TestTabs : public QObject {
     QString project(const QString& name, int clips) {
         Project p;
         MediaAsset a;
-        a.path = QStringLiteral("/tmp/editroom-tabs/%1.mov").arg(name);
+        // There, so nothing asks to locate it.
+        a.path = dir.filePath(name + QStringLiteral(".mov"));
+        if (QFile m(a.path); m.open(QIODevice::WriteOnly)) m.write("-");
         a.name = name + QStringLiteral(".mov");
         a.kind = MediaKind::video;
         a.duration = 10;
@@ -34,8 +39,7 @@ class TestTabs : public QObject {
         }
         const QString path = dir.filePath(name + QStringLiteral(".room"));
         QFile f(path);
-        f.open(QIODevice::WriteOnly);
-        f.write(codec::saveBytes(SavedDocument{1, p, {}}));
+        if (f.open(QIODevice::WriteOnly)) f.write(codec::saveBytes(SavedDocument{1, p, {}}));
         return path;
     }
 
@@ -164,6 +168,12 @@ private slots:
         QCOMPARE(w.count(), 2);
         QCOMPARE(strip->items().size(), size_t(2));
         QVERIFY(strip->items()[0].closable && strip->items()[1].closable);
+        // Pressing one doesn't pick it (it may be about to move); letting go does.
+        QTest::mousePress(strip, Qt::LeftButton, {}, strip->items()[0].box.center().toPoint() - QPoint(10, 0));
+        QCOMPARE(w.activeIndex(), 1);
+        QTest::mouseRelease(strip, Qt::LeftButton, {}, strip->items()[0].box.center().toPoint() - QPoint(10, 0));
+        QCOMPARE(w.activeIndex(), 0);
+        w.select(1);
         // Clicking a tab brings it to the front, and the window builds its editor.
         Controller* before = &win.controller();
         QTest::mouseClick(strip, Qt::LeftButton, {}, strip->items()[0].box.center().toPoint());
@@ -187,6 +197,169 @@ private slots:
         QCOMPARE(w.count(), n + 1);
         QTest::keyClick(&win, Qt::Key_W, Qt::ControlModifier);
         QCOMPARE(w.count(), n);
+    }
+
+    void tabReorder() {
+        // The Mac's TAB REORDER: unequal tab widths, including the original tab whose slot is the empty string.
+        const std::map<QString, QRectF> frames{{QString(), QRectF(0, 0, 60, 28)},
+                                               {QStringLiteral("b"), QRectF(62, 0, 160, 28)},
+                                               {QStringLiteral("c"), QRectF(224, 0, 80, 28)}};
+        using Drag = TabStrip::TabDrag;
+        const QString b = QStringLiteral("b"), c = QStringLiteral("c");
+        const auto small = Drag::make(QString(), 80, frames), one = Drag::make(QString(), 84, frames);
+        const auto right = Drag::make(QString(), 500, frames), left = Drag::make(c, -500, frames);
+        QVERIFY(small && one && right && left);
+        QCOMPARE(small->target, QString());
+        QCOMPARE(one->target, b);
+        QVERIFY(!one->offsets.contains(c));
+        QCOMPARE(right->target, c);
+        QVERIFY((right->offsets == std::map<QString, double>{{QString(), 244}, {b, -62}, {c, -62}}));
+        QCOMPARE(left->target, QString());
+        QVERIFY((left->offsets == std::map<QString, double>{{QString(), 82}, {b, 82}, {c, -224}}));
+        QVERIFY(!Drag::make(QString(), 50, {{QString(), QRectF(0, 0, 60, 28)}}));
+    }
+
+    /// The Mac's title bar: a double-click on the empty part of the strip fills the screen, another puts it back.
+    void doubleClickMaximizes() {
+        Workspace w(false);
+        MainWindow win(w);
+        win.resize(1200, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        auto* tabs = win.findChild<TabStrip*>();
+        QVERIFY(tabs);
+        QWidget* strip = tabs->parentWidget();
+        QVERIFY(!win.isMaximized());
+        // Between the controls: a place with nothing of its own on it.
+        std::optional<QPoint> bare;
+        for (int x = strip->width() - 1; x >= 0 && !bare; --x) if (!strip->childAt(x, strip->height() / 2)) bare = QPoint(x, strip->height() / 2);
+        QVERIFY(bare);
+        QTest::mouseDClick(strip, Qt::LeftButton, {}, *bare);
+        QTRY_VERIFY(win.isMaximized());
+        QTest::mouseDClick(strip, Qt::LeftButton, {}, *bare);
+        QTRY_VERIFY(!win.isMaximized());
+    }
+
+    void dragTabs() {
+        // Dragged by its name past its neighbours, a tab changes place when it's let go: the project in front stays,
+        // nothing is suspended, and the order is kept for the next launch.
+        QSettings().clear();
+        QSettings().setValue(QLatin1String(EditorModel::autosaveKey), true);
+        Workspace w(true);
+        MainWindow win(w);
+        win.resize(1480, 940);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        w.open(project(QStringLiteral("One"), 1));
+        w.open(project(QStringLiteral("Two has a longer name"), 1));
+        w.open(project(QStringLiteral("Three"), 1));
+        w.select(1);
+        auto* strip = win.findChild<TabStrip*>();
+        const QString first = w.slot(0), second = w.slot(1), third = w.slot(2);
+        Controller* front = &w.active();
+        auto drag = [strip](int from, double dx) {
+            const QPoint a = strip->items()[size_t(from)].box.center().toPoint() - QPoint(12, 0);
+            QTest::mousePress(strip, Qt::LeftButton, {}, a);
+            for (int k = 1; k <= 8; ++k) {
+                QMouseEvent move(QEvent::MouseMove, QPointF(a) + QPointF(dx * k / 8, 0), strip->mapToGlobal(QPointF(a) + QPointF(dx * k / 8, 0)),
+                                 Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(strip, &move);
+            }
+            return a + QPoint(int(dx), 0);
+        };
+        // The first, to the end. Its place changes only on release.
+        QPoint end = drag(0, 600);
+        QVERIFY(strip->dragging());
+        QCOMPARE(strip->dragging()->target, third);
+        QCOMPARE(w.slot(0), first);
+        QTest::mouseRelease(strip, Qt::LeftButton, {}, end);
+        QVERIFY(!strip->dragging());
+        QCOMPARE(w.slot(0), second);
+        QCOMPARE(w.slot(1), third);
+        QCOMPARE(w.slot(2), first);
+        QCOMPARE(&w.active(), front);
+        QVERIFY(!front->isBackground());
+        QCOMPARE(QSettings().value(QLatin1String(Workspace::tabsKey)).toStringList(), QStringList({second, third, first}));
+        QCOMPARE(QSettings().value(QLatin1String(Workspace::activeKey)).toString(), second);
+        // And back to the front.
+        end = drag(2, -900);
+        QTest::mouseRelease(strip, Qt::LeftButton, {}, end);
+        QCOMPARE(w.slot(0), first);
+        QCOMPARE(w.activeIndex(), 1);
+        // A small move changes nothing, and isn't a click either.
+        end = drag(2, 8);
+        QTest::mouseRelease(strip, Qt::LeftButton, {}, end);
+        QCOMPARE(w.slot(2), third);
+        QCOMPARE(w.activeIndex(), 1);
+        // Not while Magic works.
+        Workspace::lockedCheck() = [] { return true; };
+        end = drag(0, 600);
+        QVERIFY(!strip->dragging());
+        QTest::mouseRelease(strip, Qt::LeftButton, {}, end);
+        QCOMPARE(w.slot(0), first);
+        Workspace::lockedCheck() = nullptr;
+        QSettings().remove(QLatin1String(Workspace::tabsKey));
+    }
+
+    void newTabStill() {
+        // The Mac's NEW TAB STILL: a new tab is laid out before it's first drawn. Once the timeline reports its size,
+        // nothing moves.
+        Project project;
+        for (int i = 0; i < 6; ++i) project.clips.push_back(Clip(project.videoTracks[0].id, ClipKind::solid, i * 4.0, 4));
+        for (const bool loaded : {false, true}) {
+            for (const QSizeF size : {QSizeF(1500, 360), QSizeF(1100, 240), QSizeF(2200, 620)}) {
+                EditorModel front, tab, plain;
+                front.setViewSize(size.width(), size.height());
+                if (loaded) tab.load(project);
+                tab.takeTimelineSize(front);
+                auto now = [](const EditorModel& m) {
+                    const auto& v = m.view();
+                    return std::vector<double>{v.pps, v.scrollX, v.scrollY, v.rowHeight, v.viewWidth, v.viewHeight};
+                };
+                const auto first = now(tab);
+                tab.setViewSize(0, 0);
+                tab.setViewSize(size.width(), size.height());
+                QCOMPARE(now(tab), first);
+                // The same as a tab that only learns its size once it's on screen.
+                if (loaded) plain.load(project);
+                plain.setViewSize(size.width(), size.height());
+                QCOMPARE(now(plain), first);
+            }
+        }
+        // Nothing to take from one that was never shown.
+        EditorModel a, b;
+        b.takeTimelineSize(a);
+        QVERIFY(b.view().needsInitialCentering);
+    }
+
+    void forAIApps() {
+        // An empty tab, the tab a project is open in (however its path is written), and what's in the way.
+        Workspace w(false);
+        QCOMPARE(w.busy(), QString());
+        QCOMPARE(w.emptyTab(), &w.active());
+        QCOMPARE(w.count(), 1);
+        const QString a = project(QStringLiteral("Holding"), 1);
+        w.open(a);
+        QCOMPARE(w.tabHolding(a), 0);
+        QCOMPARE(w.tabHolding(dir.path() + QStringLiteral("/../") + QFileInfo(dir.path()).fileName() + QStringLiteral("/Holding.room")), 0);
+        const QString link = dir.filePath(QStringLiteral("link.room"));
+        QVERIFY(QFile::link(a, link));
+        QCOMPARE(w.tabHolding(link), 0);
+        QCOMPARE(w.tabHolding(dir.filePath(QStringLiteral("missing.room"))), -1);
+        Controller* made = w.emptyTab();
+        QVERIFY(made && made == &w.active() && made->model().isBlank());
+        QCOMPARE(w.count(), 2);
+        QCOMPARE(w.tabHolding(a), 0);
+        w.select(0);
+        Workspace::lockedCheck() = [] { return true; };
+        QCOMPARE(w.busy(), QStringLiteral("EditroomLX is in the middle of an edit. Try again once it's done."));
+        QVERIFY(!w.emptyTab());
+        QCOMPARE(w.count(), 2);
+        Workspace::lockedCheck() = nullptr;
+        QDialog d;
+        d.setModal(true);
+        d.show();
+        QCOMPARE(w.busy(), QStringLiteral("A dialog is open in EditroomLX. Ask the person to close it, then try again."));
     }
 
     void pasteAcross() {

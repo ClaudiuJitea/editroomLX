@@ -1,6 +1,9 @@
 // MediaAnalyzer: the beat tracker on click tracks at known tempos (with a stronger downbeat, which should
 // start the bars), and clip analysis with best moments on a test clip.
 #include "analysis/MediaAnalyzer.h"
+#include "media/PlaybackGate.h"
+#include "ui/Controller.h"
+#include <QTemporaryDir>
 #include <QFile>
 #include <QStandardPaths>
 #include <QTest>
@@ -75,6 +78,34 @@ private slots:
         auto again = MediaAnalyzer::clip(path, false);
         QCOMPARE(again->samples.size(), a->samples.size());
         QCOMPARE(AutoPlanner::percentile({3, 1, 2, 5, 4}, 0.5), 3.0);
+    }
+
+    /// New media is studied in the background, once playback stops, so Magic's first run doesn't wait for it.
+    void studiedAhead() {
+        QTemporaryDir dir;
+        const QString film = dir.filePath(QStringLiteral("film.mp4")), tone = dir.filePath(QStringLiteral("tone.wav"));
+        if (!QFile::copy(QStringLiteral(ER_TEST_MEDIA "/a_main.mp4"), film)) QSKIP("Run scripts/make-test-clips.py --set tests/media first");
+        QVERIFY(QFile::copy(QStringLiteral(ER_TEST_MEDIA "/b_tone.wav"), tone));
+        QStringList asked;
+        Controller::study = [&](const QString& path, bool isImage, int orientation, bool song) {
+            asked << path;
+            AnalysisWarmer::shared().warm(path, isImage, orientation, song);
+        };
+        const auto off = qScopeGuard([] { Controller::study = {}; });
+        PlaybackGate::beginPlayback();
+        {
+            Controller c;
+            c.importFiles({film, tone}, false);
+            QTRY_VERIFY_WITH_TIMEOUT(asked.contains(film), 8000);
+            // (A song is 8 seconds or more.)
+            QVERIFY(!asked.contains(tone));
+            QVERIFY(!AnalysisWarmer::shared().waitForDone(300));
+            QVERIFY(!MediaAnalyzer::studied(film, false));
+            PlaybackGate::endPlayback();
+            QVERIFY(AnalysisWarmer::shared().waitForDone(15000));
+            QVERIFY(MediaAnalyzer::studied(film, false));
+            c.model().dropUnsaved();
+        }
     }
 };
 

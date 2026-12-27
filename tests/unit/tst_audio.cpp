@@ -37,9 +37,9 @@ class TestAudio : public QObject {
         s.reversed = [this](const Uuid& id) -> std::optional<std::pair<QString, double>> {
             return ReverseAudio::render(media.soundPath(id));
         };
-        s.peaks = [this](const Uuid&, double* pps) -> const std::vector<float>* {
+        s.peaks = [this](const Clip&, double* pps) -> std::shared_ptr<const std::vector<float>> {
             *pps = toneWave->peaksPerSecond;
-            return &toneWave->peaks;
+            return std::make_shared<const std::vector<float>>(toneWave->peaks);
         };
         return s;
     }

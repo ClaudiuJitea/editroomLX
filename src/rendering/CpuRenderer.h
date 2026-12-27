@@ -17,6 +17,8 @@ std::vector<uint8_t> renderNV12(const FrameJob& job);
 std::vector<uint16_t> renderP010(const FrameJob& job);
 /// The same packing, from float RGBA (premultiplied, opaque) already made (by the GPU).
 std::vector<uint16_t> packP010(const std::vector<float>& rgba, int w, int h);
+/// The video scopes' points of the frame as it's exported (HLG in an HDR project): ER_SCOPE_W × ER_SCOPE_H × 4 bytes.
+std::vector<uint8_t> scopePoints(const FrameJob& job);
 } // namespace CpuRenderer
 
 } // namespace er

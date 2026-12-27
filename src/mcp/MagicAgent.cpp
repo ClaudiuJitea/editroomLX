@@ -39,7 +39,7 @@ std::vector<MagicAgent::ModelOption> MagicAgent::models(Kind k) const {
         const QStringList efforts{"low", "medium", "high", "xhigh", "max"};
         // Medium unless picked, as on the Mac (ModelOption.defaultEffort).
         const QString m = QStringLiteral("medium");
-        return {{"claude-opus-5-5", "Opus 5.5", "Best edits", efforts, m}, {"claude-sonnet-5-5", "Sonnet 5.5", "Fast", efforts, m},
+        return {{"claude-opus-5-6", "Opus 5.6", "Best edits", efforts, m}, {"claude-opus-5-5", "Opus 5.5", "Previous Opus", efforts, m}, {"claude-sonnet-5-5", "Sonnet 5.5", "Fast", efforts, m},
                 {"claude-haiku-5-5", "Haiku 5.5", "Fastest", efforts, m}, {"claude-fable-5-2", "Fable 5.2", "Most capable", efforts, m}};
     }
     if (k == Kind::gemini) {
@@ -340,8 +340,14 @@ std::optional<QString> MagicAgent::pointing(const MagicPointers& ptr, const QStr
 }
 
 MagicAgent::MagicAgent(Controller& c, MCPServer& server, QObject* parent) : QObject(parent), c_(&c), server_(server) {
-    connect(&server_, &MCPServer::toolCalled, this, [this](const QString& tool, const QString& token) {
+    activityOver_.setSingleShot(true);
+    activityOver_.setInterval(1500);
+    connect(&activityOver_, &QTimer::timeout, this, [this] { activity_.clear(); emit statusChanged(status_); });
+    connect(&server_, &MCPServer::toolFinished, this, [this](const QString& token) { if (draft_ && token == draft_->token) activityOver_.start(); });
+    connect(&server_, &MCPServer::toolCalled, this, [this](const QString& tool, const QString& token, const QString& what) {
         if (draft_ && token == draft_->token) {
+            activityOver_.stop();
+            activity_ = MagicThinking::current() ? what : QString();
             status_ = name(kind_) + QStringLiteral(" is ") + doing(tool);
             emit statusChanged(status_);
             // The thinking scene follows along: studying the media, then the edit taking shape in the draft.
@@ -361,7 +367,7 @@ QString MagicAgent::doing(const QString& tool) {
         {"list_media", "reading"}, {"get_project", "reading"}, {"list_looks", "reading"}, {"look_at_media", "watching"},
         {"note_media", "noting"}, {"analyze_media", "studying"}, {"get_transcript", "listening"},
         {"add_clip", "cutting"}, {"trim_clip", "cutting"}, {"move_clip", "cutting"}, {"split_clip", "cutting"}, {"delete_clips", "cutting"},
-        {"set_sequence", "cutting"}, {"add_track", "cutting"}, {"set_grade", "grading"}, {"add_title", "titling"}, {"set_title_style", "titling"},
+        {"remove_range", "cutting"}, {"insert_gap", "cutting"}, {"set_sequence", "cutting"}, {"add_track", "cutting"}, {"set_grade", "grading"}, {"add_title", "titling"}, {"set_title_style", "titling"},
         {"search_media", "searching"}, {"set_marker", "marking"}, {"delete_markers", "marking"}, {"set_in_out", "marking"},
         {"set_transform", "editing"}, {"freeze_frame", "editing"}, {"reverse_clip", "editing"}, {"detach_audio", "editing"},
         {"duplicate_clip", "editing"}, {"add_solid", "editing"}, {"set_solid_color", "editing"}, {"set_track", "editing"},
@@ -510,7 +516,8 @@ void MagicAgent::launch(const QString& request, Kind k) {
                 // Editroom's tools, and web search and reading pages (to find music). No files, no shell.
                 "--tools", "WebSearch,WebFetch",
                 "--allowedTools", "mcp__editroom", "WebSearch", "WebFetch",
-                "--disallowedTools", "mcp__editroom__auto_edit", "mcp__editroom__import_media", "mcp__editroom__save_project", "mcp__editroom__export"};
+                "--disallowedTools", "mcp__editroom__auto_edit", "mcp__editroom__import_media", "mcp__editroom__save_project",
+                "mcp__editroom__new_project", "mcp__editroom__open_project", "mcp__editroom__export"};
         if (!model(k).isEmpty()) args << "--model" << model(k);
         if (!effort(k).isEmpty()) args << "--effort" << effort(k);
     } else if (k == Kind::gemini) {

@@ -54,6 +54,24 @@ std::vector<uint8_t> CpuRenderer::render(const FrameJob& job) {
     return out;
 }
 
+std::vector<uint8_t> CpuRenderer::scopePoints(const FrameJob& from) {
+    if (from.frame.outW <= 0 || from.frame.outH <= 0) return {};
+    FrameJob job = from;
+    if (job.frame.hdr != ER_HDR_OFF) job.frame.hdr = ER_HDR_HLG;
+    std::vector<uint8_t> out(size_t(ER_SCOPE_W) * ER_SCOPE_H * 4);
+#pragma omp parallel for schedule(dynamic, 4)
+    for (int y = 0; y < ER_SCOPE_H; ++y) {
+        cm::CpuKernel k(job);
+        for (int x = 0; x < ER_SCOPE_W; ++x) {
+            const cm::ivec2 at = k.er_scope_place(x, y, job.frame.outW, job.frame.outH);
+            const int c = k.er_scope_levels(k.er_output_pixel(at.x, at.y), job.frame.hdr);
+            uint8_t* p = &out[(size_t(y) * ER_SCOPE_W + size_t(x)) * 4];
+            p[0] = uint8_t(c); p[1] = uint8_t(c >> 8); p[2] = uint8_t(c >> 16); p[3] = 255;
+        }
+    }
+    return out;
+}
+
 std::vector<uint8_t> CpuRenderer::renderNV12(const FrameJob& job) {
     const int w = job.frame.outW, h = job.frame.outH;
     const auto f = renderFloat(job);

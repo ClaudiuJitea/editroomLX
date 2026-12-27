@@ -30,7 +30,7 @@ private slots:
         Transcript script;
         script.language = QStringLiteral("en");
         for (auto& [t, s, e] : said) script.words.push_back({s, e, t});
-        auto heard = [&](const MediaAsset&) -> std::optional<Transcript> { return script; };
+        auto heard = [&](const Clip&) -> std::optional<Transcript> { return script; };
 
         // Captioning the video means its sound.
         const IdSet targets = p.captionTargets({cv.id});
@@ -83,6 +83,29 @@ private slots:
         QCOMPARE(words, size_t(7));
         p.setCaptionText(blocks[1], QStringLiteral("we made it"));
         QCOMPARE(CaptionLayout::blocks(p, heard).back().text(), QStringLiteral("we made it"));
+    }
+
+    /// Two clips of one file playing different recordings: each is captioned from its own, and a fix to one leaves the
+    /// other's words alone.
+    void recordings() {
+        MediaAsset film;
+        film.kind = MediaKind::video; film.duration = 20; film.hasAudio = true;
+        Project p;
+        p.assets = {film};
+        const Uuid a1 = p.audioTracks[0].id;
+        Clip first(a1, ClipKind::audio, 0, 3); first.assetID = film.id;
+        Clip second(a1, ClipKind::audio, 5, 3); second.assetID = film.id; second.recording = 1;
+        p.clips = {first, second};
+        Transcript room, mic;
+        room.words = {{0.5, 0.8, QStringLiteral("room")}, {0.9, 1.2, QStringLiteral("sound")}};
+        mic.words = {{0.5, 0.8, QStringLiteral("close")}, {0.9, 1.2, QStringLiteral("microphone")}};
+        const auto heard = [&](const Clip& c) -> std::optional<Transcript> { return *c.soundID() == film.id ? room : mic; };
+        p.addCaptions({first.id, second.id});
+        auto blocks = CaptionLayout::blocks(p, heard);
+        QCOMPARE(texts(blocks), (QStringList{"room sound", "close microphone"}));
+        p.setCaptionText(blocks[1], QStringLiteral("near microphone"));
+        QCOMPARE(texts(CaptionLayout::blocks(p, heard)), (QStringList{"room sound", "near microphone"}));
+        QVERIFY(p.captionFixes && p.captionFixes->size() == 1 && p.captionFixes->count(soundID(film.id, 1)));
     }
 
     void blockId() {

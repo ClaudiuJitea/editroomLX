@@ -125,6 +125,18 @@ def standard_set(d):
     run("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=4", "-f", "lavfi", "-i", "sine=frequency=660:duration=4",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac", "-shortest", f"{d}/a_main.mp4")
     run("-f", "lavfi", "-i", "testsrc2=size=600x400:duration=1", "-frames:v", "1", f"{d}/photo.jpg")
+    # Frames that say which they are (grey 16 + 4n), at a whole and an NTSC rate; as MKV too, whose times are whole
+    # milliseconds.
+    for name, rate in (("count30", "30"), ("count2997", "30000/1001")):
+        run("-f", "lavfi", "-i", f"color=c=gray:s=320x180:r={rate}:d=5,format=yuv420p,geq=lum='16+mod(N\\,50)*4':cb=128:cr=128",
+            "-frames:v", "50", "-c:v", "libx264", "-g", "15", "-bf", "0", "-qp", "1", f"{d}/{name}.mp4")
+        run("-i", f"{d}/{name}.mp4", "-c", "copy", f"{d}/{name}.mkv")
+    # Several recordings in one file: 440 Hz mono, 880 Hz stereo (marked the default one) and 1320 Hz mono, named.
+    run("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=3:sample_rate=48000", "-f", "lavfi", "-i", "sine=frequency=1320:duration=3:sample_rate=48000",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "flac",
+        "-ac:a:0", "1", "-ac:a:1", "2", "-ac:a:2", "1", "-disposition:a:0", "0", "-disposition:a:1", "default",
+        "-metadata:s:a:0", "title=Camera", "-metadata:s:a:1", "title=Clip-on", "-metadata:s:a:2", "title=Desk", f"{d}/recordings.mkv")
     return ok
 
 

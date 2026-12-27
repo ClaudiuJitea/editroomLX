@@ -37,6 +37,9 @@ public:
     /// An HDR project's export frame as P010 (BT.2020 limited range), packed on the GPU (pack.comp): read back at
     /// 3 bytes a pixel, not the composite's 16.
     std::vector<uint16_t> renderP010(const FrameJob& job);
+    /// The video scopes' points of the frame as it's exported (HLG in an HDR project), and nothing else read back
+    /// (CpuRenderer::scopePoints).
+    std::vector<uint8_t> scopePoints(const FrameJob& job);
 
     /// The VkInstance, for making a window's surface on it (QVulkanInstance::setVkInstance); none when presenting
     /// isn't possible (no surface or swapchain support).

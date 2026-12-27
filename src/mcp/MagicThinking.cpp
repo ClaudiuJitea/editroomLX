@@ -283,7 +283,6 @@ void MagicThinking::step() {
     last_ = t;
     // Analyzing, then a while with nothing new: it's thinking.
     if (!fadeFrom_ && stage_ == Stage::analyzing && t - lastEvent_ > 2.5 && focusQueue_.empty()) think();
-    const double fade = fadeFrom_ ? std::max(0.0, 1 - (t - *fadeFrom_) / fadeTime) : 1.0;
     // Scans: a few at a time, wanted ones first; none new once it's thinking.
     int busy = 0;
     for (const auto& s : scans_) if (t < s.start + s.sweep) ++busy;

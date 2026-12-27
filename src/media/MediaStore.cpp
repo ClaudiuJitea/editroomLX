@@ -71,6 +71,8 @@ void MediaStore::adopt(const MediaAsset& a, const ProbeResult& p) {
     {
         std::lock_guard g(lock_);
         entries_[a.id] = e;
+        std::erase_if(others_, [&](const auto& kv) { return kv.second.first == a.id; });
+        for (size_t n = 1; n < p.recordings.size(); ++n) others_[er::soundID(a.id, int(n))] = {a.id, int(n)};
         if (auto s = FileStamp::of(a.path)) stamps_[a.id] = *s;
         opening_.erase(a.id);
     }
@@ -123,6 +125,7 @@ void MediaStore::expect(const std::vector<MediaAsset>& assets) {
 void MediaStore::forget(const Uuid& id) {
     std::lock_guard g(lock_);
     entries_.erase(id);
+    std::erase_if(others_, [&](const auto& kv) { return kv.second.first == id; });
     stamps_.erase(id);
 }
 
@@ -154,16 +157,40 @@ const MediaRuntime* MediaStore::runtime(const Uuid& asset) const {
     return it == entries_.end() ? nullptr : &it->second->runtime;
 }
 
-std::optional<ProbeResult> MediaStore::probe(const Uuid& asset) const {
+std::shared_ptr<const MediaRuntime> MediaStore::runtimeHeld(const Uuid& asset) const {
     std::lock_guard g(lock_);
-    auto it = entries_.find(asset);
-    return it == entries_.end() ? std::nullopt : it->second->probe;
+    const auto it = entries_.find(asset);
+    return it == entries_.end() ? nullptr : std::shared_ptr<const MediaRuntime>(it->second, &it->second->runtime);
 }
 
-QString MediaStore::soundPath(const Uuid& asset) const {
+std::pair<std::shared_ptr<MediaStore::Entry>, int> MediaStore::sound(const Uuid& id) const {
+    if (auto it = entries_.find(id); it != entries_.end()) return {it->second, 0};
+    if (auto o = others_.find(id); o != others_.end())
+        if (auto it = entries_.find(o->second.first); it != entries_.end()) return {it->second, o->second.second};
+    return {nullptr, 0};
+}
+
+std::optional<ProbeResult> MediaStore::probe(const Uuid& id) const {
     std::lock_guard g(lock_);
-    auto it = entries_.find(asset);
-    return it != entries_.end() && it->second->hasAudio ? it->second->path : QString();
+    const auto [e, n] = sound(id);
+    return e && e->probe ? std::optional<ProbeResult>(n > 0 ? e->probe->playing(n) : *e->probe) : std::nullopt;
+}
+
+QString MediaStore::soundPath(const Uuid& id) const {
+    std::lock_guard g(lock_);
+    const auto [e, n] = sound(id);
+    return e && e->hasAudio ? SoundPath::of(e->path, n) : QString();
+}
+
+Uuid MediaStore::soundID(const Clip& c) const {
+    if (!c.assetID) return {};
+    return er::soundID(*c.assetID, recording(c));
+}
+
+int MediaStore::recording(const Clip& c) const {
+    if (!c.assetID || c.recording.value_or(0) <= 0) return 0;
+    std::lock_guard g(lock_);
+    return others_.count(*c.soundID()) ? *c.recording : 0;
 }
 
 std::optional<Transcript> MediaStore::transcript(const Uuid& asset) const {
@@ -182,7 +209,7 @@ QString MediaStore::decodePath(const Uuid& asset) const {
     return c ? c->decodePath() : QString();
 }
 
-std::optional<VideoFrame> MediaStore::frame(const PlanLayer& layer, double sourceTime, int limit, bool wait) {
+std::optional<VideoFrame> MediaStore::frame(const PlanLayer& layer, double sourceTime, int limit, bool ahead, const std::function<bool()>& cancelled) {
     std::shared_ptr<ChunkCache> c;
     {
         std::lock_guard g(lock_);
@@ -190,12 +217,27 @@ std::optional<VideoFrame> MediaStore::frame(const PlanLayer& layer, double sourc
         if (it != entries_.end()) c = it->second->frames;
     }
     if (!c) return std::nullopt;
-    if (!wait) return c->frameAtIfReady(sourceTime, limit);
-    return layer.reversed ? c->frameBefore(sourceTime, limit) : c->frameAt(sourceTime, limit);
+    return layer.reversed ? c->frameBefore(sourceTime, limit, ahead, cancelled) : c->frameAt(sourceTime, limit, ahead, cancelled);
 }
 
-FrameProvider MediaStore::provider(int limit, bool wait) {
-    return [this, limit, wait](int, const PlanLayer& layer, double t) { return frame(layer, t, limit, wait); };
+void MediaStore::prepare(const PlanLayer& layer, double sourceTime, int limit) {
+    std::shared_ptr<ChunkCache> c;
+    {
+        std::lock_guard g(lock_);
+        auto it = entries_.find(layer.asset);
+        if (it != entries_.end()) c = it->second->frames;
+    }
+    if (c) c->prepare(sourceTime, limit, layer.reversed);
+}
+
+std::shared_ptr<ChunkCache> MediaStore::frames(const Uuid& asset) const {
+    std::lock_guard g(lock_);
+    auto it = entries_.find(asset);
+    return it == entries_.end() ? nullptr : it->second->frames;
+}
+
+FrameProvider MediaStore::provider(int limit, bool ahead, std::function<bool()> cancelled) {
+    return [this, limit, ahead, cancelled = std::move(cancelled)](int, const PlanLayer& layer, double t) { return frame(layer, t, limit, ahead, cancelled); };
 }
 
 } // namespace er

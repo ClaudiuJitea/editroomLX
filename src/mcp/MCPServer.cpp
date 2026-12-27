@@ -122,7 +122,7 @@ private:
         if (method == "DELETE") {
             const QString session = QString::fromLatin1(h["mcp-session-id"]);
             MCPServer* owner = owner_;
-            QMetaObject::invokeMethod(owner, [owner, session] { owner->clients_.erase(session); emit owner->clientsChanged(); }, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(owner, [owner, session] { owner->clients_.erase(session); owner->places_.erase(session); emit owner->clientsChanged(); }, Qt::QueuedConnection);
             return send(id, "200 OK");
         }
         if (method != "POST") return send(id, "405 Method Not Allowed", {}, {{"Allow", "POST, DELETE"}});
@@ -221,6 +221,29 @@ QString MCPServer::displayName(const QString& raw) {
     return w.left(1).toUpper() + w.mid(1);
 }
 
+void MCPServer::meet(const QString& session, const QString& client) {
+    clients_[session] = Client{session, displayName(client), QDateTime::currentDateTime()};
+    emit clientsChanged();
+}
+
+// MARK: Places
+
+MCPPlace::MCPPlace(Controller& c) : c_(&c), loaded_(c.model().projectsLoaded()), title_(c.model().title()), path_(c.model().openPath()) {}
+
+bool MCPPlace::opens(const QString& tool) { return tool == QLatin1String("new_project") || tool == QLatin1String("open_project"); }
+bool MCPPlace::settles(const QString& tool) { return tool == QLatin1String("get_project") || opens(tool); }
+bool MCPPlace::anywhere(const QString& tool) { return settles(tool) || tool == QLatin1String("list_looks"); }
+bool MCPPlace::isFront(const Controller& front) const { return c_ == &front && const_cast<Controller&>(front).model().projectsLoaded() == loaded_; }
+
+QString MCPPlace::refusal(const QString& tool, const QString& front) const {
+    const QString path = c_ && !c_->model().openPath().isEmpty() ? c_->model().openPath() : path_;
+    const QString back = path.isEmpty() ? QStringLiteral("to go back to “%1”, which isn't saved, the person has to pick its tab").arg(title_)
+                                        : QStringLiteral("open_project with %1 goes back to “%2”").arg(path, title_);
+    return QStringLiteral("“%1” is in front in EditroomLX now, not “%2”, the project you were working in, so %3 wasn't run and nothing changed. "
+                          "Ask the person before switching projects, since they may be using this one. Then: %4, or get_project to work on “%1” instead.")
+        .arg(front, title_, tool, back);
+}
+
 QJsonObject MCPServer::handle(const QJsonObject& req, const QString& session, const QString& draftToken) {
     if (auto r = MCPHandler::handshake(req)) return *r;
     const QJsonValue id = req.value("id");
@@ -233,14 +256,38 @@ QJsonObject MCPServer::handle(const QJsonObject& req, const QString& session, co
         draft = MCPDraft::find(draftToken);
         if (!draft) return QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", MCPTools::failure(QStringLiteral("This Magic edit was stopped or has finished. Stop now."))}};
     }
-    emit toolCalled(name, draftToken);
+    const auto answer = [&id](const QJsonObject& result) { return QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", result}}; };
+    // The person has changed tabs since this agent's last call: its edits don't go to the wrong project.
+    Controller* target = c_;
+    std::optional<MCPPlace> place;
+    const bool known = !draft && clients_.count(session);
+    if (known) if (auto it = places_.find(session); it != places_.end()) place = it->second;
+    const bool moved = place && !place->isFront(*target);
+    if (moved) {
+        // How its own export is going, wherever the person is now.
+        if (name == QLatin1String("export_status") && place->controller()) target = place->controller();
+        else if (!MCPPlace::anywhere(name)) return answer(MCPTools::failure(place->refusal(name, target->model().title())));
+    }
+    const QJsonObject args = params.value("arguments").toObject();
+    emit toolCalled(name, draftToken, MCPTools::describe(name, args, draft ? draft->project : target->model().project()));
     QJsonObject result;
+    QPointer<Controller> still = target;
+    const Controller::Use use(*target);
     try {
-        result = QJsonObject{{"content", MCPTools::call(name, params.value("arguments").toObject(), *c_, who, draft)}, {"isError", false}};
+        QJsonArray content = MCPTools::call(name, args, *target, who, draft);
+        // (It may have disconnected while this ran.)
+        if (known && clients_.count(session) && (!moved || MCPPlace::settles(name))) {
+            // new_project and open_project have put another tab in front; anything else worked on `target`.
+            if (Controller* now = MCPPlace::opens(name) ? c_ : still.data()) places_.insert_or_assign(session, MCPPlace(*now));
+        }
+        if (moved && name == QLatin1String("get_project"))
+            content.append(QJsonObject{{"type", "text"}, {"text", QStringLiteral("Note: this isn't the project you were working in (“%1”). “%2” is in front now. Unless the person has said to work on this one, check with them before changing it.").arg(place->title(), still ? still->model().title() : QString())}});
+        result = QJsonObject{{"content", content}, {"isError", false}};
     } catch (const MCPToolError& e) {
         result = MCPTools::failure(e.message);
     }
-    return QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", result}};
+    emit toolFinished(draftToken);
+    return answer(result);
 }
 
 void MCPServer::respond(quint64 conn, const QJsonObject& req, QString session, const QString& draftToken, bool answer) {
@@ -252,7 +299,7 @@ void MCPServer::respond(quint64 conn, const QJsonObject& req, QString session, c
     if (req.value("method").toString() == QLatin1String("initialize")) {
         const QString client = req.value("params").toObject().value("clientInfo").toObject().value("name").toString(QStringLiteral("Agent"));
         // Magic's own agent isn't listed as a connected app.
-        if (draftToken.isEmpty()) { clients_[session] = Client{session, displayName(client), QDateTime::currentDateTime()}; emit clientsChanged(); }
+        if (draftToken.isEmpty()) meet(session, client);
     } else if (!session.isEmpty() && draftToken.isEmpty()) {
         if (!clients_.count(session)) clients_[session] = Client{session, QStringLiteral("Agent"), {}};
         clients_[session].lastSeen = QDateTime::currentDateTime();

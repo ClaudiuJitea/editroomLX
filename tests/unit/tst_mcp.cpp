@@ -1,6 +1,9 @@
-// MCP: the handshake and the tool list (the Mac's 45), calling tools on a real project, errors in the
+// MCP: the handshake and the tool list (the Mac's 48), calling tools on a real project, errors in the
 // Mac's words, and the HTTP transport (local only).
 #include "mcp/MCPServer.h"
+#include "ui/Workspace.h"
+#include "model/Codec.h"
+#include <QSettings>
 #include "engine/Transcripts.h"
 #include "mcp/MagicAgent.h"
 #include "mcp/MCPTools.h"
@@ -48,7 +51,7 @@ private slots:
         QCOMPARE(init->value("result").toObject().value("protocolVersion").toString(), QStringLiteral("2025-03-26"));
         QCOMPARE(init->value("result").toObject().value("serverInfo").toObject().value("name").toString(), QStringLiteral("editroom"));
         auto list = MCPHandler::handshake(QJsonObject{{"id", 2}, {"method", "tools/list"}});
-        QCOMPARE(list->value("result").toObject().value("tools").toArray().size(), 45);
+        QCOMPARE(list->value("result").toObject().value("tools").toArray().size(), 48);
         QVERIFY(!MCPHandler::handshake(QJsonObject{{"id", 3}, {"method", "tools/call"}}));
         QCOMPARE(MCPServer::displayName("claude-code"), QStringLiteral("Claude"));
         QCOMPARE(MCPServer::displayName("my_agent"), QStringLiteral("My agent"));
@@ -92,6 +95,235 @@ private slots:
         QCOMPARE(call("nonsense", {}).value("content").toArray()[0].toObject().value("text").toString(), QStringLiteral("No tool called nonsense."));
         auto marker = result(call("set_marker", QJsonObject{{"time", 1.0}, {"name", "Drop"}, {"color", "green"}})).toObject();
         QCOMPARE(marker.value("color").toString(), QStringLiteral("green"));
+    }
+
+    /// The Mac's MCP OVERWROTE: a clip placed, moved or trimmed over others tells the agent which ones it trimmed, split
+    /// or removed (their linked sound too), and says nothing when it lands on empty track.
+    void overwrote() {
+        Controller own;
+        MCPServer on(own);
+        const auto video = *own.media().importFile(clip("a_main.mp4"));
+        QVERIFY(video.hasAudio && video.duration >= 3);
+        own.model().changeLibrary([&](Project& p) { p.assets = {video}; });
+        EditorModel& m = own.model();
+        using Hits = std::map<QString, int>;
+        auto run = [&](const QString& tool, const QJsonObject& args) {
+            const auto out = on.handle(QJsonObject{{"id", 1}, {"method", "tools/call"}, {"params", QJsonObject{{"name", tool}, {"arguments", args}}}}, {}).value("result").toObject();
+            const QJsonArray content = out.value("content").toArray();
+            auto parse = [&](int i) { return QJsonDocument::fromJson(content.at(i).toObject().value("text").toString().toUtf8()); };
+            Hits hits;
+            if (out.value("isError").toBool()) hits[content.at(0).toObject().value("text").toString()] = 1;
+            for (const auto& h : parse(1).object().value("overwrote").toArray()) ++hits[h.toObject().value("change").toString()];
+            const QJsonArray added = parse(0).isArray() ? parse(0).array() : parse(0).object().value("added").toArray();
+            return std::make_pair(added.at(0).toObject().value("id").toString(), hits);
+        };
+        const QString id = json::uuidString(video.id);
+        const auto a = run("add_clip", QJsonObject{{"asset_id", id}, {"start", 0.0}, {"duration", 3.0}, {"track", "V1"}});
+        const auto s = run("add_solid", QJsonObject{{"start", 5.0}, {"duration", 1.0}, {"track", "V1"}});
+        QVERIFY(!a.first.isEmpty() && !s.first.isEmpty());
+        QCOMPARE(a.second, Hits());
+        QCOMPARE(s.second, Hits());
+        const Project before = m.project();
+        QCOMPARE(run("move_clip", QJsonObject{{"clip_id", s.first}, {"start", 1.0}}).second, (Hits{{"split", 1}}));
+        m.undo();
+        QVERIFY(m.project() == before);
+        QCOMPARE(run("move_clip", QJsonObject{{"clip_id", s.first}, {"start", 2.5}}).second, (Hits{{"trimmed", 1}}));
+        m.undo();
+        QCOMPARE(run("trim_clip", QJsonObject{{"clip_id", s.first}, {"start", 2.0}}).second, (Hits{{"trimmed", 1}}));
+        m.undo();
+        // The picture and its linked sound, both covered by a copy put on top.
+        QCOMPARE(run("duplicate_clip", QJsonObject{{"clip_id", a.first}, {"start", 0.0}}).second, (Hits{{"removed", 2}}));
+        m.undo();
+        // Both audio tracks busy: another video's sound goes on a new one and leaves theirs alone.
+        run("add_clip", QJsonObject{{"asset_id", id}, {"start", 0.0}, {"duration", 3.0}, {"track", "V2"}});
+        const Project busy = m.project();
+        QCOMPARE(busy.audioTracks.size(), size_t(2));
+        const auto third = run("add_clip", QJsonObject{{"asset_id", id}, {"start", 0.0}, {"duration", 2.0}, {"track", "V2"}});
+        const Project q = m.project();
+        QCOMPARE(q.audioTracks.size(), size_t(3));
+        QCOMPARE(third.second, (Hits{{"trimmed", 1}}));
+        for (const auto& c : busy.clips) if (c.kind == ClipKind::audio) QVERIFY(*q.clip(c.id) == c);
+        QCOMPARE(std::count_if(q.clips.begin(), q.clips.end(), [&](const Clip& c) { return c.trackID == q.audioTracks[2].id; }), 1);
+        m.undo();
+        QVERIFY(m.project() == busy);
+        m.undo();
+        // Rippled instead: a longer clip pushes everything after it later and a shorter one closes the gap; a gap opened
+        // is taken out again by remove_range.
+        const Clip solid = *m.project().clip(*json::parseUuid(s.first));
+        QVERIFY(run("trim_clip", QJsonObject{{"clip_id", a.first}, {"end", 4.0}, {"ripple", true}}).second.empty());
+        QCOMPARE(m.project().clip(solid.id)->start, 6.0);
+        QCOMPARE(m.project().clip(*json::parseUuid(a.first))->end(), 4.0);
+        QVERIFY(run("trim_clip", QJsonObject{{"clip_id", a.first}, {"end", 3.0}, {"ripple", true}}).second.empty());
+        QVERIFY(m.project() == before);
+        const auto gap = on.handle(QJsonObject{{"id", 1}, {"method", "tools/call"}, {"params", QJsonObject{{"name", "insert_gap"}, {"arguments", QJsonObject{{"at", 1.0}, {"duration", 2.0}}}}}}, {});
+        const auto told = result(gap.value("result").toObject()).toObject();
+        QCOMPARE(told.value("cut").toArray().size(), 2);
+        QCOMPARE(told.value("gap").toObject().value("end").toDouble(), 3.0);
+        QCOMPARE(m.project().clip(solid.id)->start, 7.0);
+        QCOMPARE(m.project().clip(*json::parseUuid(a.first))->end(), 1.0);
+        QVERIFY(run("remove_range", QJsonObject{{"start", 1.0}, {"end", 3.0}}).second.empty());
+        QCOMPARE(m.project().clip(solid.id)->start, 5.0);
+        m.mutate([](Project& p) { p.audioTracks[0].locked = true; });
+        const auto locked = run("insert_gap", QJsonObject{{"at", 1.0}, {"duration", 1.0}, {"tracks", QJsonArray{"A1"}}});
+        QVERIFY(!locked.second.empty());
+        // What it says it's doing.
+        QCOMPARE(MCPTools::describe("trim_clip", QJsonObject{{"clip_id", a.first}}, m.project()), QStringLiteral("trimming a_main"));
+        QCOMPARE(MCPTools::describe("insert_gap", {}, m.project()), QStringLiteral("making room"));
+        QCOMPARE(MCPTools::describe("add_title", QJsonObject{{"text", "A title longer than twenty-two"}}, m.project()), QStringLiteral("adding the title “A title longer than t…”"));
+        QCOMPARE(MCPTools::describe("export", {}, m.project()), QString());
+    }
+
+    /// The Mac's MCP PROJECTS: agents start, save and open projects, each in its own tab, never over another file unless
+    /// asked, with nothing opened when the path is wrong, and missing media said in the answer, not asked in a dialog.
+    void projects() {
+        QTemporaryDir dir;
+        Workspace ws(false);
+        ws.active();
+        MCPTools::workspace() = &ws;
+        const auto off = qScopeGuard([] { MCPTools::workspace() = nullptr; });
+        auto path = [&](const char* n) { return dir.filePath(QLatin1String(n)); };
+        auto run = [&](const QString& tool, const QJsonObject& args = {}) -> std::pair<QJsonObject, QString> {
+            try {
+                const auto r = MCPTools::call(tool, args, ws.active(), QStringLiteral("Agent"));
+                return {QJsonDocument::fromJson(r.at(0).toObject().value("text").toString().toUtf8()).object(), {}};
+            } catch (const MCPToolError& e) { return {{}, e.message}; }
+        };
+        auto clips = [&](const char* n) {
+            QFile f(path(n));
+            if (!f.open(QIODevice::ReadOnly)) return -1;
+            const auto d = codec::decodeDocument(f.readAll()).document;
+            return d ? int(d->project.clips.size()) : -1;
+        };
+        const int before = ws.count();
+        // Wrong paths open nothing.
+        QCOMPARE(run("new_project", QJsonObject{{"path", "One.room"}}).second, QStringLiteral("Give the whole path, starting with / or ~."));
+        QVERIFY(!run("new_project", QJsonObject{{"path", path("no/One.room")}}).second.isEmpty());
+        QVERIFY(!run("open_project", QJsonObject{{"path", path("absent.room")}}).second.isEmpty());
+        QVERIFY(run("open_project", QJsonObject{{"path", clip("a_main.mp4")}}).second.contains("import_media"));
+        { QFile f(path("broken.room")); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("not a project"); }
+        QVERIFY(run("open_project", QJsonObject{{"path", path("broken.room")}}).second.startsWith("Couldn't open broken.room"));
+        QVERIFY(run("save_project").second.startsWith("This project has never been saved."));
+        QCOMPARE(ws.count(), before);
+        // New, filled and saved.
+        const auto one = run("new_project", QJsonObject{{"path", path("One")}});
+        Controller* first = &ws.active();
+        QCOMPARE(one.first.value("name").toString(), QStringLiteral("One"));
+        QCOMPARE(one.first.value("path").toString(), path("One.room"));
+        QCOMPARE(clips("One.room"), 0);
+        QCOMPARE(run("import_media", QJsonObject{{"paths", QJsonArray{clip("a_main.mp4")}}}).second, QString());
+        run("add_clip", QJsonObject{{"asset_id", json::uuidString(first->model().project().assets.at(0).id)}, {"duration", 2.0}});
+        const int made = int(first->model().project().clips.size());
+        QVERIFY(made > 0);
+        QCOMPARE(run("save_project").second, QString());
+        QCOMPARE(clips("One.room"), made);
+        QVERIFY(!first->model().isDirty());
+        // Another: the first stays open, and can't be saved over, even when asked.
+        QVERIFY(run("new_project", QJsonObject{{"path", path("One.room")}}).second.contains("is open in another tab"));
+        QCOMPARE(run("new_project").second, QString());
+        Controller* second = &ws.active();
+        QVERIFY(second != first && second->model().isBlank());
+        QCOMPARE(ws.count(), before + 1);
+        QVERIFY(!run("save_project", QJsonObject{{"path", path("One.room")}, {"overwrite", true}}).second.isEmpty());
+        QCOMPARE(clips("One.room"), made);
+        QVERIFY(QFile::copy(path("One.room"), path("Old.room")));
+        QVERIFY(run("save_project", QJsonObject{{"path", path("Old.room")}}).second.contains("set overwrite"));
+        QCOMPARE(clips("Old.room"), made);
+        QCOMPARE(run("save_project", QJsonObject{{"path", path("Old.room")}, {"overwrite", true}}).second, QString());
+        QCOMPARE(clips("Old.room"), 0);
+        QCOMPARE(second->model().title(), QStringLiteral("Old"));
+        // Open already, by another way of writing its path: its tab comes to the front, as it was.
+        QVERIFY(QFile::link(path("One.room"), path("link.room")));
+        const auto again = run("open_project", QJsonObject{{"path", path("link.room")}});
+        QVERIFY2(again.first.value("was_open").toBool(), qPrintable(again.second));
+        QVERIFY(&ws.active() == first && int(first->model().project().clips.size()) == made);
+        // Media gone: said in the answer.
+        Project lost = first->model().project();
+        for (auto& a : lost.assets) { a.path = QStringLiteral("/nowhere/gone.mp4"); a.relativePath.reset(); a.bookmark.reset(); }
+        { QFile f(path("Lost.room")); QVERIFY(f.open(QIODevice::WriteOnly)); f.write(codec::saveBytes(SavedDocument{1, lost, {}})); }
+        const auto gone = run("open_project", QJsonObject{{"path", path("Lost.room")}});
+        QCOMPARE(gone.first.value("missing_media").toArray().size(), 1);
+        QCOMPARE(gone.first.value("clips").toInt(), made);
+        QVERIFY(&ws.active() != first);
+        QCOMPARE(run("get_project").first.value("path").toString(), path("Lost.room"));
+        for (int i = 0; i < ws.count(); ++i) if (ws.loaded(i)) ws.loaded(i)->model().dropUnsaved();
+    }
+
+    /// The Mac's MCP TAB SWITCH: the person changes tabs while an agent works: its next edit is refused rather than made
+    /// in the other project, until it (or the person) goes back, or it looks at the one in front.
+    void tabSwitch() {
+        QTemporaryDir dir;
+        Workspace ws(false);
+        MCPServer on(ws.active());
+        connect(&ws, &Workspace::activeChanged, &on, [&](Controller* now) { on.setController(*now); });
+        MCPTools::workspace() = &ws;
+        const auto off = qScopeGuard([] { MCPTools::workspace() = nullptr; });
+        on.meet("a", "agent");
+        on.meet("b", "agent");
+        auto run = [&](const QString& tool, const QJsonObject& args = {}, const QString& as = QStringLiteral("a")) {
+            const auto r = on.handle(QJsonObject{{"id", 1}, {"method", "tools/call"}, {"params", QJsonObject{{"name", tool}, {"arguments", args}}}}, as).value("result").toObject();
+            QStringList text;
+            for (const auto& c : r.value("content").toArray()) text << c.toObject().value("text").toString();
+            return std::make_pair(!r.value("isError").toBool(), text.join(u'\n'));
+        };
+        auto titles = [](Controller* c) {
+            const auto& k = c->model().project().clips;
+            return std::count_if(k.begin(), k.end(), [](const Clip& x) { return x.kind == ClipKind::text; });
+        };
+        const QString file = dir.filePath(QStringLiteral("Wedding.room"));
+        QVERIFY(run("new_project", QJsonObject{{"path", file}}).first);
+        Controller* wedding = &ws.active();
+        const int weddingTab = ws.activeIndex();
+        QVERIFY(run("add_title", QJsonObject{{"text", "One"}}).first);
+        QCOMPARE(titles(wedding), 1);
+        QCOMPARE(wedding->model().project().clips.at(0).text.string, QStringLiteral("One"));
+        // The person opens another tab.
+        ws.newTab();
+        Controller* vacation = &ws.active();
+        const int vacationTab = ws.activeIndex();
+        const auto stray = run("add_title", QJsonObject{{"text", "Two"}});
+        QVERIFY(!stray.first && stray.second.contains("Wedding") && stray.second.contains(file));
+        QVERIFY(vacation != wedding && titles(vacation) == 0 && titles(wedding) == 1);
+        QVERIFY(run("export_status").first);
+        // Asking how an export is going doesn't settle it in the other project, and another agent isn't held up.
+        QVERIFY(!run("set_sequence", QJsonObject{{"width", 1080}, {"height", 1920}}).first);
+        QVERIFY(run("add_title", QJsonObject{{"text", "Three"}}, "b").first);
+        QVERIFY(titles(vacation) == 1 && vacation->model().project().width != 1080);
+        // The person goes back: it carries on.
+        ws.select(weddingTab);
+        QVERIFY(run("add_title", QJsonObject{{"text", "Four"}, {"start", 5.0}}).first);
+        QCOMPARE(titles(wedding), 2);
+        // Looking at the one in front says it's another project, and then works there; open_project goes back.
+        ws.select(vacationTab);
+        const auto look = run("get_project");
+        QVERIFY(look.first && look.second.contains("Wedding"));
+        QVERIFY(run("add_title", QJsonObject{{"text", "Five"}, {"start", 5.0}}).first);
+        QCOMPARE(titles(vacation), 2);
+        QVERIFY(run("open_project", QJsonObject{{"path", file}}).first);
+        QVERIFY(run("add_title", QJsonObject{{"text", "Six"}, {"start", 9.0}}).first);
+        QVERIFY(&ws.active() == wedding && titles(wedding) == 3);
+        // The person closes the tab while a tool is waiting in it: the tool stops there, and says so.
+        const auto closing = [&](const QString& tool, const QJsonObject& args) {
+            QPointer<Controller> was;
+            bool closed = false;
+            QTimer::singleShot(0, &ws, [&] { was = &ws.active(); was->model().dropUnsaved(); const int tabs = ws.count(); ws.close(ws.activeIndex()); closed = ws.count() == tabs - 1; });
+            const auto r = run(tool, args);
+            if (!closed) return QStringLiteral("not closed");
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            return was ? QStringLiteral("still there") : r.second;
+        };
+        const QString other = dir.filePath(QStringLiteral("Other.room"));
+        QVERIFY(run("new_project", QJsonObject{{"path", other}}).first);
+        QCOMPARE(closing("import_media", QJsonObject{{"paths", QJsonArray{clip("a_main.mp4"), clip("b_tone.wav")}}}),
+                 QStringLiteral("The person closed “Other” while this was running, so it wasn't finished."));
+        QCOMPARE(closing("open_project", QJsonObject{{"path", other}}), QStringLiteral("The person closed Other.room."));
+        QVERIFY(run("open_project", QJsonObject{{"path", file}}).first);
+        QVERIFY(&ws.active() == wedding);
+        // Another project in the same tab.
+        wedding->model().dropUnsaved();
+        wedding->model().load(Project());
+        QVERIFY(!run("add_title", QJsonObject{{"text", "Seven"}}).first);
+        QCOMPARE(titles(wedding), 0);
+        for (int i = 0; i < ws.count(); ++i) if (ws.loaded(i)) ws.loaded(i)->model().dropUnsaved();
     }
 
     // A Magic run: the agent's edits go to a draft and land as one undo step when it finishes.

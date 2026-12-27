@@ -361,6 +361,11 @@ const std::map<QString, Draw>& table() {
             k.line(0, 0.52, 0, 0.53);
             k.p.restore();
         }},
+        {"exclamationmark.triangle", [](const Ctx& k) {
+            k.poly({{0, -0.85}, {0.92, 0.75}, {-0.92, 0.75}, {0, -0.85}});
+            k.line(0, -0.25, 0, 0.22);
+            k.line(0, 0.48, 0, 0.49);
+        }},
         {"text.bubble", [](const Ctx& k) {
             QPainterPath b;
             b.addRoundedRect(QRectF(k.at(-0.9, -0.8), k.at(0.9, 0.45)), k.len(0.3), k.len(0.3));
@@ -531,6 +536,12 @@ const std::map<QString, Draw>& table() {
             in.addRoundedRect(QRectF(k.at(-w + 0.4, -h + 0.4), k.at(w - 0.4, h - 0.4)), k.len(0.1), k.len(0.1));
             k.fill(in);
         }},
+        {"mic", [](const Ctx& k) {
+            k.rect(-0.27, -0.95, 0.27, 0.2, 0.27);
+            k.arc(0, -0.05, 0.55, 180, 180);
+            k.line(0, 0.5, 0, 0.9);
+            k.line(-0.32, 0.9, 0.32, 0.9);
+        }},
         {"xmark", [](const Ctx& k) { k.line(-0.6, -0.6, 0.6, 0.6); k.line(0.6, -0.6, -0.6, 0.6); }},
         {"plus", [](const Ctx& k) { k.line(-0.7, 0, 0.7, 0); k.line(0, -0.7, 0, 0.7); }},
         {"folder.badge.plus", [](const Ctx& k) {
@@ -547,7 +558,7 @@ const std::map<QString, Draw>& table() {
 /// names on the Mac too, so they're ported point for point.
 const std::set<QString>& lineIconNames() {
     static const std::set<QString> n = {"cursorarrow", "scissors", "square.and.arrow.down", "eye", "eye.slash", "lock", "repeat",
-                                        "arrow.left.and.right", "arrow.up.left.and.arrow.down.right", "arrow.down.right.and.arrow.up.left", "trash"};
+                                        "arrow.left.and.right", "arrow.up.left.and.arrow.down.right", "arrow.down.right.and.arrow.up.left", "trash", "scopes"};
     return n;
 }
 
@@ -607,6 +618,10 @@ QPainterPath lineIcon(const QString& name) {
         line({{2.5, 4.5}, {13.5, 4.5}});
         line({{6, 4.5}, {6, 3}, {10, 3}, {10, 4.5}});
         line({{4, 4.5}, {4.7, 13.5}, {11.3, 13.5}, {12, 4.5}});
+    } else if (name == "scopes") {
+        // A scope's bottom line, with its dots above.
+        line({{1.5, 13.5}, {14.5, 13.5}});
+        for (const QPointF& d : {QPointF(3, 9.2), QPointF(6.4, 5), QPointF(9.6, 8), QPointF(13, 3.6)}) p.addEllipse(d, 0.45, 0.45);
     }
     return p;
 }

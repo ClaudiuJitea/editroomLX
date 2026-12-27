@@ -304,6 +304,18 @@ ER_INLINE vec3 er_unpremultiply(vec4 c) {
 /// 0…1 to an 8-bit code, rounding half up.
 ER_INLINE int er_to8(float v) { return int(floor(er_clamp01(v) * 255.0 + 0.5)); }
 
+// The video scopes read this many points spread over the finished frame, whatever its size.
+#define ER_SCOPE_W 256
+#define ER_SCOPE_H 144
+
+/// A finished frame's channel as the scopes see it, 0 to 255: the 8-bit value, or an HDR project's HLG (a float) held to
+/// that range; not a number is 0.
+ER_INLINE int er_scope_level(float v, int hdr) {
+    if (hdr == ER_HDR_OFF) return er_to8(v);
+    if (v >= 1.0) return 255;
+    return v > 0.0 ? int(floor(v * 255.0)) : 0;
+}
+
 /// R'G'B' to BT.709 limited-range Y'CbCr, as code values over `maxCode` (255 or 1023).
 ER_INLINE vec3 er_rgb_to_yuv709(vec3 c, float maxCode) {
     float kr = 0.2126;

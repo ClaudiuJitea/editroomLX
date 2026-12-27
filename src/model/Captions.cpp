@@ -76,7 +76,7 @@ void Project::removeCaptions(const IdSet& ids) {
     for (auto& c : clips) if (ids.count(c.id)) c.captioned.reset();
     if (!std::any_of(clips.begin(), clips.end(), [](const Clip& c) { return c.captioned == true; })) return removeCaptionTrack();
     std::set<Uuid> still;
-    for (const auto& c : clips) if (c.captioned == true && c.assetID) still.insert(*c.assetID);
+    for (const auto& c : clips) if (c.captioned == true && c.assetID) still.insert(*c.soundID());
     if (captionFixes) {
         std::erase_if(*captionFixes, [&](const auto& kv) { return !still.count(kv.first); });
         if (captionFixes->empty()) captionFixes.reset();
@@ -92,8 +92,11 @@ void Project::removeCaptionTrack() {
 void Project::setCaptionText(const CaptionBlock& block, const QString& text) {
     const QStringList fresh = splitWhitespace(text);
     const std::vector<double> said = block.covered();
+    // Kept by what was heard: a file's recordings each have their own words.
+    const Clip* from = clip(block.clipID);
+    const Uuid heard = from ? from->soundID().value_or(block.assetID) : block.assetID;
     std::vector<CaptionFix> fixes;
-    if (captionFixes) if (auto it = captionFixes->find(block.assetID); it != captionFixes->end()) fixes = it->second;
+    if (captionFixes) if (auto it = captionFixes->find(heard); it != captionFixes->end()) fixes = it->second;
     auto set = [&](double source, const QString& t, bool merged = false) {
         std::erase_if(fixes, [&](const CaptionFix& f) { return std::abs(f.start - source) < 0.0005; });
         CaptionFix f;
@@ -112,7 +115,7 @@ void Project::setCaptionText(const CaptionBlock& block, const QString& text) {
     }
     if (!captionFixes) captionFixes.emplace();
     std::stable_sort(fixes.begin(), fixes.end(), [](const CaptionFix& a, const CaptionFix& b) { return a.start < b.start; });
-    (*captionFixes)[block.assetID] = fixes;
+    (*captionFixes)[heard] = fixes;
 }
 
 // MARK: Layout
@@ -247,10 +250,10 @@ std::vector<CaptionBlock> CaptionLayout::blocks(const Project& project, const Tr
     for (const auto& clip : project.captionedClips()) {
         const MediaAsset* asset = project.asset(clip.assetID);
         if (!asset) continue;
-        auto script = transcript(*asset);
+        auto script = transcript(clip);
         if (!script || script->isEmpty()) continue;
         std::vector<CaptionFix> fixes;
-        if (project.captionFixes) if (auto it = project.captionFixes->find(asset->id); it != project.captionFixes->end()) fixes = it->second;
+        if (project.captionFixes) if (auto it = project.captionFixes->find(clip.soundID().value_or(asset->id)); it != project.captionFixes->end()) fixes = it->second;
         auto b = blocksFor(clip, *asset, script->words, fixes);
         out.insert(out.end(), b.begin(), b.end());
     }

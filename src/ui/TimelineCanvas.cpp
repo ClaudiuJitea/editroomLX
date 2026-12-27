@@ -9,6 +9,7 @@
 #include "model/Timecode.h"
 #include <QApplication>
 #include <QContextMenuEvent>
+#include <QHelpEvent>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -16,6 +17,7 @@
 #include <QPainter>
 #include <QPointer>
 #include <QPainterPath>
+#include <QToolTip>
 #include <QFileInfo>
 #include <QUrl>
 #include <chrono>
@@ -123,10 +125,15 @@ TimelineCanvas::TimelineCanvas(Controller& c, QWidget* parent)
     connect(&m, &EditorModel::playheadChanged, this, [this](double t) {
         // While playing, the playhead is kept in view: the page turns when it reaches the edge.
         const double px = x(t);
-        if (c_.model().isPlaying() && (px > width() - 28 || px < 0)) c_.model().setView(std::nullopt, t * pps() - 48);
+        if (c_.model().isPlaying() && (px > width() - 28 || px < 0)) {
+            const double was = view().scrollX;
+            c_.model().setView(std::nullopt, t * pps() - 48);
+            if (view().scrollX != was) refreshHoverAfterScroll();
+        }
         placePlayhead();
+        if (c_.model().skimTime()) update();
         // A graph dot dragged in the inspector moves the playhead; its time tag goes with it.
-        if (c_.model().showPlayheadTime() || scrubReadout_ || c_.model().skimTime()) update();
+        else if (c_.model().showPlayheadTime() || scrubReadout_) update(0, 0, width(), int(TimelineLayout::ruler));
     });
     connect(&c_.thumbnails(), &Thumbnails::ready, this, qOverload<>(&QWidget::update));
     connect(&c_.sound(), &SoundStore::waveformReady, this, qOverload<>(&QWidget::update));
@@ -318,13 +325,20 @@ void TimelineCanvas::clearHover() {
     unsetCursor();
 }
 
+void TimelineCanvas::refreshHoverAfterScroll() {
+    if (drag_.kind != Drag::Kind::none || !isActiveWindow() || !underMouse() || QApplication::mouseButtons() != Qt::NoButton) return;
+    const QPointF p = mapFromGlobal(QPointF(QCursor::pos()));
+    if (QRectF(QWidget::rect()).contains(p)) updateHover(p);
+}
+
 void TimelineCanvas::updateHover(QPointF p) {
     EditorModel& m = c_.model();
     std::optional<std::pair<Uuid, Zone>> newHover;
     std::optional<std::pair<Uuid, double>> newCut;
     QCursor cursor = Qt::ArrowCursor;
     if (p.y() < TimelineLayout::ruler) {
-        cursor = Qt::ArrowCursor;
+        const double fromPlayhead = p.x() - x(m.playhead());
+        if ((std::abs(fromPlayhead) > 6 || fromPlayhead > 1) && markerHit(p)) cursor = Qt::PointingHandCursor;
     } else if (m.tool == Tool::blade) {
         cursor = cutCursor();
         if (auto h = hit(p)) {
@@ -379,7 +393,6 @@ void TimelineCanvas::press(QMouseEvent* e, int clickCount) {
     // Working on the timeline: Delete is for clips again, not Media panel items.
     m.mediaSelection.clear();
     m.folderSelection.clear();
-    m.skim(std::nullopt);
     setFocus();
     const QPointF p = e->position();
     lastDragPoint_ = p;
@@ -387,29 +400,38 @@ void TimelineCanvas::press(QMouseEvent* e, int clickCount) {
     const bool extend = e->modifiers() & Qt::ShiftModifier;
 
     if (p.y() < TimelineLayout::ruler) {
-        // The playhead sits on top of markers, so near it a click takes the playhead; a marker under it can still
-        // be clicked by its name.
-        const bool onPlayhead = std::abs(p.x() - x(m.playhead())) <= 6;
-        if (!onPlayhead) {
+        // The playhead sits on top of markers, so near it a click takes the playhead, except on a flag to its right: a
+        // marker just added at the playhead can still be clicked.
+        const double fromPlayhead = p.x() - x(m.playhead());
+        const bool onPlayhead = std::abs(fromPlayhead) <= 6;
+        if (!onPlayhead || fromPlayhead > 1) {
             if (auto id = markerHit(p)) {
+                m.skim(std::nullopt);
                 drag_ = Drag();
                 drag_.kind = Drag::Kind::marker;
                 drag_.id = *id;
                 drag_.startX = p.x();
                 return;
             }
+        }
+        if (!onPlayhead) {
             if (auto isIn = rangeEdgeHit(p)) {
+                m.skim(std::nullopt);
                 drag_ = Drag();
                 drag_.kind = Drag::Kind::rangeEdge;
                 drag_.isIn = *isIn;
                 return;
             }
         }
+        // Don't seek back to the old playhead between a skim and a ruler click.
+        const bool skimming = m.skimTime().has_value();
         drag_ = Drag();
         drag_.kind = Drag::Kind::scrub;
-        scrub(p);
+        scrub(p, true);
+        if (skimming) update();
         return;
     }
+    m.skim(std::nullopt);
 
     // The caption track: pick captions (Shift adds); a double-click goes to one to retype it.
     if (inCaptionRow(p)) {
@@ -692,9 +714,10 @@ void TimelineCanvas::mouseReleaseEvent(QMouseEvent* e) {
     stopAutoscroll();
     const Drag finished = drag_;
     drag_ = Drag();
-    // A trim showed its edge's frame in the viewer: back to the edit.
-    if (finished.kind == Drag::Kind::trim) c_.sourcePreview().clear();
     switch (finished.kind) {
+    case Drag::Kind::scrub:
+        if (finished.moved) scrub(e->position(), true);
+        break;
     case Drag::Kind::move:
         if (duplicating_) {
             // Alt-drag: the clips stay where they were and copies land where they were dropped.
@@ -726,6 +749,12 @@ void TimelineCanvas::mouseReleaseEvent(QMouseEvent* e) {
                 proj.resolveOverlaps(keys);
             });
         }
+        // A trim showed its edge's frame in the viewer: back to the edit. The new clip positions are committed before
+        // the viewer leaves the edge.
+        if (finished.kind == Drag::Kind::trim) {
+            if (m.isPlaying() && !moved.empty()) m.flushRebuild();
+            c_.sourcePreview().endTrim(m.isPlaying());
+        }
         break;
     }
     case Drag::Kind::marker:
@@ -755,16 +784,23 @@ void TimelineCanvas::mouseReleaseEvent(QMouseEvent* e) {
     updateHover(e->position());
 }
 
-void TimelineCanvas::scrub(QPointF p) {
+void TimelineCanvas::scrub(QPointF p, bool exact) {
     EditorModel& m = c_.model();
     double t = std::max(0.0, time(p.x()));
     const auto s = snap({t}, m.project().snapTargets({}), 6);
     if (s) t += s->first;
     lastScrubSnap_ = s ? std::optional<double>(s->second) : std::nullopt;
-    m.scrub(t);
-    m.scrubSound(m.playhead());
+    if (exact) {
+        m.seek(t);
+    } else {
+        if (m.project().snapFrame(t) == m.playhead()) return;
+        drag_.moved = true;
+        m.scrub(t);
+    }
+    if (scrubReadout_ != m.playhead()) m.scrubSound(m.playhead());
     scrubReadout_ = m.playhead();
-    update();
+    // Only the time tag moves.
+    update(0, 0, width(), int(TimelineLayout::ruler));
 }
 
 void TimelineCanvas::updateMove(const Clip& grabbed, double startTime, const std::vector<Clip>& originals, QPointF p) {
@@ -941,8 +977,8 @@ void TimelineCanvas::showTrimFrame(const Clip& grabbed, bool left) {
     const double t = left ? c.start : std::max(c.start, c.end() - 1 / std::max(1.0, p.fps));
     const double src = c.isFreeze() ? c.sourceStart : c.sourceTime(t);
     const double shown = std::min(std::max(0.0, c.playsBackwards() ? asset->duration - src : src), std::max(0.0, asset->duration - 0.02));
-    // Frames are decoded one after another and shown as they come (LX has no made-ahead scrub frames yet).
-    c_.sourcePreview().show(*asset, shown, left ? QStringLiteral("In") : QStringLiteral("Out"));
+    // From the made-ahead frames when they're there, else decoded one after another and shown as they come.
+    c_.sourcePreview().show(*asset, shown, left ? QStringLiteral("In") : QStringLiteral("Out"), c.playsBackwards());
 }
 
 void TimelineCanvas::updateStickyTrim(const Clip& grabbed, bool left, double startTime, const std::vector<Clip>& originals, QPointF p) {
@@ -1057,6 +1093,12 @@ bool TimelineCanvas::event(QEvent* e) {
         auto* g = static_cast<QNativeGestureEvent*>(e);
         if (g->gestureType() == Qt::ZoomNativeGesture) { c_.model().zoom(1 + g->value()); return true; }
     }
+    if (e->type() == QEvent::ToolTip) {
+        auto* h = static_cast<QHelpEvent*>(e);
+        const QString tip = h->pos().y() < TimelineLayout::ruler ? markerTip(h->pos()) : QString();
+        if (tip.isEmpty()) QToolTip::hideText(); else QToolTip::showText(h->globalPos(), tip, this);
+        return true;
+    }
     return QWidget::event(e);
 }
 
@@ -1095,13 +1137,15 @@ void TimelineCanvas::contextMenuEvent(QContextMenuEvent* e) {
         const Clip clip = h->clip;
         const double t = m.playhead();
         add(&menu, QStringLiteral("Split at Playhead"), [&m] { m.splitAtPlayhead(); }, t > clip.start && t < clip.end());
+        add(&menu, QStringLiteral("Join Clips"), [&m] { m.joinClips(); }, m.canJoinClips());
         add(&menu, QStringLiteral("Detach Audio"), [&m] { m.detachAudio(); }, m.selectionIsLinked());
         add(&menu, QStringLiteral("Reveal in Media"), [&m, id = clip.id] { m.revealInMedia(id); }, clip.assetID && m.project().asset(clip.assetID));
         if (usesSource(clip.kind)) {
             add(&menu, QStringLiteral("Freeze Frame at Playhead"), [&m] { m.freezeFrame(); },
                 clip.kind == ClipKind::video && !clip.isFreeze() && t >= clip.start && t < clip.end());
-            add(&menu, !clip.isReversed() ? QStringLiteral("Reverse") : QStringLiteral("Play Forwards"), [&m] { m.reverseSelection(); }, !clip.isFreeze());
         }
+        if (usesSource(clip.kind) || m.canReverse()) add(&menu, m.reverseTitle(), [&m] { m.reverseSelection(); }, m.canReverse());
+        if (m.selection().size() > 1) add(&menu, QStringLiteral("Reverse as Group"), [&m] { m.reverseSelection(true); }, m.canReverseAsGroup());
         if (clip.playsSource()) {
             QMenu* speed = menu.addMenu(QStringLiteral("Speed"));
             for (int pct : {25, 50, 100, 200, 400, 800, 1600, 3000})
@@ -1342,11 +1386,17 @@ void TimelineCanvas::dropEvent(QDropEvent* e) {
 
 // MARK: Drawing
 
-void TimelineCanvas::paintEvent(QPaintEvent*) {
+void TimelineCanvas::paintEvent(QPaintEvent* e) {
     QPainter ctx(this);
     ctx.setRenderHint(QPainter::Antialiasing);
     EditorModel& m = c_.model();
     const Project& project = m.project();
+    // Only the time tag moves during a scrub. Avoid redrawing every thumbnail and waveform on each mouse event.
+    if (drag_.kind == Drag::Kind::scrub && e->rect().bottom() < TimelineLayout::ruler) {
+        drawRuler(ctx, project);
+        drawReadout(ctx, project);
+        return;
+    }
     layout_ = TimelineLayout(project, view().rowHeight);
     const double ruler = TimelineLayout::ruler;
     const double W = width(), H = height();
@@ -1534,18 +1584,27 @@ void TimelineCanvas::paintEvent(QPaintEvent*) {
         ctx.setPen(Qt::white);
         ctx.drawText(r, Qt::AlignCenter, bubble_->first);
     }
-    // The playhead's time beside its flag while it's being dragged.
+    drawReadout(ctx, project);
+}
+
+void TimelineCanvas::drawReadout(QPainter& ctx, const Project& project) {
+    const EditorModel& m = c_.model();
+    const double W = width();
+    // The playhead's time beside its flag while it's being dragged, or a marker's, in the marker's colour.
     const std::optional<double> readout = scrubReadout_ ? scrubReadout_ : (m.showPlayheadTime() ? std::optional<double>(m.playhead()) : std::nullopt);
     if (readout) {
+        std::optional<QColor> tint;
+        if (drag_.kind == Drag::Kind::marker)
+            for (const auto& mk : project.markerList()) if (mk.id == drag_.id) tint = Theme::hex(Marker::hex(mk.tint));
         const QString text = Timecode::string(*readout, project.fps);
         const QFontMetricsF fm(readoutFont());
         QRectF r(x(*readout) + 10, 4, fm.horizontalAdvance(text) + 12, fm.height() + 4);
         if (r.right() > W - 4) r.moveLeft(x(*readout) - 10 - r.width());
         ctx.setPen(Qt::NoPen);
-        ctx.setBrush(Theme::accent());
+        ctx.setBrush(tint.value_or(Theme::accent()));
         ctx.drawRoundedRect(r, 4, 4);
         ctx.setFont(readoutFont());
-        ctx.setPen(Qt::white);
+        ctx.setPen(tint ? QColor(0x14, 0x14, 0x14) : QColor(Qt::white));
         ctx.drawText(r, Qt::AlignCenter, text);
     }
 }
@@ -1565,7 +1624,7 @@ std::vector<CaptionBlock> TimelineCanvas::shownCaptions() const {
         }
     }
     const EditorHost* host = c_.model().host();
-    return CaptionLayout::blocks(q, [host](const MediaAsset& a) { return host->transcript(a.id); });
+    return CaptionLayout::blocks(q, [host](const Clip& c) { return host->transcript(host->soundID(c)); });
 }
 
 void TimelineCanvas::drawCaptions(QPainter& ctx, const QRectF& lane, bool dim) {
@@ -1647,13 +1706,11 @@ void TimelineCanvas::drawRuler(QPainter& ctx, const Project& project) {
         }
         ++k;
     }
-    // Markers: a coloured flag with the name beside it.
-    for (const auto& mk : project.markerList()) {
-        const double mx = std::round(x(mk.time));
-        const double lw = markerLabelWidth(mk);
+    // Markers: a coloured flag with the name beside it, as much of it as fits.
+    for (const auto& [mk, mx, full, lw] : markerLabels(project)) {
         if (mx + 12 + lw <= 0 || mx >= W + 1) continue;
         const QColor color = Theme::hex(Marker::hex(mk.tint));
-        ctx.fillRect(QRectF(mx + 1, 3, lw + 14, ruler - 5), Theme::panel());
+        ctx.fillRect(QRectF(mx + 1, 3, lw > 0 ? lw + 14 : 9, ruler - 5), Theme::panel());
         ctx.fillRect(QRectF(mx, 4, 1, ruler - 5), color);
         QPainterPath flag;
         flag.moveTo(mx, 4);
@@ -1663,11 +1720,13 @@ void TimelineCanvas::drawRuler(QPainter& ctx, const Project& project) {
         flag.lineTo(mx, 12);
         flag.closeSubpath();
         ctx.fillPath(flag, color);
+        if (lw <= 0) continue;
         ctx.setFont(markerFont());
         QColor tc = Theme::text();
         tc.setAlphaF(0.92);
         ctx.setPen(tc);
-        ctx.drawText(QPointF(mx + 11, 5 + QFontMetricsF(markerFont()).ascent()), mk.name);
+        ctx.drawText(QPointF(mx + 11, 5 + QFontMetricsF(markerFont()).ascent()),
+                     full <= lw ? mk.name : QFontMetricsF(markerFont()).elidedText(mk.name, Qt::ElideRight, lw));
     }
     // In/out: the stretch between is lit, with a white bracket at each end.
     if (project.inPoint || project.outPoint) {
@@ -1682,16 +1741,44 @@ void TimelineCanvas::drawRuler(QPainter& ctx, const Project& project) {
     }
 }
 
-double TimelineCanvas::markerLabelWidth(const Marker& m) const { return QFontMetricsF(markerFont()).horizontalAdvance(m.name); }
-
-/// The marker whose flag or name is under a point on the ruler (the last drawn wins).
-std::optional<Uuid> TimelineCanvas::markerHit(QPointF p) const {
-    const auto list = c_.model().project().markerList();
-    for (auto it = list.rbegin(); it != list.rend(); ++it) {
-        const double mx = x(it->time);
-        if (p.x() >= mx - 4 && p.x() <= mx + 12 + markerLabelWidth(*it)) return it->id;
+std::vector<TimelineCanvas::MarkerLabel> TimelineCanvas::markerLabels(const Project& project) const {
+    const auto markers = project.markerList();
+    const QFontMetricsF fm(markerFont());
+    std::vector<MarkerLabel> out;
+    for (size_t i = 0; i < markers.size(); ++i) {
+        const double mx = std::round(x(markers[i].time));
+        const double room = std::min(150.0, i + 1 < markers.size() ? x(markers[i + 1].time) - mx - 18 : INFINITY);
+        const double full = std::ceil(fm.horizontalAdvance(markers[i].name));
+        out.push_back({markers[i], mx, full, full <= room ? full : room >= 30 ? std::floor(room) : 0});
     }
+    return out;
+}
+
+std::optional<double> TimelineCanvas::markerNameWidth(const Uuid& id) const {
+    for (const auto& l : markerLabels(c_.model().project())) if (l.marker.id == id) return l.width;
     return std::nullopt;
+}
+
+/// The marker whose flag is under a point on the ruler (the nearest, where flags are close together). Its name isn't
+/// clicked: that part of the ruler moves the playhead.
+std::optional<Uuid> TimelineCanvas::markerHit(QPointF p) const {
+    std::optional<Uuid> found;
+    double best = INFINITY;
+    for (const auto& mk : c_.model().project().markerList()) {
+        const double off = std::abs(p.x() - x(mk.time) - 4);
+        if (off <= 8 && off < best) { best = off; found = mk.id; }
+    }
+    return found;
+}
+
+QString TimelineCanvas::markerTip(QPointF p) const {
+    const auto flag = markerHit(p);
+    const auto labels = markerLabels(c_.model().project());
+    for (auto l = labels.rbegin(); l != labels.rend(); ++l) {
+        if (flag ? *flag != l->marker.id : !(p.x() >= l->x && p.x() <= l->x + 12 + l->width)) continue;
+        return l->width < l->full ? l->marker.name : QString();
+    }
+    return {};
 }
 
 std::optional<bool> TimelineCanvas::rangeEdgeHit(QPointF p) const {
@@ -1807,6 +1894,10 @@ void TimelineCanvas::drawClip(QPainter& ctx, const Clip& c, double alpha) {
         // Files being dropped have no library item yet: their outline shows the file's name, not "Missing".
         const bool fileGhost = !c.assetID && usesSource(c.kind) && std::any_of(ghosts_.begin(), ghosts_.end(), [&](const Clip& g) { return g.id == c.id; });
         QString label = fileGhost ? fileGhostLabel_.value_or(QString()) : m.project().name(c);
+        // Which of its file's recordings plays, when there are several.
+        if (c.kind == ClipKind::audio && c.assetID)
+            if (const auto file = c_.media().probe(*c.assetID); file && file->recordings.size() > 1)
+                label += QStringLiteral("  ·  ") + file->recordingName(c_.media().recording(c));
         if (c.isFreeze()) label += QStringLiteral("   Freeze");
         else if (std::abs(c.speed - 1) > 0.001) label += QStringLiteral("   %1%").arg(int(std::round(c.speed * 100)));
         if (c.isReversed()) label += QStringLiteral("   Reversed");
@@ -2068,7 +2159,7 @@ void TimelineCanvas::drawFilmstrip(QPainter& ctx, const Clip& c, const MediaAsse
 /// while scrolling.
 void TimelineCanvas::drawWaveform(QPainter& ctx, const Clip& c, const QRectF& r, const QRectF& visible) {
     if (!c.assetID) return;
-    const Waveform* wf = c_.sound().waveform(*c.assetID, false);
+    const auto wf = c_.sound().waveform(c, false);
     if (!wf || visible.width() <= 0 || wf->peaks.empty()) return;
     const double top = r.top() + 2, base = r.bottom() - 1;
     if (base - top <= 4) return;

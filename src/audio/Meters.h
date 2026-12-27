@@ -18,7 +18,7 @@ struct MeterReading {
 
 class MeterState {
 public:
-    using WaveformFor = std::function<const Waveform*(const Uuid& asset)>;
+    using WaveformFor = std::function<std::shared_ptr<const Waveform>(const Clip& clip)>;
     void update(const Project& project, const WaveformFor& waveforms, double t, bool playing, double now);
     const std::map<Uuid, MeterReading>& tracks() const { return tracks_; }
     const MeterReading& master() const { return master_; }

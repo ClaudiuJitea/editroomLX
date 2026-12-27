@@ -342,6 +342,176 @@ private slots:
         QCOMPARE(rr.clips.size(), size_t(4));
     }
 
+    /// The Mac's RIPPLE ALL TRACKS self-test: gaps opened and closed, ripple trims and Ripple Delete.
+    void rippleAllTracks() {
+        Project p;
+        p.fps = 25;
+        const Uuid v1 = p.videoTracks[0].id, v2 = p.videoTracks[1].id, a1 = p.audioTracks[0].id, a2 = p.audioTracks[1].id;
+        auto clip = [](Uuid t, ClipKind kind, double s, double e, std::optional<Uuid> link = {}) {
+            Clip c(t, kind, s, e - s);
+            c.linkID = link;
+            return c;
+        };
+        // Two scenes cut at 4s, the second's sound starting at 3s; a title in it; music throughout.
+        const Uuid one = newUuid(), two = newUuid();
+        const Clip a = clip(v1, ClipKind::solid, 0, 4, one), aSound = clip(a1, ClipKind::audio, 0, 3, one);
+        const Clip b = clip(v1, ClipKind::solid, 4, 8, two), bSound = clip(a1, ClipKind::audio, 3, 8, two);
+        const Clip title = clip(v2, ClipKind::text, 5, 6), music = clip(a2, ClipKind::audio, 0, 10);
+        p.clips = {a, aSound, b, bSound, title, music};
+        using At = std::pair<double, double>;
+        auto at = [](const Project& q, const Clip& c) {
+            const Clip* x = q.clip(c.id);
+            return x ? At(std::round(x->start * 100) / 100, std::round(x->end() * 100) / 100) : At(-1, -1);
+        };
+        auto clean = [](const Project& q) {
+            for (const auto& x : q.clips) {
+                if (!(x.duration > 0)) return false;
+                for (const auto& y : q.clips) if (y.id != x.id && y.trackID == x.trackID && y.start < x.end() - 1e-6 && y.end() > x.start + 1e-6) return false;
+            }
+            return true;
+        };
+#define AT(q, c, s, e) QCOMPARE(at(q, c), At(s, e))
+        const IdSet every{v1, v2, a1, a2};
+        Project q = p;
+        q.insertGap(2, 1.5, every);
+        AT(q, a, 0, 2); AT(q, b, 5.5, 9.5); AT(q, title, 6.5, 7.5); AT(q, music, 0, 2);
+        double last = 0;
+        for (const auto& c : q.clips) if (c.trackID == a2) last = std::max(last, c.end());
+        QCOMPARE(last, 11.5);
+        QVERIFY(clean(q));
+        q.rippleRemove(2, 3.5, every);
+        AT(q, b, 4, 8); AT(q, title, 5, 6); AT(q, bSound, 3, 8);
+        q = p;
+        q.rippleTrim(a, {a.id, aSound.id}, 0, 6);
+        AT(q, a, 0, 6); AT(q, aSound, 0, 5); AT(q, b, 6, 10); AT(q, bSound, 5, 10); AT(q, title, 7, 8); AT(q, music, 0, 10);
+        QVERIFY(clean(q));
+        q = p;
+        q.rippleTrim(b, {b.id, bSound.id}, 4, 7);
+        AT(q, b, 4, 7); AT(q, bSound, 3, 7); AT(q, title, 5, 6);
+        q = p;
+        q.rippleTrim(title, {title.id}, 5.4, 6);
+        AT(q, title, 5, 5.6);
+        q = p;
+        q.rippleTrim(b, {b.id, bSound.id}, 3, 8);
+        AT(q, b, 4, 9); AT(q, bSound, 3, 9); AT(q, title, 6, 7); AT(q, a, 0, 4);
+        QVERIFY(clean(q));
+        // Ripple Delete: a shot, with later titles and a sound effect following it and the music left whole.
+        const Uuid c3 = newUuid();
+        const Clip c = clip(v1, ClipKind::solid, 8, 12, c3), cSound = clip(a1, ClipKind::audio, 8, 12, c3), late = clip(v2, ClipKind::text, 9, 10);
+        p.audioTracks.push_back(Track(TrackKind::audio));
+        const Clip ding = clip(p.audioTracks[2].id, ClipKind::audio, 9, 9.5);
+        Project d = p;
+        d.clips = {a, clip(a1, ClipKind::audio, 0, 4, one), b, clip(a1, ClipKind::audio, 4, 8, two), music, c, cSound, late, ding};
+        q = d;
+        q.rippleDelete(q.linked({b.id}));
+        AT(q, c, 4, 8); AT(q, cSound, 4, 8); AT(q, late, 5, 6); AT(q, ding, 5, 5.5); AT(q, music, 0, 10); AT(q, a, 0, 4);
+        QVERIFY(clean(q));
+        // A title over a shot: only the titles close up.
+        q = d;
+        q.clips.push_back(title);
+        q.rippleDelete({title.id});
+        AT(q, late, 8, 9); AT(q, c, 8, 12); AT(q, ding, 9, 9.5); AT(q, b, 4, 8);
+        // A shot with a title on it: the titles stay.
+        q = d;
+        q.clips.push_back(title);
+        q.rippleDelete(q.linked({b.id}));
+        AT(q, title, 5, 6); AT(q, late, 9, 10); AT(q, c, 4, 8); AT(q, ding, 5, 5.5);
+        // Both picked: they go, and everything follows the shot.
+        q = d;
+        q.clips.push_back(title);
+        q.rippleDelete(q.linked({b.id, title.id}));
+        AT(q, late, 5, 6); AT(q, c, 4, 8);
+        // Two shots apart.
+        q = d;
+        q.rippleDelete(q.linked({a.id, c.id}));
+        AT(q, b, 0, 4); AT(q, ding, 5, 5.5);
+        // A video on V2 whose sound is on the music's track doesn't leave it.
+        q = d;
+        const Uuid pair = newUuid();
+        const Clip over = clip(v2, ClipKind::solid, 13, 14, pair), overSound = clip(a2, ClipKind::audio, 13, 14, pair);
+        q.clips.push_back(over);
+        q.clips.push_back(overSound);
+        q.rippleDelete(q.linked({b.id}));
+        AT(q, over, 13, 14); AT(q, overSound, 13, 14); AT(q, c, 4, 8);
+        q = p;
+        q.audioTracks[1].locked = true;
+        q.insertGap(2, 1, every);
+        AT(q, music, 0, 10); AT(q, b, 5, 9);
+#undef AT
+    }
+
+    /// The Mac's JOIN CLIPS self-test: a split taken back exactly, zoom, speed and sound included, and nothing joined
+    /// that would lose an edit.
+    void joinClips() {
+        Project p;
+        p.fps = 25;
+        const Uuid v = p.videoTracks[0].id, s = p.audioTracks[0].id, file = newUuid(), link = newUuid();
+        Clip a(v, ClipKind::video, 1, 9, 2, 1.5);
+        a.assetID = file; a.linkID = link; a.fadeIn = 0.5; a.fadeOut = 1; a.transitionIn = Transition();
+        a.transform = ClipTransform();
+        ZoomMove z;
+        z.mode = ZoomMove::Mode::inOut; z.from = 1; z.p1 = 1; z.p2 = 3.5; z.p3 = 6; z.p4 = 8;
+        a.transform->zoom = z;
+        Clip b(s, ClipKind::audio, 1, 9, 2, 1.5);
+        b.assetID = file; b.linkID = link; b.gainDB = -3;
+        p.clips = {a, b};
+        auto close = [](const Clip* x, const Clip& y) {
+            auto zoom = [](const Clip& c, double ZoomMove::*k) { return c.transform && c.transform->zoom ? (*c.transform->zoom).*k : 0.0; };
+            return x && std::abs(x->start - y.start) < 1e-6 && std::abs(x->duration - y.duration) < 1e-6 && std::abs(x->sourceStart - y.sourceStart) < 1e-6
+                && x->fadeIn == y.fadeIn && std::abs(x->fadeOut - y.fadeOut) < 1e-6 && x->transitionIn == y.transitionIn && x->linkID == y.linkID
+                && std::abs(zoom(*x, &ZoomMove::p2) - zoom(y, &ZoomMove::p2)) < 1e-6 && std::abs(zoom(*x, &ZoomMove::p4) - zoom(y, &ZoomMove::p4)) < 1e-6;
+        };
+        Project cut = p;
+        cut.split({a.id, b.id}, 4);
+        IdSet later, all;
+        for (const auto& c : cut.clips) if (c.end() > 7) later.insert(c.id);
+        cut.split(later, 7);
+        QCOMPARE(cut.clips.size(), size_t(6));
+        for (const auto& c : cut.clips) { all.insert(c.id); if (c.id != a.id) QVERIFY(!c.transitionIn); }
+        Project q = cut;
+        q.joinClips(all, 0);
+        QCOMPARE(q.clips.size(), size_t(2));
+        QVERIFY(close(q.clip(a.id), a) && close(q.clip(b.id), b));
+        q = cut;
+        q.joinClips({a.id}, 4);
+        QCOMPARE(q.clips.size(), size_t(4));
+        QCOMPARE(q.clip(a.id)->end(), 7.0);
+        auto refuses = [&](const std::function<void(Project&, Clip&)>& change) {
+            Project r = cut;
+            for (size_t i = 0; i < r.clips.size(); ++i) if (r.clips[i].trackID == v && r.clips[i].start == 4) { change(r, r.clips[i]); return !r.canJoin({a.id}, 4); }
+            return false;
+        };
+        QVERIFY(!refuses([](Project&, Clip&) {}));
+        QVERIFY(refuses([](Project&, Clip& c) { c.sourceStart += 0.5; }));
+        QVERIFY(refuses([](Project&, Clip& c) { c.grade = ColorGrade(); c.grade->exposure = 1; }));
+        QVERIFY(refuses([](Project&, Clip& c) { c.start += 1; }));
+        QVERIFY(refuses([](Project&, Clip& c) { c.transitionIn = Transition(); }));
+        QVERIFY(refuses([](Project&, Clip& c) { c.speed = 2; }));
+        QVERIFY(refuses([](Project&, Clip& c) { c.linkID.reset(); }));
+        QVERIFY(refuses([](Project& r, Clip& c) { for (auto& o : r.clips) if (o.linkID == c.linkID && o.kind == ClipKind::audio) o.gainDB = 0; }));
+        QVERIFY(refuses([](Project& r, Clip&) { r.audioTracks[0].locked = true; }));
+    }
+
+    void recordingIds() {
+        const Uuid file = QUuid::fromString(QStringLiteral("00112233-4455-6677-8899-aabbccddeeff"));
+        QCOMPARE(soundID(file, 0), file);
+        QCOMPARE(soundID(file, 2), QUuid::fromString(QStringLiteral("a5112233-4455-6677-8899-aabbccddeefd")));
+        Clip c(newUuid(), ClipKind::audio, 0, 1);
+        QVERIFY(!c.soundID());
+        c.assetID = file;
+        QCOMPARE(*c.soundID(), file);
+        c.recording = 2;
+        QCOMPARE(*c.soundID(), soundID(file, 2));
+        // The sound of a picture: the same file's, linked to it.
+        Project p;
+        Clip v(p.videoTracks[0].id, ClipKind::video, 0, 1);
+        v.assetID = file;
+        v.linkID = c.linkID = newUuid();
+        p.clips = {v, c};
+        QCOMPARE(p.sound(v).id, c.id);
+        QCOMPARE(p.sound(c).id, c.id);
+    }
+
     void trimLimits() {
         Project p;
         const Uuid v = p.videoTracks[0].id;

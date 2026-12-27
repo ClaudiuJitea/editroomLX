@@ -121,7 +121,7 @@ const std::vector<QString>& Shortcut::groups() {
 bool Shortcut::inMenu(A a) {
     switch (a) {
     case A::playPause: case A::stepBack: case A::stepForward: case A::previousEdit: case A::nextEdit:
-    case A::goToStart: case A::goToEnd: case A::loop: case A::fullScreenViewer: case A::selectTool: case A::cutTool:
+    case A::goToStart: case A::goToEnd: case A::fullScreenViewer: case A::selectTool: case A::cutTool:
         return false;
     default: return true;
     }

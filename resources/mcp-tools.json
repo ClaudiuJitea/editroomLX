@@ -1,5 +1,5 @@
 {
- "instructions": "Editroom is a video editor. Times are in seconds. Video tracks are V1, V2, … (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, …. A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath, as on the timeline. Start with get_project and list_media; analyze_media finds a clip's best moments or a song's beats; look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they show or what's said. After looking at a clip, save what you saw with note_media; list_media gives those notes back next time, so trust a clip's notes and look again only for an exact frame. Each edit is shown to the person with your own cursor and can be undone with history. auto_edit builds a whole cut on its own, and export delivers it to a file (vertical, square or portrait too, at a loudness target).",
+ "instructions": "Editroom is a video editor. Times are in seconds. Video tracks are V1, V2, … (V1 is the bottom; higher tracks cover lower ones) and audio tracks are A1, A2, …. A video with sound is placed as a linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip, title or solid over another on the same track overwrites what's underneath, as on the timeline. Start with get_project and list_media; analyze_media finds a clip's best moments or a song's beats; look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they show or what's said. After looking at a clip, save what you saw with note_media; list_media gives those notes back next time, so trust a clip's notes and look again only for an exact frame. Each edit is shown to the person with your own cursor and can be undone with history. new_project, open_project and save_project (with a path) start, open and save projects, each in its own tab; the other tools always work on the tab in front, and are refused if the person has changed tabs since your last call. auto_edit builds a whole cut on its own, and export delivers it to a file (vertical, square or portrait too, at a loudness target).",
  "tools": [
   {
    "name": "get_project",
@@ -227,7 +227,7 @@
   {
    "name": "add_clip",
    "title": "Add clip",
-   "description": "Drags a library item onto the timeline. A video with sound brings its audio, linked.",
+   "description": "Drags a library item onto the timeline. A video with sound brings its audio, linked, on an audio track that's free there (a new one if none is). What's underneath on that track is overwritten; the result lists any clips that were.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -265,7 +265,7 @@
   {
    "name": "add_title",
    "title": "Add title",
-   "description": "Adds a text title, typed in.",
+   "description": "Adds a text title, typed in. What's underneath on that track is overwritten; the result lists any clips that were.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -299,7 +299,7 @@
   {
    "name": "move_clip",
    "title": "Move clip",
-   "description": "Moves a clip (and anything linked to it) in time, and optionally to another track of the same kind.",
+   "description": "Moves a clip (and anything linked to it) in time, and optionally to another track of the same kind. What's underneath on that track is overwritten; the result lists any clips that were.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -330,7 +330,7 @@
   {
    "name": "trim_clip",
    "title": "Trim clip",
-   "description": "Moves a clip's start and/or end edge on the timeline (and its linked clip's). The source moves with the start edge.",
+   "description": "Moves a clip's start and/or end edge on the timeline (and its linked clip's). The source moves with the start edge. An edge pulled out over another clip overwrites it; the result lists any clips that were. With ripple, every track moves instead of being overwritten: a longer clip pushes everything after it later, a shorter one closes the gap, and all tracks stay in sync.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -345,6 +345,10 @@
      "end": {
       "type": "number",
       "description": "New end edge."
+     },
+     "ripple": {
+      "type": "boolean",
+      "description": "Move everything after the clip on every unlocked track by as much (default false). Pulling start earlier keeps the clip where it starts and adds the time after it. Clips already playing at that point, like music, aren't cut when it gets longer."
      }
     },
     "required": [
@@ -648,6 +652,40 @@
    }
   },
   {
+   "name": "insert_gap",
+   "title": "Insert a gap",
+   "description": "Opens empty time at a point on every track (or only the tracks given), the reverse of remove_range: everything after it moves later together and stays in sync. Clips crossing the point are cut there; the result lists them. To make one clip longer, use trim_clip with ripple.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "at": {
+      "type": "number",
+      "description": "Where the gap starts, in seconds."
+     },
+     "duration": {
+      "type": "number",
+      "description": "How long it is, in seconds."
+     },
+     "tracks": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Only these tracks (V1, A1…). Default: every track."
+     }
+    },
+    "required": [
+     "at",
+     "duration"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
    "name": "set_grade",
    "title": "Color",
    "description": "The Color effect (look, exposure, contrast, saturation, temperature, wheels) for video and photo clips; titles and solids have their own color. Leave out what shouldn't change.",
@@ -930,12 +968,63 @@
    }
   },
   {
-   "name": "save_project",
-   "title": "Save project",
-   "description": "Saves the project to its file. A project that's never been saved has to be saved by the person.",
+   "name": "new_project",
+   "title": "New project",
+   "description": "Starts an empty project, in a tab of its own (or the tab in front, if that's empty). What was open stays open in its tab. Every tool then works on the new one. Give a path to save it there straight away.",
    "inputSchema": {
     "type": "object",
-    "properties": {},
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Where to save it, like ~/Movies/My Film.room. The folder has to exist, and there can't be a file there already. Without one it's Untitled until it's saved."
+     }
+    },
+    "required": []
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "open_project",
+   "title": "Open project",
+   "description": "Opens an Editroom project file (.room) in a tab, or brings its tab to the front if it's open already, and answers once it's ready to edit. What was open stays open in its tab. Every tool then works on this one. Says which of its media can't be found.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "The project file's path."
+     }
+    },
+    "required": [
+     "path"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "save_project",
+   "title": "Save project",
+   "description": "Saves the project to its file. With a path, saves it there and carries on in that file, as Save As does; a project that's never been saved needs one.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Where to save it, like ~/Movies/My Film.room (default: the file it's in). The folder has to exist."
+     },
+     "overwrite": {
+      "type": "boolean",
+      "description": "Replace another project already at that path. Only if the person asked for it (default false)."
+     }
+    },
     "required": []
    },
    "annotations": {
@@ -1513,7 +1602,7 @@
   {
    "name": "duplicate_clip",
    "title": "Duplicate clip",
-   "description": "Copies a clip (and anything linked to it) to another time.",
+   "description": "Copies a clip (and anything linked to it) to another time. What's underneath on that track is overwritten; the result lists any clips that were.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1584,7 +1673,7 @@
   {
    "name": "add_solid",
    "title": "Add solid",
-   "description": "Adds a solid color (a background, a flash, a color card).",
+   "description": "Adds a solid color (a background, a flash, a color card). What's underneath on that track is overwritten; the result lists any clips that were.",
    "inputSchema": {
     "type": "object",
     "properties": {

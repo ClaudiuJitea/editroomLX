@@ -1,4 +1,5 @@
 #include "PlaybackEngine.h"
+#include "media/PlaybackGate.h"
 #include "rendering/CpuRenderer.h"
 #include <chrono>
 #include <cmath>
@@ -38,6 +39,8 @@ void PlaybackEngine::unload() {
         duration_ = 0;
         project_ = Project();
         shownTime_ = -1;
+        shownExact_ = false;
+        target_ = 0;
     }
     presenting_ = false;
     wake_.notify_all();
@@ -47,9 +50,11 @@ PlaybackEngine::~PlaybackEngine() {
     {
         std::lock_guard g(lock_);
         stop_ = true;
+        ++urgent_;
     }
     wake_.notify_all();
     thread_.join();
+    setPlaying(false);
     std::lock_guard gl(gpuLock());
     if (surfaceOwner() == this) { if (gpu_) gpu_->setSurface(nullptr, 0, 0); surfaceOwner() = nullptr; }
 }
@@ -104,8 +109,7 @@ void PlaybackEngine::setPresenting(bool on) {
 
 void PlaybackEngine::redraw() {
     if (playing_) return;   // the next frame comes anyway
-    const double t = shownTime_;
-    if (t >= 0) seek(t, false);
+    if (shownTime_ >= 0) seek(target_);
 }
 
 QString PlaybackEngine::rendererName() const { return gpu_ ? gpu_->info().device : QStringLiteral("CPU"); }
@@ -136,67 +140,93 @@ void PlaybackEngine::rebuild(const Project& project, double playhead) {
         duration_ = project.duration();
         fps_ = project.fps;
         project_ = project;
-        if (!playing_) { wanted_ = playhead; wantedFast_ = false; }
+        if (!playing_) { target_ = playhead; wanted_ = clamp(playhead); wantedScrub_ = false; }
     }
     wake_.notify_all();
 }
 
-void PlaybackEngine::seek(double t, bool fast) {
-    if (playing_) audio_.seek(t);
+double PlaybackEngine::clamp(double t) const { return std::max(0.0, std::min(t, duration_ - 0.5 / fps_)); }
+
+double PlaybackEngine::frameTolerance() const { return 0.5 / std::max(fps_, 1.0) + 1e-5; }
+
+double PlaybackEngine::frameTime(double t) const {
+    const auto fd = CompositionBuilder::frameDuration(fps_);
+    return std::floor(t * fd.second / fd.first + 1e-6) * fd.first / fd.second;
+}
+
+void PlaybackEngine::seek(double t) {
     {
         std::lock_guard g(lock_);
-        wanted_ = t;
-        wantedFast_ = fast;
-        wantedScrub_ = false;
+        target_ = t;
+        if (!playing_) {
+            wanted_ = clamp(t);
+            wantedScrub_ = false;
+        } else if (!starting_) {
+            audio_.seek(t);
+        }
     }
     wake_.notify_all();
 }
 
-void PlaybackEngine::setScrubFrames(ScrubFrames frames, std::function<bool(const Uuid&)> has) {
+void PlaybackEngine::setScrubFrames(ScrubFrames frames, ScrubReady ready) {
     std::lock_guard g(lock_);
     scrubFrames_ = std::move(frames);
-    hasScrub_ = std::move(has);
+    scrubReady_ = std::move(ready);
+}
+
+void PlaybackEngine::setPlaying(bool on) {
+    if (playing_.exchange(on) == on) return;
+    if (on) PlaybackGate::beginPlayback(); else PlaybackGate::endPlayback();
 }
 
 bool PlaybackEngine::showScrubFrame(double t) {
     if (playing_) return false;
     {
         std::lock_guard g(lock_);
-        if (!plan_ || !scrubFrames_ || !hasScrub_) return false;
-        const double at = std::clamp(t, 0.0, std::max(0.0, plan_->duration)) + 1e-4;
+        if (!plan_ || !scrubFrames_ || !scrubReady_) return false;
+        const double at = frameTime(clamp(t)) + PlanLayer::cutTolerance;
         for (const auto& L : plan_->layers)
-            if (L.kind == PlanLayer::Kind::video && at >= L.start && at < L.end && !hasScrub_(L.asset)) return false;
-        wanted_ = t;
-        wantedFast_ = true;
+            if (L.kind == PlanLayer::Kind::video && at >= L.start && at < L.end && !scrubReady_(L.asset, L.sourceTime(at), L.reversed)) return false;
+        target_ = t;
+        wanted_ = clamp(t);
         wantedScrub_ = true;
+        // It's ready now: an exact frame still being decoded gives way.
+        ++urgent_;
     }
     wake_.notify_all();
     return true;
 }
 
-void PlaybackEngine::play() {
-    double from;
+void PlaybackEngine::play(std::optional<double> from) {
     {
         std::lock_guard g(lock_);
-        from = wanted_.value_or(shownTime_ >= 0 ? double(shownTime_) : 0.0);
+        const double start = std::clamp(from.value_or(target_), 0.0, std::max(0.0, duration_));
+        // Starting the sound before the first frame is there would skip it.
+        starting_ = plan_ && (wanted_ || !shownExact_ || std::abs(shownTime_ - clamp(start)) > frameTolerance());
         wanted_.reset();
+        target_ = start;
         framesShown_ = 0;
         framesDropped_ = 0;
+        ++urgent_;
+        if (!starting_) audio_.play(start);
+        setPlaying(true);
     }
-    audio_.play(from);
-    playing_ = true;
     wake_.notify_all();
 }
 
 void PlaybackEngine::pause() {
-    const double t = audio_.currentTime();
-    playing_ = false;
-    audio_.pause();
-    std::lock_guard g(lock_);
-    shownTime_ = t;
+    {
+        std::lock_guard g(lock_);
+        target_ = currentTime();
+        setPlaying(false);
+        starting_ = false;
+        ++urgent_;
+        audio_.pause();
+    }
+    wake_.notify_all();
 }
 
-double PlaybackEngine::currentTime() const { return playing_ ? audio_.currentTime() : double(shownTime_ < 0 ? 0 : shownTime_.load()); }
+double PlaybackEngine::currentTime() const { return playing_ && !starting_ ? audio_.currentTime() : double(target_); }
 
 void PlaybackEngine::setLoopSpan(std::optional<Range> span) {
     audio_.setLoop(span ? std::optional<std::pair<double, double>>(std::make_pair(span->start, span->end)) : std::nullopt);
@@ -206,77 +236,166 @@ void PlaybackEngine::setLoopSpan(std::optional<Range> span) {
 
 void PlaybackEngine::setTrackLevels(const std::map<Uuid, double>& levels) { audio_.setTrackLevels(levels); }
 
+void PlaybackEngine::prepareAhead(const RenderPlan& plan, double t, const std::optional<Range>& loop, double rate) {
+    const int limit = std::max(plan.canvasW, plan.canvasH);
+    // Only the next one: several cuts within the same file would push each other's frames out.
+    double next = t + 0.5 * rate;
+    if (loop && loop->end > t) next = std::min(next, loop->end);
+    bool cut = false;
+    for (const auto& L : plan.layers)
+        if (L.kind == PlanLayer::Kind::video && L.start > t && L.start < next) { next = L.start; cut = true; }
+    // Going round comes before any other cut.
+    const bool round = !cut && loop && loop->end > t && loop->end <= t + 0.5 * rate;
+    if (!cut && !round) return;
+    const double at = (cut ? next : loop->start) + PlanLayer::cutTolerance;
+    for (const auto& L : plan.layers) {
+        if (L.kind != PlanLayer::Kind::video || at < L.start || at >= L.end) continue;
+        // One carrying on over the cut is being read already.
+        if (cut && L.start <= t) continue;
+        media_.prepare(L, L.sourceTime(at), limit);
+    }
+}
+
+void PlaybackEngine::setScopes(bool on) {
+    {
+        std::lock_guard g(lock_);
+        if (on == scopes_) return;
+        scopes_ = on;
+        scopeJob_.reset();
+        scopeWaiting_ = false;
+    }
+    // Paused, the frame showing is composed again to be read.
+    if (on) redraw();
+}
+
+int PlaybackEngine::readScopes(std::unique_lock<std::mutex>& g) {
+    if (!scopes_ || !scopeWaiting_) return -1;
+    const double since = std::chrono::duration<double>(std::chrono::steady_clock::now() - scopeRead_).count();
+    if (since < VideoScopes::interval) return int(std::ceil((VideoScopes::interval - since) * 1000));
+    scopeWaiting_ = false;
+    scopeRead_ = std::chrono::steady_clock::now();
+    const auto job = scopeJob_;
+    g.unlock();
+    std::shared_ptr<const VideoScopes::Traces> traces;
+    if (job) {
+        std::vector<uint8_t> points;
+        if (gpu_) {
+            std::lock_guard gl(gpuLock());
+            points = gpu_->scopePoints(*job);
+        }
+        if (points.empty()) points = CpuRenderer::scopePoints(*job);
+        traces = VideoScopes::read(points, job->frame.hdr != ER_HDR_OFF);
+    }
+    QMetaObject::invokeMethod(this, [this, traces] { emit scopesRead(traces); }, Qt::QueuedConnection);
+    g.lock();
+    return -1;
+}
+
 void PlaybackEngine::renderLoop() {
     std::unique_lock g(lock_);
     double lastFrameTime = -1;
     while (!stop_) {
         if (!playing_ && !wanted_) {
-            wake_.wait_for(g, std::chrono::milliseconds(50));
+            const int next = readScopes(g);
+            if (stop_ || playing_ || wanted_) continue;
+            wake_.wait_for(g, std::chrono::milliseconds(next < 0 ? 50 : std::clamp(next, 1, 50)));
             continue;
         }
         auto plan = plan_;
-        double t;
-        bool exact = true, scrub = false;
+        double t, show;
+        bool scrub = false;
+        const bool running = playing_ && !starting_, starting = playing_ && starting_;
         const ScrubFrames scrubFrames = scrubFrames_;
-        if (playing_) {
+        if (running) {
             // The frame for what's being heard.
             // (currentTime already allows for the output's delay, Bluetooth headphones included.)
-            t = audio_.currentTime();
-            const double frame = std::floor(t * fps_ + 1e-6) / fps_;
-            if (frame == lastFrameTime) {
+            const double heard = audio_.currentTime();
+            if (!loop_ && audio_.ended() && heard >= duration_ - 1e-6) {
+                setPlaying(false);
+                target_ = duration_;
+                QMetaObject::invokeMethod(this, [this] { emit ended(); }, Qt::QueuedConnection);
+                continue;
+            }
+            t = show = frameTime(clamp(heard));
+            if (t == lastFrameTime) {
+                readScopes(g);
                 g.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 g.lock();
                 continue;
             }
-            t = frame;
-            exact = false;
-            if (!loop_ && t >= duration_ && audio_.ended()) {
-                playing_ = false;
-                QMetaObject::invokeMethod(this, [this] { emit ended(); }, Qt::QueuedConnection);
-                continue;
-            }
         } else {
-            t = *wanted_;
-            exact = !wantedFast_;
-            scrub = wantedScrub_;
+            t = starting ? clamp(target_) : *wanted_;
+            show = frameTime(t);
+            scrub = !starting && wantedScrub_;
             wanted_.reset();
         }
+        const uint64_t asked = urgent_;
         g.unlock();
         QImage image;
-        bool presented = false;
+        bool presented = false, dropped = false;
+        std::shared_ptr<const FrameJob> composed;
         if (plan) {
             const int limit = std::max(plan->canvasW, plan->canvasH);
-            // Playing and fast seeks take what's decoded; exact seeks wait for the right frame.
-            FrameProvider provider = media_.provider(limit, exact || playing_);
+            // Every frame is the right one, waited for; but one nobody's waiting for any more gives way.
+            FrameProvider provider = media_.provider(limit, playing_, [this, asked] { return urgent_ != asked; });
             // Scrubbing: videos from their made-ahead frames, so the picture keeps up with the mouse.
             if (scrub && scrubFrames) {
                 provider = [scrubFrames, fallback = provider](int i, const PlanLayer& layer, double sourceTime) -> std::optional<VideoFrame> {
-                    if (layer.kind == PlanLayer::Kind::video) if (auto f = scrubFrames(layer.asset, sourceTime)) return f;
+                    if (layer.kind == PlanLayer::Kind::video) if (auto f = scrubFrames(layer.asset, sourceTime, layer.reversed)) return f;
                     return fallback(i, layer, sourceTime);
                 };
             }
-            const FrameJob job = describeFrame(*plan, t, provider);
-            std::unique_lock gl(gpuLock());
-            // Straight into the viewer's window when it's presenting; else read back as an image.
-            if (presenting_ && gpu_ && surfaceOwner() == this && gpu_->present(job)) {
-                presented = true;
-            } else {
-                std::vector<uint8_t> px = gpu_ ? gpu_->render(job) : std::vector<uint8_t>();
-                gl.unlock();
-                if (px.empty()) px = CpuRenderer::render(job);
-                image = QImage(plan->outW, plan->outH, QImage::Format_RGBX8888);
-                for (int y = 0; y < plan->outH; ++y) std::memcpy(image.scanLine(y), px.data() + size_t(y) * plan->outW * 4, size_t(plan->outW) * 4);
+            composed = std::make_shared<const FrameJob>(describeFrame(*plan, show, provider));
+            const FrameJob& job = *composed;
+            // Given up partway: some of its pictures are missing, so it isn't shown.
+            dropped = !scrub && urgent_ != asked;
+            if (!dropped) {
+                std::unique_lock gl(gpuLock());
+                // Straight into the viewer's window when it's presenting; else read back as an image.
+                if (presenting_ && gpu_ && surfaceOwner() == this && gpu_->present(job)) {
+                    presented = true;
+                } else {
+                    std::vector<uint8_t> px = gpu_ ? gpu_->render(job) : std::vector<uint8_t>();
+                    gl.unlock();
+                    if (px.empty()) px = CpuRenderer::render(job);
+                    image = QImage(plan->outW, plan->outH, QImage::Format_RGBX8888);
+                    for (int y = 0; y < plan->outH; ++y) std::memcpy(image.scanLine(y), px.data() + size_t(y) * plan->outW * 4, size_t(plan->outW) * 4);
+                }
             }
         }
         g.lock();
-        if (playing_) {
-            const double now = audio_.currentTime();
-            if (now - t > 1.5 / fps_) ++framesDropped_;
-            ++framesShown_;
+        if (dropped) {
+            // Paused with nothing else asked for: it's still what's to be shown.
+            if (!playing_ && !wanted_) { wanted_ = clamp(target_); wantedScrub_ = false; }
+            continue;
         }
-        lastFrameTime = t;
+        if (scopes_) {
+            scopeJob_ = composed;
+            scopeWaiting_ = true;
+        }
+        if (running && playing_ && !starting_) {
+            const double now = audio_.currentTime(), rate = audio_.rate();
+            if (now - t > 1.5 / fps_ * rate) ++framesDropped_;
+            ++framesShown_;
+            lastFrameTime = t;
+            if (plan) {
+                const auto loop = loop_;
+                g.unlock();
+                prepareAhead(*plan, t, loop, rate);
+                g.lock();
+            }
+        } else if (starting && playing_ && starting_ && urgent_ == asked) {
+            // The picture's there: the sound starts, and the two go on together.
+            starting_ = false;
+            ++framesShown_;
+            lastFrameTime = show;
+            audio_.play(target_);
+        } else {
+            lastFrameTime = -1;
+        }
         shownTime_ = t;
+        shownExact_ = !scrub;
         if (!image.isNull()) QMetaObject::invokeMethod(this, [this, image, t] { emit frameReady(image, t); }, Qt::QueuedConnection);
         else if (presented) QMetaObject::invokeMethod(this, [this, t] { emit framePresented(t); }, Qt::QueuedConnection);
     }

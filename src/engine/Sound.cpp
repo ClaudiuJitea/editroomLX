@@ -2,6 +2,7 @@
 #include "audio/ReverseAudio.h"
 #include "audio/AudioEnhancer.h"
 #include <QThreadPool>
+#include <algorithm>
 
 namespace er {
 
@@ -16,45 +17,72 @@ AudioSources SoundStore::sources(bool wait) {
     };
     s.reversed = [this, wait](const Uuid& id) { return reversed(id, wait); };
     s.isolated = [this, wait](const Uuid& id) { return isolated(id, wait); };
-    s.peaks = [this, wait](const Uuid& id, double* pps) -> const std::vector<float>* {
-        const Waveform* w = waveform(id, wait);
+    s.soundID = [this](const Clip& c) { return media_.soundID(c); };
+    s.peaks = [this, wait](const Clip& c, double* pps) -> std::shared_ptr<const std::vector<float>> {
+        auto w = waveform(c, wait);
         if (!w) return nullptr;
         *pps = w->peaksPerSecond;
-        return &w->peaks;
+        return {w, &w->peaks};
     };
     return s;
 }
 
-const Waveform* SoundStore::waveform(const Uuid& asset, bool wait) {
+std::shared_ptr<const Waveform> SoundStore::waveform(const Uuid& id, bool wait) {
+    const QString path = media_.soundPath(id);
+    int opened;
     {
         std::lock_guard g(lock_);
-        if (auto it = waves_.find(asset); it != waves_.end()) return it->second.get();
-        if (!wait && reading_.count(asset)) return nullptr;
+        if (auto it = waves_.find(id); it != waves_.end()) return it->second;
+        if (path.isEmpty() || unreadable_.count(id)) return nullptr;
+        if (!wait && !reading_.insert(id).second) return nullptr;
+        opened = opened_;
     }
-    const QString path = media_.soundPath(asset);
-    if (path.isEmpty()) return nullptr;
-    if (!wait) {
-        {
-            std::lock_guard g(lock_);
-            reading_.insert(asset);
-        }
-        QThreadPool::globalInstance()->start([this, asset, path] {
-            auto wf = WaveformReader::forFile(path);
-            {
-                std::lock_guard g(lock_);
-                reading_.erase(asset);
-                if (wf) waves_[asset] = std::make_shared<Waveform>(std::move(*wf));
-            }
-            if (wf) QMetaObject::invokeMethod(this, [this, asset] { emit waveformReady(asset); }, Qt::QueuedConnection);
-        });
-        return nullptr;
-    }
-    auto wf = WaveformReader::forFile(path);
-    if (!wf) return nullptr;
+    auto keep = [this, id, path, opened, wait]() -> std::shared_ptr<const Waveform> {
+        auto read = WaveformReader::forFile(path);
+        auto wf = read ? std::make_shared<const Waveform>(std::move(*read)) : nullptr;
+        std::lock_guard g(lock_);
+        if (!wait) reading_.erase(id);
+        if (opened != opened_) return wf;   // the file was opened again meanwhile: asked for afresh
+        if (!wf) { unreadable_.insert(id); return nullptr; }
+        return waves_.emplace(id, wf).first->second;
+    };
+    if (wait) return keep();
+    QThreadPool::globalInstance()->start([this, id, keep] {
+        if (keep()) QMetaObject::invokeMethod(this, [this, id] { emit waveformReady(id); }, Qt::QueuedConnection);
+    });
+    return nullptr;
+}
+
+std::shared_ptr<const Waveform> SoundStore::waveform(const Clip& c, bool wait) {
+    if (!c.assetID) return nullptr;
+    const Uuid id = media_.soundID(c);
+    auto wf = waveform(id, wait);
+    if (!wf || !c.playsBackwards()) return wf;
     std::lock_guard g(lock_);
-    auto& slot = waves_[asset];
-    slot = std::make_shared<Waveform>(std::move(*wf));
-    return slot.get();
+    auto& r = mirrored_[id];
+    if (!r) {
+        Waveform m = *wf;
+        for (auto* v : {&m.peaks, &m.left, &m.right, &m.rms}) std::reverse(v->begin(), v->end());
+        r = std::make_shared<const Waveform>(std::move(m));
+    }
+    return r;
+}
+
+void SoundStore::forget(const Uuid& asset) {
+    std::lock_guard g(lock_);
+    ++opened_;
+    // (Its other recordings too: their ids differ from the file's in two bytes, so they're found by trying each.)
+    for (int n = 0; n < 32; ++n) {
+        const Uuid id = soundID(asset, n);
+        waves_.erase(id);
+        mirrored_.erase(id);
+        unreadable_.erase(id);
+    }
+}
+
+bool SoundStore::hasReversed(const Uuid& asset) const {
+    const QString path = media_.soundPath(asset);
+    return !path.isEmpty() && ReverseAudio::existing(path);
 }
 
 std::optional<std::pair<QString, double>> SoundStore::reversed(const Uuid& asset, bool wait) {

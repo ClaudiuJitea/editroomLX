@@ -2,10 +2,13 @@
 #include "pack_spv.h"
 #include "rendering_spv.h"
 #include "rendering_plain_spv.h"
+#include "rendering_whole_spv.h"
+#include "rendering_whole_plain_spv.h"
 #include <QByteArray>
 #include <QLoggingCategory>
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <unistd.h>
 #include <map>
@@ -81,6 +84,10 @@ struct GpuRenderer::Impl {
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkPipeline compose = VK_NULL_HANDLE, composePlain = VK_NULL_HANDLE, pack = VK_NULL_HANDLE;
+    /// The compositor for windows between pixels (a reframe part-way through a pan), with and without the clip effects.
+    /// Few frames need them, and a driver takes seconds over each the first time ever: made in the background, waited
+    /// for only by the first frame that does.
+    std::shared_future<VkPipeline> composeBetween, composeBetweenPlain;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkQueryPool timestamps = VK_NULL_HANDLE;
@@ -420,6 +427,8 @@ struct GpuRenderer::Impl {
             for (auto& b : bufs) release(b);
             if (timestamps) vkDestroyQueryPool(device, timestamps, nullptr);
             if (descPool) vkDestroyDescriptorPool(device, descPool, nullptr);
+            for (auto* f : {&composeBetween, &composeBetweenPlain})
+                if (f->valid()) if (VkPipeline p = f->get()) vkDestroyPipeline(device, p, nullptr);
             if (compose) vkDestroyPipeline(device, compose, nullptr);
             if (composePlain) vkDestroyPipeline(device, composePlain, nullptr);
             if (pack) vkDestroyPipeline(device, pack, nullptr);
@@ -610,9 +619,10 @@ struct GpuRenderer::Impl {
         pl.pushConstantRangeCount = 1;
         pl.pPushConstantRanges = &push;
         vkCreatePipelineLayout(device, &pl, nullptr, &pipeLayout);
-        compose = makePipeline(er_rendering_spv, sizeof(er_rendering_spv));
-        composePlain = makePipeline(er_rendering_plain_spv, sizeof(er_rendering_plain_spv));
+        auto whole = std::async(std::launch::async, [this] { return makePipeline(er_rendering_whole_spv, sizeof(er_rendering_whole_spv)); });
+        composePlain = makePipeline(er_rendering_whole_plain_spv, sizeof(er_rendering_whole_plain_spv));
         pack = makePipeline(er_pack_spv, sizeof(er_pack_spv));
+        compose = whole.get();
         if (!compose || !composePlain || !pack) return fail(QStringLiteral("compute pipelines failed"));
 
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kBindings};
@@ -633,6 +643,8 @@ struct GpuRenderer::Impl {
             vkCreateQueryPool(device, &qpi, nullptr, &timestamps);
         }
         for (int i = 0; i < kBindings; ++i) if (!ensure(i, 256)) return fail(QStringLiteral("buffer allocation failed"));
+        composeBetween = std::async(std::launch::async, [this] { return makePipeline(er_rendering_spv, sizeof(er_rendering_spv)); }).share();
+        composeBetweenPlain = std::async(std::launch::async, [this] { return makePipeline(er_rendering_plain_spv, sizeof(er_rendering_plain_spv)); }).share();
         qCInfo(lcGpu) << "Vulkan device" << info.device << info.driver << "API" << info.api;
         return true;
     }
@@ -714,6 +726,8 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     // is described, as an HDR swapchain changes how the frame is written out.
     cm::ErFrame frame = job.frame;
     bool hdrShow = false;
+    // The scopes' points (mode 5) are the export's, whatever the screen shows.
+    if (mode == 5 && frame.hdr != ER_HDR_OFF) frame.hdr = ER_HDR_HLG;
     if (mode == 3) {
         auto& P = I.present;
         if (!P.surface) return {};
@@ -734,7 +748,8 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     const size_t nv12Bytes = pixelsOut + size_t((w + 1) / 2) * ((h + 1) / 2) * 2;
     // P010 (mode 4, an HDR export): 16-bit samples, the Y plane then interleaved CbCr.
     const size_t p010Bytes = (pixelsOut + size_t((w + 1) / 2) * ((h + 1) / 2) * 2) * 2;
-    const size_t outBytes = mode == 2 ? align4(nv12Bytes) : mode == 4 ? align4(p010Bytes) : pixelsOut * 4;
+    const size_t outBytes = mode == 2 ? align4(nv12Bytes) : mode == 4 ? align4(p010Bytes)
+        : mode == 5 ? size_t(ER_SCOPE_W) * ER_SCOPE_H * 4 : pixelsOut * 4;
     const bool floats = mode == 1 || mode == 2 || mode == 4 || hdrShow;
     if (!I.ensure(0, sizeof(cm::ErFrame)) || !I.ensure(1, job.layers.size() * sizeof(cm::ErLayer)) ||
         !I.ensure(2, sources.size() * sizeof(cm::ErSource)) || !I.ensure(4, job.cubes.size() * sizeof(float)) ||
@@ -801,14 +816,19 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
         vkCmdPipelineBarrier(I.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     vkCmdBindDescriptorSets(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, I.pipeLayout, 0, 1, &I.set, 0, nullptr);
-    const int composeMode = floats ? 1 : 0;   // floats for renderFloat and the NV12 and P010 packs
+    const int composeMode = mode == 5 ? 2 : floats ? 1 : 0;   // floats for renderFloat and the NV12 and P010 packs
     vkCmdPushConstants(I.cmd, I.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &composeMode);
     // The lean pipeline unless a layer has a clip effect (Kernel.inc, ER_NO_EFFECTS).
     const bool effects = std::any_of(job.layers.begin(), job.layers.end(), [](const cm::ErLayer& L) {
         return L.keyCube >= 0 || L.adjustCube >= 0 || L.mask != 0 || L.shadow != 0 || L.grain != 0 || L.blend != ER_BLEND_NORMAL;
     });
-    vkCmdBindPipeline(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, effects ? I.compose : I.composePlain);
-    vkCmdDispatch(I.cmd, uint32_t((w + 15) / 16), uint32_t((h + 15) / 16), 1);
+    const cm::ErFrame& F = job.frame;
+    const bool between = F.offsetX != std::floor(F.offsetX) || F.offsetY != std::floor(F.offsetY);
+    VkPipeline composer = effects ? I.compose : I.composePlain;
+    if (between) composer = (effects ? I.composeBetween : I.composeBetweenPlain).get();
+    vkCmdBindPipeline(I.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, composer);
+    if (mode == 5) vkCmdDispatch(I.cmd, (ER_SCOPE_W + 15) / 16, (ER_SCOPE_H + 15) / 16, 1);
+    else vkCmdDispatch(I.cmd, uint32_t((w + 15) / 16), uint32_t((h + 15) / 16), 1);
     if (mode == 2 || mode == 4) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -952,6 +972,9 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
     } else if (mode == 2) {
         out.resize(nv12Bytes);
         std::memcpy(out.data(), I.bufs[5].mapped, nv12Bytes);
+    } else if (mode == 5) {
+        out.resize(outBytes);
+        std::memcpy(out.data(), I.bufs[5].mapped, outBytes);
     } else if (mode == 4) {
         out.resize(p010Bytes);
         std::memcpy(out.data(), I.bufs[5].mapped, p010Bytes);
@@ -963,6 +986,7 @@ std::vector<uint8_t> GpuRenderer::run(const FrameJob& job, int mode) {
 }
 
 std::vector<uint8_t> GpuRenderer::render(const FrameJob& job) { return run(job, 0); }
+std::vector<uint8_t> GpuRenderer::scopePoints(const FrameJob& job) { return run(job, 5); }
 
 std::vector<uint16_t> GpuRenderer::renderP010(const FrameJob& job) {
     const auto bytes = run(job, 4);

@@ -221,6 +221,36 @@ private slots:
         QVERIFY2(off <= 2, qPrintable(QString::number(off)));
     }
 
+    /// The video scopes' points: the exported frame's own pixels (HLG in an HDR project), the same on the GPU and the
+    /// CPU, whatever the frame's size.
+    void scopePoints() {
+        for (const auto& c : cases()) {
+            FrameJob job = describeFrame(c.plan, c.t, c.frames);
+            const auto a = gpu->scopePoints(job), b = CpuRenderer::scopePoints(job);
+            QCOMPARE(a.size(), size_t(ER_SCOPE_W * ER_SCOPE_H * 4));
+            QCOMPARE(b.size(), a.size());
+            int worst = 0;
+            for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::abs(int(a[i]) - int(b[i])));
+            QVERIFY2(worst <= 1, qPrintable(QStringLiteral("%1: max %2").arg(c.name).arg(worst)));
+            if (job.frame.hdr != ER_HDR_OFF) job.frame.hdr = ER_HDR_HLG;
+            const auto whole = CpuRenderer::renderFloat(job);
+            const int w = job.frame.outW, h = job.frame.outH;
+            for (int y = 0; y < ER_SCOPE_H; y += 7)
+                for (int x = 0; x < ER_SCOPE_W; x += 5)
+                    for (int k = 0; k < 3; ++k) {
+                        const float v = whole[(size_t((2 * y + 1) * h / 288) * w + size_t((2 * x + 1) * w / 512)) * 4 + size_t(k)];
+                        QCOMPARE(int(b[(size_t(y) * ER_SCOPE_W + size_t(x)) * 4 + size_t(k)]), cm::er_scope_level(v, job.frame.hdr));
+                    }
+        }
+        // Held to 0 to 255: an HDR frame's values can be anything. A quarter, a half and just under one.
+        QCOMPARE(cm::er_scope_level(NAN, ER_HDR_HLG), 0);
+        QCOMPARE(cm::er_scope_level(-1.0f, ER_HDR_HLG), 0);
+        QCOMPARE(cm::er_scope_level(INFINITY, ER_HDR_HLG), 255);
+        QCOMPARE(cm::er_scope_level(0.25f, ER_HDR_HLG), 63);
+        QCOMPARE(cm::er_scope_level(0.5f, ER_HDR_HLG), 127);
+        QCOMPARE(cm::er_scope_level(0.9995f, ER_HDR_HLG), 254);
+    }
+
     void reusesUploads() {
         // The same job twice: the second skips copying pictures and gives the same pixels.
         const auto cs = cases();

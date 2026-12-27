@@ -245,18 +245,26 @@ void Controller::reloadMedia(const IdSet& ids) {
     std::vector<MediaAsset> olds;
     for (const auto& a : model_->project().assets) if (ids.count(a.id) && QFileInfo::exists(a.path)) olds.push_back(a);
     if (olds.empty()) return;
-    (void)QtConcurrent::run([this, olds] {
+    // What was made from its sound, every recording of it, goes with the old file.
+    QHash<Uuid, QStringList> heard;
+    for (const auto& a : olds) {
+        const auto was = media_.probe(a.id);
+        for (int n = 0; n < std::max(1, was ? int(was->recordings.size()) : 0); ++n) heard[a.id] << SoundPath::of(media_.readPath(a), n);
+    }
+    (void)QtConcurrent::run([this, olds, heard] {
         std::vector<MediaAsset> fresh;
         for (const auto& old : olds) if (auto f = media_.importFile(old.path, &old)) fresh.push_back(*f);
-        QMetaObject::invokeMethod(this, [this, fresh] {
+        QMetaObject::invokeMethod(this, [this, fresh, heard] {
             IdSet reloaded;
             bool described = false;
             for (const auto& f : fresh) {
                 reloaded.insert(f.id);
                 thumbs_->forget(f.id);
                 scrubCache_.forget(f.id);
-                transcripts_.forget(media_.soundPath(f.id));
+                for (const QString& sound : heard.value(f.id)) transcripts_.forget(sound);
+                sound_->forget(f.id);
                 scenes_.forget(media_.readPath(f));
+                if (studyAgain) studyAgain(media_.readPath(f));
                 model_->changeLibrary([&](Project& p) {
                     for (auto& a : p.assets) {
                         if (a.id != f.id) continue;

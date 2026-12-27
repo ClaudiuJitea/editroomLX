@@ -196,6 +196,8 @@ QByteArray InspectorPanel::signature() const {
     add(rampOrigin_ ? "ramping" : "-");
     for (const auto& c : clips) {
         add(c.id.toByteArray());
+        add(c.recording ? QByteArray::number(*c.recording) : "-");
+        add(c.kind == ClipKind::audio && c.assetID ? QByteArray::number(int(c_.media().probe(*c.assetID).value_or(ProbeResult()).recordings.size())) : "-");
         add(QByteArray::number(int(c.kind)));
         add(c.isRamped() ? "r" : "-");
         add(std::abs(c.speed - 1) > 0.001 ? "s" : "-");
@@ -554,40 +556,29 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
         IdSet audioIDs;
         for (const auto& a : audio) audioIDs.insert(a.id);
         auto* s = new InspectorSection(QStringLiteral("Playback"), std::nullopt, false, offSpeed || ramped || offGain);
-        // Copy takes the speed and the volume (from one clip and its sound); Paste gives each to the clips that have it.
-        // Like the other sections: Reset puts the whole section back (speed, ramp and volume).
-        {
-            std::set<Uuid> groups;
-            for (const auto& c : selected()) groups.insert(c.linkID.value_or(c.id));
-            const bool single = groups.size() == 1;
-            const std::optional<Clip> speedSource = sourced.empty() ? std::nullopt : std::optional<Clip>(sourced.front());
-            const std::optional<Clip> volumeSource = audio.empty() ? std::nullopt : std::optional<Clip>(audio.front());
-            IdSet speedIDs;
-            for (const auto& c : sourced) speedIDs.insert(c.id);
-            speedIDs = m.project().unlocked(speedIDs);
-            const IdSet volumeIDs = m.project().unlocked(audioIDs);
-            const bool resettable = offSpeed || ramped || offGain;
-            s->setMenu([this, single, speedSource, volumeSource, speedIDs, volumeIDs, audioIDs, resettable](QMenu* menu) {
-                EditorModel& em = model();
-                addMenuAction(menu, QStringLiteral("Copy"), single ? std::function<void()>([&em, speedSource, volumeSource] {
-                    if (speedSource) em.sectionCopies[QStringLiteral("Playback")] = *speedSource; else em.sectionCopies.erase(QStringLiteral("Playback"));
-                    if (volumeSource) em.sectionCopies[QStringLiteral("Playback volume")] = *volumeSource; else em.sectionCopies.erase(QStringLiteral("Playback volume"));
-                }) : nullptr);
-                std::optional<Clip> speedFrom, volumeFrom;
-                if (auto it = em.sectionCopies.find(QStringLiteral("Playback")); it != em.sectionCopies.end()) speedFrom = it->second;
-                if (auto it = em.sectionCopies.find(QStringLiteral("Playback volume")); it != em.sectionCopies.end()) volumeFrom = it->second;
-                const bool canPaste = (speedFrom && !speedIDs.empty()) || (volumeFrom && !volumeIDs.empty());
-                addMenuAction(menu, QStringLiteral("Paste"), canPaste ? std::function<void()>([&em, speedFrom, volumeFrom, speedIDs, volumeIDs] {
-                    const bool sticky = em.sticky();
-                    const IdSet group = em.project().linked(speedIDs);
-                    em.mutate([&](Project& p) {
-                        if (speedFrom && !group.empty()) p.retime(group, sticky, [sp = speedFrom->speed](Clip& c) { c.speed = sp; c.ramp.reset(); });
-                        if (volumeFrom) for (auto& c : p.clips) if (volumeIDs.count(c.id)) c.gainDB = volumeFrom->gainDB;
-                    });
-                }) : nullptr);
-                menu->addSeparator();
-                addMenuAction(menu, QStringLiteral("Reset"), resettable ? std::function<void()>([&em, audioIDs] { em.resetPlayback(audioIDs); }) : nullptr);
-            });
+        // Copy takes the speed, and the volume of the clip's sound. Like the other sections: Reset puts the whole section
+        // back (speed, ramp and volume).
+        sectionMenu(s, EditorModel::ClipSection::playback, groups(clips) == 1 && !sourced.empty() ? std::optional<Clip>(sourced.front()) : std::nullopt, true,
+                    offSpeed || ramped || offGain ? std::function<void()>([&m, audioIDs] { m.resetPlayback(audioIDs); }) : std::function<void()>(), {},
+                    audio.empty() ? std::nullopt : std::optional<Clip>(audio.front()));
+        // A file with more than one recording (two mics, a mic and the computer's sound): which one is heard.
+        if (!audio.empty() && audio.front().assetID) {
+            const Clip& first = audio.front();
+            const auto file = c_.media().probe(*first.assetID);
+            const bool same = std::all_of(audio.begin(), audio.end(), [&](const Clip& x) { return x.assetID == first.assetID && x.recording == first.recording; });
+            if (file && file->recordings.size() > 1 && same) {
+                const int current = c_.media().recording(first);
+                auto* which = new MenuField(file->recordingName(current), 26);
+                which->setToolTip(QStringLiteral("Which of the file's recordings this clip plays"));
+                for (int n = 0; n < int(file->recordings.size()); ++n) {
+                    const int channels = file->recordings[size_t(n)].channels;
+                    const QString kind = channels == 1 ? QStringLiteral(" (mono)") : channels == 2 ? QStringLiteral(" (stereo)") : QString();
+                    QAction* a = which->menu()->addAction(file->recordingName(n) + kind, this, [&m, n, audioIDs] { m.setRecording(n, audioIDs); });
+                    a->setCheckable(true);
+                    a->setChecked(n == current);
+                }
+                s->add(labelledRow(RowIcon::symbol(QStringLiteral("mic")), QStringLiteral("Recording"), {which}));
+            }
         }
         if (!audio.empty()) {
             const Uuid first = audio.front().id;
@@ -630,10 +621,9 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
                     } else {
                         rampOrigin_.reset();
                         model().commitLive();
-                        if (auto back = rampPlayhead_) {
-                            rampPlayhead_.reset();
-                            model().seek(*back);
-                        }
+                        const double back = rampPlayhead_.value_or(model().playhead());
+                        rampPlayhead_.reset();
+                        model().endPreview(back);
                     }
                 };
                 graph->onChange = [this, ids, fid](const SpeedRampGraph::Shape& shape, std::optional<double> focus) {
@@ -649,7 +639,7 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
                     if (focus && !model().isPlaying()) {
                         if (const Clip* c = findClip(model().project(), fid)) {
                             if (!rampPlayhead_) rampPlayhead_ = model().playhead();
-                            model().scrub(SpeedRampGraph::time(*focus, *c));
+                            model().previewAt(SpeedRampGraph::time(*focus, *c));
                         }
                     }
                 };
@@ -677,11 +667,10 @@ void InspectorPanel::clipSections(QVBoxLayout* v, const std::vector<Clip>& clips
     std::vector<Clip> graded;
     for (const auto& c : visual) if ((c.kind == ClipKind::video || c.kind == ClipKind::image) && c.grade) graded.push_back(c);
     if (!graded.empty()) colorSection(v, graded);
-    // Added effects, for pictures that can have them (a title has its own look).
-    const bool pictures = !visual.empty() && std::all_of(visual.begin(), visual.end(), [](const Clip& c) { return c.isTransformable(); });
-    if (pictures) {
-        effectSections(v, visual);
-        blendSection(v, visual);
+    // Added effects, on the pictures that can have them (a title has its own look): with others picked too, they still show.
+    if (!movable.empty()) {
+        effectSections(v, movable);
+        blendSection(v, movable);
     }
     if (!audio.empty()) voiceIsolationSection(v, audio);
     if (!audio.empty()) equalizerSection(v, audio);
@@ -744,25 +733,25 @@ void InspectorPanel::transformSection(QVBoxLayout* v, const std::vector<Clip>& c
     };
     auto all = [&clips](auto has) { return std::all_of(clips.begin(), clips.end(), [&](const Clip& c) { return c.transform && has(*c.transform); }); };
     auto* s = new InspectorSection(QStringLiteral("Transform"), std::nullopt, true, !tf.isIdentity());
-    s->setMenu(sectionMenu(QStringLiteral("Transform"), single ? std::optional<Clip>(clips.front()) : std::nullopt, clips,
-                           [](Clip& t, const Clip& f) { t.transform = f.transform; }, true,
-                           tf.isIdentity() ? std::function<void()>() : [&m, ids] {
+    sectionMenu(s, EditorModel::ClipSection::transform, single ? std::optional<Clip>(clips.front()) : std::nullopt, true,
+                tf.isIdentity() ? std::function<void()>() : [&m, ids] {
                                m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.transform.reset(); });
-                           }, {}));
+                           });
     // The graphs show while dragging the dots: the playhead and viewer follow, and go back after.
     auto graphEditing = [this](bool began) {
         model().setShowPlayheadTime(began);
         editing(began);
         if (!began) {
             model().commitLive();
-            if (auto back = zoomPlayhead_) { zoomPlayhead_.reset(); model().seek(*back); }
+            const double back = zoomPlayhead_.value_or(model().playhead());
+            zoomPlayhead_.reset();
+            model().endPreview(back);
         }
     };
     auto follow = [this](const Uuid& id, std::optional<double> focus) {
         if (!focus || model().isPlaying()) return;
-        model().flushRebuild();
         if (!zoomPlayhead_) zoomPlayhead_ = model().playhead();
-        if (const Clip* x = findClip(model().project(), id)) model().scrub(x->start + *focus);
+        if (const Clip* x = findClip(model().project(), id)) model().previewAt(x->start + *focus);
     };
 
     // Scale, with the zoom's diamond.
@@ -1001,17 +990,10 @@ void InspectorPanel::fadeSection(QVBoxLayout* v, const QString& title, const std
     const Uuid fid = first.id;
     const double maxFade = std::max(0.1, std::min(first.duration, 10.0));
     auto* s = new InspectorSection(title, std::nullopt, true, first.fadeIn > 0 || first.fadeOut > 0);
-    s->setMenu(sectionMenu(title, clips.size() == 1 ? std::optional<Clip>(first) : std::nullopt, clips,
-                           [](Clip& t, const Clip& f) {
-                               // As long as it fits: a fade is never longer than its clip.
-                               t.fadeIn = std::min(f.fadeIn, t.duration);
-                               t.fadeOut = std::min(f.fadeOut, t.duration);
-                               t.fadeInCurve = f.fadeInCurve;
-                               t.fadeOutCurve = f.fadeOutCurve;
-                           }, true,
-                           first.fadeIn > 0 || first.fadeOut > 0 ? std::function<void()>([&m, ids] {
+    sectionMenu(s, first.kind == ClipKind::audio ? EditorModel::ClipSection::audioFade : EditorModel::ClipSection::videoFade, clips.size() == 1 ? std::optional<Clip>(first) : std::nullopt, true,
+                first.fadeIn > 0 || first.fadeOut > 0 ? std::function<void()>([&m, ids] {
                                m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) { x.fadeIn = 0; x.fadeOut = 0; } });
-                           }) : std::function<void()>(), {}));
+                           }) : std::function<void()>());
     auto* inCurve = new CurveMenu(first.inCurve(), true, first.fadeIn > 0, [&m, ids](FadeCurve curve) {
         m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.fadeInCurve = curve; });
     });
@@ -1069,10 +1051,9 @@ void InspectorPanel::colorSection(QVBoxLayout* v, const std::vector<Clip>& clips
         return c && c->grade ? *c->grade : ColorGrade();
     };
     auto* s = new InspectorSection(QStringLiteral("Grade"));
-    s->setMenu(sectionMenu(QStringLiteral("Grade"), clips.size() == 1 ? std::optional<Clip>(clips.front()) : std::nullopt, clips,
-                           [](Clip& t, const Clip& f) { if (f.grade) t.grade = f.grade; }, true,
-                           grade.isNeutral() ? std::function<void()>() : [once] { once([](ColorGrade& g) { g = ColorGrade(); }); },
-                           [&m, ids] { m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.grade.reset(); }); }));
+    sectionMenu(s, EditorModel::ClipSection::grade, clips.size() == 1 ? std::optional<Clip>(clips.front()) : std::nullopt, true,
+                grade.isNeutral() ? std::function<void()>() : [once] { once([](ColorGrade& g) { g = ColorGrade(); }); },
+                [&m, ids] { m.mutate([&](Project& p) { for (auto& x : p.clips) if (ids.count(x.id)) x.grade.reset(); }); });
     bool off = false;
     for (const auto& c : clips) if (c.grade && c.grade->off) off = true;
     // The eye: the grade off (kept, but not shown or exported) or on again, for every picked clip that has one.
@@ -1179,10 +1160,7 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
     };
     auto done = [this](bool b) { editing(b); if (!b) model().commitLive(); };
     auto* s = new InspectorSection(QStringLiteral("Text"));
-    s->setMenu(sectionMenu(QStringLiteral("Text"), c, {c}, [](Clip& t, const Clip& f) {
-        t.text.fontName = f.text.fontName; t.text.bold = f.text.bold; t.text.size = f.text.size; t.text.color = f.text.color;
-        t.text.tracking = f.text.tracking;
-    }, false, nullptr, nullptr));
+    sectionMenu(s, EditorModel::ClipSection::text, c);
     auto* edit = new QPlainTextEdit(c.text.string);
     edit->setFont(Theme::font(11.5));
     edit->setFixedHeight(68);
@@ -1194,6 +1172,17 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
         update([&](TextStyle& x) { x.string = t; });
     });
     s->add(edit);
+    // Undo, or an AI's edit: the box follows. Never while it already says so, which would move the caret.
+    onRefresh([this, edit, id] {
+        const Clip* x = findClip(model().project(), id);
+        if (!x || edit->toPlainText() == x->text.string) return;
+        const QSignalBlocker quiet(edit);
+        const int at = edit->textCursor().position();
+        edit->setPlainText(x->text.string);
+        QTextCursor c2 = edit->textCursor();
+        c2.setPosition(std::min(at, int(x->text.string.size())));
+        edit->setTextCursor(c2);
+    });
     // Rows like the rest of the Inspector: icon, name, then the control on the right.
     auto* font = new FontPicker(c.text.fontName, [update](const QString& family) { update([&](TextStyle& x) { x.fontName = family; }); });
     font->setFixedWidth(150);
@@ -1247,7 +1236,7 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
             });
         };
         auto* os = new InspectorSection(QStringLiteral("Outline"), std::nullopt, true, c.text.showsOutline());
-        os->setMenu(sectionMenu(QStringLiteral("Outline"), c, {c}, [](Clip& t, const Clip& f) { t.text.outline = f.text.outline; }, false, nullptr, nullptr));
+        sectionMenu(os, EditorModel::ClipSection::outline, c);
         os->setAccessory(new CaptionEye(o.on, [&m, id] {
             m.mutate([&](Project& p) {
                 if (auto i = p.index(id)) {
@@ -1278,7 +1267,7 @@ void InspectorPanel::textSection(QVBoxLayout* v, const Clip& c) {
             });
         };
         auto* ss = new InspectorSection(QStringLiteral("Shadow"), std::nullopt, true, c.text.showsShadow());
-        ss->setMenu(sectionMenu(QStringLiteral("Shadow"), c, {c}, [](Clip& t, const Clip& f) { t.text.shadow = f.text.shadow; }, false, nullptr, nullptr));
+        sectionMenu(ss, EditorModel::ClipSection::shadow, c);
         ss->setAccessory(new CaptionEye(sh.on, [&m, id] {
             m.mutate([&](Project& p) {
                 if (auto i = p.index(id)) {
@@ -1332,10 +1321,10 @@ void InspectorPanel::textTransformSection(QVBoxLayout* v, const Clip& c) {
     };
     auto done = [this](bool b) { editing(b); if (!b) model().commitLive(); };
     auto* s = new InspectorSection(QStringLiteral("Transform"), std::nullopt, true, !centred);
-    s->setMenu(sectionMenu(QStringLiteral("Title position"), c, {c}, [](Clip& t, const Clip& f) { t.text.x = f.text.x; t.text.y = f.text.y; }, true,
-                           centred ? std::function<void()>() : [&m, id] {
+    sectionMenu(s, EditorModel::ClipSection::titlePosition, c, true,
+                centred ? std::function<void()>() : [&m, id] {
                                m.mutate([&](Project& p) { if (auto i = p.index(id)) { p.clips[*i].text.x = 0.5; p.clips[*i].text.y = 0.5; } });
-                           }, {}));
+                           });
     auto* xr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.left.and.right")), QStringLiteral("X"), (c.text.x - 0.5) * w, -w / 2, w / 2, false,
                              std::nullopt, whole, done, [update, w](double val) { update([&](TextStyle& x) { x.x = 0.5 + std::round(val) / w; }); }});
     auto* yr = new ParamRow({RowIcon::symbol(QStringLiteral("arrow.up.and.down")), QStringLiteral("Y"), (c.text.y - 0.5) * h, -h / 2, h / 2, false,

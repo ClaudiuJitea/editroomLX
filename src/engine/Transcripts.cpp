@@ -1,6 +1,7 @@
 #include "Transcripts.h"
 #include "audio/Waveform.h"
 #include "media/Decoder.h"
+#include "media/PlaybackGate.h"
 #include "model/Codec.h"
 #include "model/Json.h"
 #include <QCoreApplication>
@@ -28,6 +29,7 @@ Transcripts::~Transcripts() {
         std::lock_guard g(lock_);
         queue_.clear();
     }
+    stop_ = true;
     pool_.waitForDone();
 }
 
@@ -254,8 +256,16 @@ void Transcripts::next() {
         states_[path] = State::working;
     }
     emit changed(path);
-    QPointer<Transcripts> self(this);
-    pool_.start([this, path] {
+    bool urgent = false;
+    {
+        std::lock_guard g(lock_);
+        const auto it = waiters_.find(path);
+        urgent = it != waiters_.end() && !it->second.empty();
+    }
+    pool_.start([this, path, urgent] {
+        // Nobody waiting for it: after the edit has stopped playing.
+        if (!urgent) PlaybackGate::waitUntilIdle(stop_);
+        if (stop_) return;
         auto result = transcribe(path);
         QMetaObject::invokeMethod(this, [this, path, result] {
             std::vector<std::function<void(std::optional<Transcript>)>> list;

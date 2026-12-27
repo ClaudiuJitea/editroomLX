@@ -11,11 +11,13 @@
 #include <QPainterPath>
 #include <QToolTip>
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 namespace er {
 
 namespace {
+constexpr double easeTime = 130;   // ms
 QFont tabFont() { return Theme::font(12.5, 500); }
 QString shortcutText(ShortcutStore& keys, ShortcutAction a, const char* fallback) {
     const auto c = keys.combos(a);
@@ -28,6 +30,60 @@ TabStrip::TabStrip(Workspace& w, ShortcutStore& keys, QWidget* parent) : QWidget
     setMouseTracking(true);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     connect(&w_, &Workspace::tabsChanged, this, qOverload<>(&QWidget::update));
+    ease_.setInterval(16);
+    connect(&ease_, &QTimer::timeout, this, [this] {
+        if (!drag_ || double(eased_.elapsed()) >= easeTime) ease_.stop();
+        update();
+    });
+}
+
+std::optional<TabStrip::TabDrag> TabStrip::TabDrag::make(const QString& source, double dx, const std::map<QString, QRectF>& frames) {
+    const auto it = frames.find(source);
+    if (frames.size() < 2 || it == frames.end()) return std::nullopt;
+    const QRectF start = it->second;
+    TabDrag d;
+    d.source = source;
+    double lo = start.left(), hi = start.right();
+    for (const auto& [_, f] : frames) { lo = std::min(lo, f.left()); hi = std::max(hi, f.right()); }
+    const double shift = std::min(hi - start.right(), std::max(lo - start.left(), dx));
+    d.offsets[source] = shift;
+    const double gap = start.width() + spacing;
+    d.target = source;
+    double furthest = 0;
+    for (const auto& [slot, frame] : frames) {
+        const double distance = shift > 0 ? frame.center().x() - start.right() : start.left() - frame.center().x();
+        if (!(distance > 0 && distance < std::abs(shift))) continue;
+        d.offsets[slot] = shift > 0 ? -gap : gap;
+        if (distance > furthest) {
+            d.target = slot;
+            furthest = distance;
+        }
+    }
+    return d;
+}
+
+double TabStrip::offset(const QString& slot) const {
+    if (!drag_) return 0;
+    auto of = [&slot](const std::map<QString, double>& m) { const auto i = m.find(slot); return i == m.end() ? 0.0 : i->second; };
+    const double to = of(drag_->offsets);
+    if (slot == drag_->source || !eased_.isValid()) return to;
+    const double t = std::min(1.0, double(eased_.elapsed()) / easeTime);
+    const double k = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    return of(from_) + (to - of(from_)) * k;
+}
+
+void TabStrip::setDrag(std::optional<TabDrag> d) {
+    if (d && (!drag_ || drag_->target != d->target)) {
+        // The gap moved: the neighbours ease there from where they are.
+        std::map<QString, double> now;
+        if (drag_) for (int i = 0; i < w_.count(); ++i) now[w_.slot(i)] = offset(w_.slot(i));
+        from_ = std::move(now);
+        eased_.start();
+        ease_.start();
+    }
+    drag_ = std::move(d);
+    if (!drag_) { ease_.stop(); eased_.invalidate(); from_.clear(); }
+    update();
 }
 
 /// A tab as wide as it would like: 13 before its name, the dot, room for × (kept on every closable tab, so a tab
@@ -124,12 +180,14 @@ void TabStrip::paintEvent(QPaintEvent*) {
         p.drawText(QRectF(L.more.left() + 12, 0, tw + 1, height()), Qt::AlignVCenter | Qt::AlignLeft, label);
         Symbols::draw(p, QStringLiteral("chevron.down"), QPointF(L.more.left() + 12 + tw + 5 + 4.5, height() / 2.0), 9, col, 600);
     }
-    for (const Item& it : L.items) {
+    auto draw = [&](const Item& it, bool moving) {
         const bool active = it.index == w_.activeIndex();
-        const bool hovering = it.box.contains(mouse_);
+        // While one moves, it's the only one under the pointer.
+        const bool hovering = drag_ ? moving : it.box.contains(mouse_);
         const bool showsClose = it.closable && (single ? hovering : active || hovering);
         QColor fill = Qt::transparent;
-        if (!single) fill = active ? Theme::ink(0.13) : hovering ? Theme::ink(0.06) : QColor(Qt::transparent);
+        if (moving) fill = Theme::raised();
+        else if (!single) fill = active ? Theme::ink(0.13) : hovering ? Theme::ink(0.06) : QColor(Qt::transparent);
         if (fill.alpha() > 0) {
             p.setPen(Qt::NoPen);
             p.setBrush(fill);
@@ -149,13 +207,24 @@ void TabStrip::paintEvent(QPaintEvent*) {
             p.drawEllipse(QPointF(it.box.left() + 13 + nw + 6 + 2.5, height() / 2.0), 2.5, 2.5);
         }
         if (showsClose) {
-            const bool overClose = it.close.contains(mouse_);
+            const bool overClose = !drag_ && it.close.contains(mouse_);
             if (overClose) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(Theme::ink(0.12));
                 p.drawEllipse(it.close);
             }
             Symbols::draw(p, QStringLiteral("xmark"), it.close.center(), 8, overClose ? Theme::text() : Theme::textDim(), 700);
+        }
+    };
+    // The one being dragged last, over the others.
+    for (const bool moving : {false, true}) {
+        for (const Item& it : L.items) {
+            const QString slot = w_.slot(it.index);
+            if ((drag_ && drag_->source == slot) != moving) continue;
+            p.save();
+            p.translate(offset(slot), 0);
+            draw(it, moving);
+            p.restore();
         }
     }
     const bool plusHover = L.plus.contains(mouse_);
@@ -169,6 +238,18 @@ void TabStrip::paintEvent(QPaintEvent*) {
 
 void TabStrip::mouseMoveEvent(QMouseEvent* e) {
     mouse_ = e->position();
+    if (pressing_ && onLabel_ && (e->buttons() & Qt::LeftButton)) {
+        const QPointF by = mouse_ - pressAt_;
+        // Dragged at all, it's no longer a click.
+        if (moved_ || std::hypot(by.x(), by.y()) >= 4) {
+            moved_ = true;
+            QToolTip::hideText();
+            std::map<QString, QRectF> frames;
+            for (const Item& it : layout().items) frames[w_.slot(it.index)] = it.box;
+            setDrag(w_.canReorderTabs() ? TabDrag::make(pressed_, by.x(), frames) : std::nullopt);
+            return;
+        }
+    }
     update();
 }
 
@@ -178,7 +259,7 @@ void TabStrip::leaveEvent(QEvent*) {
 }
 
 void TabStrip::mousePressEvent(QMouseEvent* e) {
-    if (e->button() != Qt::LeftButton) return;
+    if (e->button() != Qt::LeftButton) { e->ignore(); return; }
     const Layout L = layout();
     const QPointF at = e->position();
     if (L.plus.contains(at)) { w_.newTab(); return; }
@@ -189,18 +270,38 @@ void TabStrip::mousePressEvent(QMouseEvent* e) {
         menu.exec(mapToGlobal(QPoint(int(L.more.left()), int(L.more.bottom()) + 2)));
         return;
     }
-    const bool single = w_.count() == 1;
     for (const Item& it : L.items) {
         if (!it.box.contains(at)) continue;
-        const bool active = it.index == w_.activeIndex();
-        const bool showsClose = it.closable && (single ? true : active || it.box.contains(at));
-        if (showsClose && it.close.contains(at)) { pressedClose_ = true; return; }
-        w_.select(it.index);
+        if (it.closable && it.close.contains(at)) { pressedClose_ = true; return; }
+        // Picked when it's let go, so one behind can be moved without coming to the front.
+        pressed_ = w_.slot(it.index);
+        pressing_ = true;
+        moved_ = false;
+        pressAt_ = at;
+        // Drags start on the name, leaving × its own.
+        onLabel_ = at.x() < (it.closable ? it.close.left() : it.box.right());
         return;
     }
+    // The space after +: the title strip's (it moves the window).
+    e->ignore();
 }
 
 void TabStrip::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
+    auto find = [this](const QString& s) { for (int k = 0; k < w_.count(); ++k) if (w_.slot(k) == s) return k; return -1; };
+    if (pressing_) {
+        pressing_ = false;
+        mouse_ = e->position();
+        const auto drop = drag_;
+        setDrag(std::nullopt);
+        if (moved_) {
+            if (drop) w_.moveTab(find(drop->source), find(drop->target));
+            return;
+        }
+        for (const Item& it : layout().items)
+            if (w_.slot(it.index) == pressed_ && it.box.contains(e->position())) { w_.select(it.index); return; }
+        return;
+    }
     if (!pressedClose_) return;
     pressedClose_ = false;
     for (const Item& it : layout().items)
@@ -223,6 +324,7 @@ void TabStrip::contextMenuEvent(QContextMenuEvent* e) {
 }
 
 bool TabStrip::event(QEvent* e) {
+    if (e->type() == QEvent::ToolTip && drag_) return true;
     if (e->type() == QEvent::ToolTip) {
         auto* h = static_cast<QHelpEvent*>(e);
         const Layout L = layout();

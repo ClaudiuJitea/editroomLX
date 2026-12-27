@@ -104,6 +104,9 @@ struct AudioCrossfade {
     bool operator==(const AudioCrossfade&) const = default;
 };
 
+/// The id a file's recording goes by: the file's own for the first (MediaRuntime.soundID).
+Uuid soundID(const Uuid& file, int recording);
+
 /// The footage a reversed clip was made from.
 struct ReverseSource {
     Uuid assetID;
@@ -158,6 +161,9 @@ struct Clip {
     std::optional<VoiceIsolation> voiceIsolation;
     /// An equalizer, on a sound clip.
     std::optional<Equalizer> eq;
+    /// Which of its file's recordings a sound clip plays, counting from 0 (a camera's mic and a clip-on one, say);
+    /// nil is the first.
+    std::optional<int> recording;
     Extra extra;
 
     Clip() = default;
@@ -174,6 +180,8 @@ struct Clip {
     /// Clips that can be scaled and moved in the frame (text has its own placement).
     bool isTransformable() const { return kind == ClipKind::video || kind == ClipKind::image || kind == ClipKind::solid; }
     double end() const { return start + duration; }
+    /// What a clip's sound is known by: its file, or for a recording past the first, an id of that recording's own.
+    std::optional<Uuid> soundID() const { return assetID ? std::optional<Uuid>(er::soundID(*assetID, recording.value_or(0))) : std::nullopt; }
 
     /// Level from the fades at a time on the timeline, 0...1.
     double fadeGain(double t) const;
@@ -296,6 +304,8 @@ struct Project {
     std::map<Uuid, std::vector<EqualizerSpan>> equalizerSpans() const;
     /// Each audio track's level as the player applies it: its gain, or 0 when it isn't heard (muted, or another soloed).
     std::map<Uuid, double> trackLevels() const;
+    /// The sound that goes with a clip: its own, or for a picture, the sound of the same file linked to it.
+    Clip sound(const Clip& c) const;
     std::optional<size_t> index(const Uuid& id) const;
     const std::vector<Track>& tracks(TrackKind kind) const { return kind == TrackKind::video ? videoTracks : audioTracks; }
     std::optional<size_t> trackIndex(const Uuid& id, TrackKind kind) const;
@@ -323,8 +333,23 @@ struct Project {
     void materializeTokens();
     void resolveOverlaps(const IdSet& keeping);
     IdSet split(const IdSet& ids, double t);
+    bool canJoin(const IdSet& ids, double t) const;
+    /// Join Clips: takes out cuts that aren't needed, where a clip was split and both sides are still as they were.
+    /// Returns the clips left.
+    IdSet joinClips(const IdSet& ids, double t);
     void remove(const IdSet& ids, bool ripple);
     void rippleRemove(double a, double b, const IdSet& tracks);
+    /// Ripple Delete: deletes clips and closes the gap on their tracks, and on every other track that's empty there, so
+    /// later titles and sounds stay with their shots. A track with something else playing there (music) stays as it is.
+    /// Taking out something over a picture that stays (a title, a sound effect) closes up its own track only.
+    void rippleDelete(const IdSet& ids);
+    /// Opens `gap` seconds of empty time at `t` on these tracks, the reverse of `rippleRemove`: clips crossing `t`
+    /// are cut there, and everything after moves later together. Locked tracks are left alone.
+    void insertGap(double t, double gap, const IdSet& tracks);
+    /// Moves one end of a clip (and the clips in `ids`, linked to it) and everything after it on every unlocked
+    /// track by as much. Longer: later clips make room, and ones already playing there (music) stay whole.
+    /// Shorter: that time comes out of every track, as with Ripple Trim.
+    void rippleTrim(const Clip& clip, const IdSet& ids, double start, double end);
     void setSpeed(const IdSet& ids, double speed, bool sticky = false);
     void setRamp(const IdSet& ids, double speed, double p1, double p2, double p3, double p4,
                  double start, double end, bool sticky = false);
@@ -376,6 +401,11 @@ struct Project {
     void setCaptionText(const CaptionBlock& block, const QString& text);
 
 private:
+    /// `a` and `b` as the one clip they were cut from, if that's all the cut between them is.
+    std::optional<Clip> joined(const Clip& a, const Clip& b) const;
+    struct Join { std::vector<Clip> joined; IdSet gone; };
+    std::optional<Join> nextJoin(const IdSet& ids, double t) const;
+    void makeRoom(double t, double gap, const IdSet& ids, bool moving);
     double headRoom(const Clip& c) const;
     double tailRoom(const Clip& c) const;
 };

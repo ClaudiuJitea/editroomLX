@@ -65,6 +65,58 @@ private slots:
         settle();
     }
 
+    /// Around the height where the thumbnails just fit, the scroll bar doesn't come and go with their size (the Mac's
+    /// "Fix a crash when the Media list just fills its panel"), and the grid gets narrower with the panel.
+    void gridKeepsStill() {
+        QSettings().setValue(QStringLiteral("mediaLayout"), QStringLiteral("thumbnails"));
+        Controller own;
+        own.model().changeLibrary([](Project& p) {
+            for (int i = 0; i < 9; ++i) {
+                MediaAsset a;
+                a.name = QStringLiteral("clip %1.mp4").arg(i);
+                a.path = QStringLiteral("/nonexistent/") + a.name;
+                a.kind = MediaKind::video;
+                a.duration = 5; a.width = 1280; a.height = 720; a.fps = 30;
+                p.assets.push_back(a);
+            }
+        });
+        LibraryPanel wide(own);
+        wide.resize(280, 600);
+        wide.show();
+        settle();
+        auto* grid = wide.findChild<MediaGrid*>();
+        QVERIFY(grid && grid->items().size() == 9);
+        int laid = 0;
+        connect(grid, &MediaGrid::contentChanged, this, [&] { ++laid; });
+        int most = 0;
+        double tile = 0;
+        for (const char* layout : {"list", "thumbnails"}) {
+            QSettings().setValue(QStringLiteral("mediaLayout"), QLatin1String(layout));
+            grid->relayout();
+            for (int w : {240, 280, 330}) {
+                std::set<double> widths;
+                for (int h = 200; h < 700; h += 2) {
+                    laid = 0;
+                    wide.resize(w, h);
+                    settle();
+                    most = std::max(most, laid);
+                    laid = 0;
+                    settle();
+                    QCOMPARE(laid, 0);
+                    widths.insert(grid->items()[0].picture.width());
+                }
+                QVERIFY2(widths.size() == 1, qPrintable(QStringLiteral("%1 widths at %2, %3").arg(widths.size()).arg(w).arg(QLatin1String(layout))));
+                tile = *widths.begin();
+            }
+        }
+        QVERIFY2(most <= 3, qPrintable(QString::number(most)));
+        wide.resize(240, 400);
+        settle();
+        QVERIFY(grid->items()[0].picture.width() != tile && grid->items()[0].rect.right() <= 240 - 24);
+        QSettings().remove(QStringLiteral("mediaLayout"));
+        own.model().dropUnsaved();
+    }
+
     void importFolder() {
         c->importFiles({root}, false);
         QVERIFY(waitImports());
@@ -160,8 +212,8 @@ private slots:
         QVERIFY(a);
         const QRectF pic = grid()->items()[*a].picture;
         QTest::mouseMove(grid(), QPointF(pic.left() + pic.width() * 0.75, pic.center().y()).toPoint());
-        settle();
-        QVERIFY(c->sourcePreview().current());
+        // Shown once its frame is read.
+        QTRY_VERIFY_WITH_TIMEOUT(c->sourcePreview().current(), 5000);
         QVERIFY(std::abs(c->sourcePreview().current()->time - 3.0) < 0.2);
         QTest::mouseMove(grid(), QPoint(2, int(grid()->height()) - 2));
         settle();

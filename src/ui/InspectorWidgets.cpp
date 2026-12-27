@@ -166,13 +166,47 @@ InspectorSection::InspectorSection(const QString& title, std::optional<Action> a
 
 void InspectorSection::add(QWidget* w) { body_->addWidget(w); }
 
-void InspectorSection::setMenu(std::function<void(QMenu*)> fill) {
-    if (menu_) { top_->removeWidget(menu_); menu_->deleteLater(); }
+void InspectorSection::setMenu(std::function<void(QMenu*)> fill, std::function<void()> remove) {
+    if (actions_) { top_->removeWidget(actions_); actions_->deleteLater(); }
+    actions_ = new QWidget(this);
+    auto* h = new QHBoxLayout(actions_);
+    h->setContentsMargins(0, 0, 0, 0);
+    h->setSpacing(6);
+    if (remove) h->addWidget(new TrashButton(title_, std::move(remove), actions_));
     // The menu carries the section's name, for its items ("Copy Opacity", "Paste Opacity").
-    menu_ = new GlyphMenuButton(GlyphMenuButton::Glyph::ellipsis, QStringLiteral("%1 options").arg(title_),
-                                [title = title_, fill = std::move(fill)](QMenu* m) { m->setTitle(title); fill(m); }, this);
-    menu_->setFixedSize(22, 18);
-    top_->addWidget(menu_);
+    auto* more = new GlyphMenuButton(GlyphMenuButton::Glyph::ellipsis, QStringLiteral("%1 options").arg(title_),
+                                     [title = title_, fill = std::move(fill)](QMenu* m) { m->setTitle(title); fill(m); }, actions_);
+    more->plain = true;
+    more->setFixedSize(18, 16);
+    h->addWidget(more);
+    // Their places are kept even while hidden.
+    QSizePolicy keep = actions_->sizePolicy();
+    keep.setRetainSizeWhenHidden(true);
+    actions_->setSizePolicy(keep);
+    actions_->setVisible(underMouse());
+    top_->addWidget(actions_);
+}
+
+void InspectorSection::showActions(bool on) {
+    // (Not while its menu is open: the pointer is over that.)
+    if (actions_ && (on || !QApplication::activePopupWidget())) actions_->setVisible(on);
+}
+
+// MARK: TrashButton
+
+TrashButton::TrashButton(const QString& title, std::function<void()> run, QWidget* parent) : QAbstractButton(parent) {
+    setToolTip(QStringLiteral("Remove %1").arg(title));
+    setAccessibleName(toolTip());
+    setCursor(Qt::ArrowCursor);
+    setFocusPolicy(Qt::NoFocus);
+    setFixedSize(18, 16);
+    // After the click: the change builds the Inspector again, this button with it.
+    connect(this, &QAbstractButton::clicked, this, [run = std::move(run)] { QTimer::singleShot(0, qApp, run); });
+}
+
+void TrashButton::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    Symbols::draw(p, QStringLiteral("trash"), QRectF(rect()).center(), 12, underMouse() ? Theme::textDim() : Theme::textFaint());
 }
 
 // MARK: GlyphMenuButton
@@ -200,12 +234,12 @@ void GlyphMenuButton::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     const bool hover = underMouse() || isDown();
-    if (hover) {
+    if (hover && !plain) {
         p.setPen(Qt::NoPen);
         p.setBrush(Theme::ink(0.1));
         p.drawRoundedRect(QRectF(rect()), 7, 7);
     }
-    const QColor c = hover ? Theme::text() : Theme::textDim();
+    const QColor c = plain ? (hover ? Theme::textDim() : Theme::textFaint()) : hover ? Theme::text() : Theme::textDim();
     const QPointF m = QRectF(rect()).center();
     if (glyph_ == Glyph::plus) {
         p.setPen(QPen(c, 1.6, Qt::SolidLine, Qt::RoundCap));

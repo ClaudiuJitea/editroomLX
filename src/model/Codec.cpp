@@ -77,6 +77,7 @@ public:
         if (!v.isBool()) fail(QStringLiteral("expected a boolean"), QLatin1String(k));
         return v.toBool();
     }
+    std::optional<int> optInt(const char* k) { if (!has(k)) return std::nullopt; return integer(k, 0); }
     std::optional<bool> optBool(const char* k) { if (!has(k)) return std::nullopt; return boolean(k, false); }
     QString str(const char* k, const QString& def = {}) {
         if (!has(k)) return def;
@@ -539,6 +540,7 @@ QJsonObject enc(const Clip& c) {
     optObj(w, "mask", c.mask); optObj(w, "greenScreen", c.greenScreen); optObj(w, "dropShadow", c.dropShadow);
     optObj(w, "hueSaturation", c.hueSaturation); optObj(w, "levels", c.levels); optObj(w, "grain", c.grain);
     optObj(w, "blend", c.blend); optObj(w, "voiceIsolation", c.voiceIsolation); optObj(w, "eq", c.eq);
+    w.opt("recording", c.recording);
     return w.done();
 }
 Clip decClip(const QJsonValue& v, const QString& path) {
@@ -569,6 +571,7 @@ Clip decClip(const QJsonValue& v, const QString& path) {
     if (r.has("blend")) c.blend = decBlend(r.get("blend"), r.at("blend"));
     if (r.has("voiceIsolation")) c.voiceIsolation = decVoice(r.get("voiceIsolation"), r.at("voiceIsolation"));
     if (r.has("eq")) c.eq = decEq(r.get("eq"), r.at("eq"));
+    c.recording = r.optInt("recording");
     c.extra = r.extras();
     return c;
 }

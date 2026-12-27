@@ -8,6 +8,7 @@
 #include <QImage>
 #include <QObject>
 #include <QThreadPool>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <map>
@@ -81,6 +82,8 @@ private:
     std::optional<QString> working_;
     std::set<QString> stale_;
     std::map<QString, Job> again_;
+    /// Closing: a file waiting for playback to stop isn't started.
+    std::atomic<bool> stop_{false};
     QThreadPool pool_;
     QNetworkAccessManager* net_ = nullptr;
     QNetworkReply* reply_ = nullptr;

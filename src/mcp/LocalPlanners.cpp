@@ -153,7 +153,7 @@ LocalOutcome plan(const QString& request, const MagicPointers& ptr, const Projec
     if (t.empty()) return said(QStringLiteral("There's no one talking to caption. Pick a clip with sound and ask again."));
     Project after = p;
     after.addCaptions(t);
-    const int count = int(CaptionLayout::blocks(after, [&](const MediaAsset& a) { return transcript(a.id); }).size());
+    const int count = int(CaptionLayout::blocks(after, transcript).size());
     const QString s = count == 0
         ? QStringLiteral("Added a caption track, but no speech was heard in %1.").arg(t.size() == 1 ? QStringLiteral("that clip") : QStringLiteral("those clips"))
         : QStringLiteral("Captioned what's said: %1 on the caption track.").arg(plural(count, QStringLiteral("caption")));
@@ -616,7 +616,7 @@ LocalOutcome plan(const Project& p, const std::optional<IdSet>& only, const Tran
     int talking = 0, unheard = 0;
     for (const auto& c : shots) {
         if (!c.assetID) continue;
-        auto t = transcript(*c.assetID);
+        auto t = transcript(p.sound(c));
         if (!t) { ++unheard; continue; }
         if (!(std::abs(c.speed - 1) < 1e-3) || c.isReversed()) continue;
         const double s0 = c.sourceStart, s1 = c.sourceStart + c.duration;

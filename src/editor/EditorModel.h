@@ -89,6 +89,15 @@ public:
     void setSticky(bool on);
     bool loop() const { return loop_; }
     void setLoop(bool on);
+    /// The video scopes beside the viewer's picture (each project opens without them).
+    bool showScopes() const { return showScopes_; }
+    void setShowScopes(bool on) { if (on != showScopes_) { showScopes_ = on; emit changed(); } }
+    /// How fast the edit plays in the viewer, for watching only: clips and exports are as they are. Each project opens
+    /// at normal speed.
+    double playbackSpeed() const { return playbackSpeed_; }
+    static const std::vector<double>& playbackSpeeds();
+    void setPlaybackSpeed(double speed);
+    static QString speedLabel(double s) { return QString::number(s, 'g', 6) + QStringLiteral("×"); }
     /// Brought to the front again (tabs): the view settings every tab shares are read again.
     void reloadSharedSettings();
 
@@ -104,7 +113,14 @@ public:
     void play();
     void pause();
     void seek(double time);
+    /// Only moving drags use the made-ahead frames. A click and the end of a drag go straight to the exact frame
+    /// (`seek`), without showing a different picture first.
     void scrub(double time);
+    /// While a dot on a speed, zoom or keyframe graph is dragged: the change is shown at once at `time`, where the
+    /// playhead goes.
+    void previewAt(double time);
+    /// The end of such a drag: back to `time`.
+    void endPreview(double time);
     /// With Audio scrubbing on and nothing playing, a short burst of the edit's sound at `t`.
     void scrubSound(double t);
     /// When the last scrub sound was asked for (timeline time, and steady-clock seconds), so the meters can
@@ -125,7 +141,11 @@ public:
     // wheel all agree on one set of limits and nothing can fight over the position.
     const TimelineViewState& view() const { return view_; }
     /// The timeline's size on screen (the canvas reports it).
+    /// The timeline's size on screen: the first time it's known, the rows (and a project just opened) are fitted to it.
     void setViewSize(double width, double height);
+    /// Coming to the front in place of `other`: the timeline is the same size, so it's laid out before it's first
+    /// drawn, rather than drawn and then moved.
+    void takeTimelineSize(const EditorModel& other);
     /// Seconds of timeline that can be scrolled to: the content plus working room after it.
     double extent() const { return std::max(30.0, project_.duration() * 1.3 + 10); }
     /// Fully zoomed out shows exactly `extent`.
@@ -202,6 +222,10 @@ public:
     void removeAssets(const IdSet& picked, const std::set<QString>& folders = {});
     void removeFolder(const QString& folder) { removeAssets({}, {folder}); }
     void splitAtPlayhead();
+    /// The picked clips are pieces of one that was only split, at the playhead or anywhere.
+    bool canJoinClips() const { return project_.canJoin(selection_, playhead_); }
+    /// Join Clips: the picked clips back into one where they were only split.
+    void joinClips();
     void rippleTrim(bool head);
     bool canRippleTrim() const;
     void toggleZoom(const Uuid& id);
@@ -255,7 +279,12 @@ public:
 
     // Freeze, reverse, gaps
     void freezeFrame(double hold = 2);
-    void reverseSelection();
+    /// "Reverse", "Play Forwards", or "Toggle Reverse" when some of what's picked is reversed.
+    QString reverseTitle() const;
+    /// Every picked clip reversed (or forwards again). `asGroup`: their places are mirrored too, so the whole stretch
+    /// plays backwards.
+    void reverseSelection(bool asGroup = false);
+    bool canReverseAsGroup() const { return selection_.size() > 1 && mirroredSelection().has_value(); }
     void deleteGap(const Uuid& track, double t);
     void closeAllGaps(const std::optional<std::vector<Uuid>>& tracks = std::nullopt);
 
@@ -282,19 +311,27 @@ public:
     bool canPasteGrade() const;
     void copyGrade();
     void pasteGrade();
-    /// A clip's grade: its Grade, Hue/Saturation and Levels together (what the colour wheel on a timeline clip means).
-    struct GradeCopy {
-        std::optional<ColorGrade> color;
-        std::optional<HueSaturation> hueSaturation;
-        std::optional<LevelsAdjust> levels;
-        bool isEmpty() const { return !color && !hueSaturation && !levels; }
-    };
-    const std::optional<GradeCopy>& copiedGrade() const { return copiedGrade_; }
+    // The inspector's clipboard: copying properties, a grade or a single inspector section replaces the previous
+    // settings. (Copying timeline clips has its own clipboard.)
+    /// The inspector's sections. A clip can be given a section even before the effect has been added.
+    enum class ClipSection { grade, hueSaturation, levels, grain, mask, greenScreen, dropShadow, blend, voiceIsolation, equalizer,
+                             playback, transform, videoFade, audioFade, solid, text, outline, shadow, titlePosition };
+    static QString sectionName(ClipSection s);
+    static bool isEffect(ClipSection s) { return s <= ClipSection::equalizer; }
+    static bool accepts(ClipSection s, const Clip& c);
+    /// `sound`: the picture's linked sound, whose volume goes with Playback.
+    void copySection(ClipSection section, const Clip& source, const Clip* sound = nullptr);
+    bool hasSectionCopy(ClipSection section) const { return copiedSection_ && copiedSection_->section == section; }
+    /// The section copied, when something picked can be given it.
+    std::optional<ClipSection> pasteableSection() const;
+    /// The sections pasting it opens: a whole grade may be only Hue/Saturation or Levels.
+    std::vector<ClipSection> pastedSections(ClipSection section) const;
+    /// Onto every picked clip it fits, whether or not it has the effect yet.
+    void pasteSection(ClipSection section);
     // Copy and paste properties (Edit › Copy Properties ⌥⌘C / Paste Properties ⌥⌘V)
     struct PropertiesCopy { std::optional<Clip> picture, sound; };
-    const std::optional<PropertiesCopy>& copiedProperties() const { return copiedProperties_; }
     bool canCopyProperties() const { return propertiesSource().has_value(); }
-    bool canPasteProperties() const { return copiedProperties_ && !project_.unlocked(selection_).empty(); }
+    bool canPasteProperties() const;
     void copyProperties();
     /// Everything about how a clip looks and sounds onto every picked clip it fits, as one undo step.
     void pasteProperties();
@@ -303,9 +340,6 @@ public:
     /// Every picked clip back to how a new one starts, keeping the effects it has (at their starting values).
     void resetProperties();
     void removeEffects();
-    /// A section's values copied from a clip (its ⋯ menu), by the section's name: the whole clip is kept, and
-    /// pasting takes from it only what that section shows.
-    std::map<QString, Clip> sectionCopies;
     void evenOutLevels();
     std::map<Uuid, double> levelGains(const std::vector<Clip>& clips, bool matchOutput = false) const;
     void duck(const Uuid& track, const std::optional<Uuid>& voice, std::optional<double> amount = std::nullopt);
@@ -323,6 +357,8 @@ public:
     bool canFreezeFrame() const { return freezeTarget().has_value(); }
     bool canDeleteSelected() const;
     bool canCaption() const;
+    /// Which of its file's recordings these sound clips play (Recording, in Playback).
+    void setRecording(int n, const IdSet& ids);
     void resetPlayback(const IdSet& volume);
     void setSpeed(double speed);
     void addTrack(TrackKind kind);
@@ -348,6 +384,14 @@ public:
     void save();
     void saveAs();
     bool writeTo(const QString& path);
+    /// Saves to a file an AI app named, as Save As would once it was picked. False if it can't be written.
+    bool saveAs(const QString& path);
+    /// Whether a file is a project that can be read.
+    static bool readable(const QString& path);
+    /// Opens a project file, or leaves what's open alone and returns false. `offerLocate`: ask about missing media.
+    bool openFile(const QString& path, bool offerLocate = true);
+    /// Counts the projects this tab has held, so one opened in place of another can be told from it.
+    int projectsLoaded() const { return projectsLoaded_; }
     void load(const Project& p, const QString& path = {}, bool offerLocate = false);
     std::vector<MediaAsset> missingAssets() const;
     /// The missing-media alert: Locate… the folder or the files (after relinking, for what's still missing).
@@ -429,6 +473,11 @@ private:
     std::optional<Clip> dissolveTarget() const;
     std::vector<Clip> selectedForCopy() const;
     std::vector<Clip> gradableSelection() const;
+    std::vector<Clip> unlockedSelection() const;
+    std::vector<Clip> reverseTargets() const;
+    std::optional<std::map<Uuid, Clip>> mirroredSelection() const;
+    bool writeFile(const QString& path);
+    void previewScrub(double time);
     std::optional<PropertiesCopy> propertiesSource() const;
     /// Clips just captioned, checked for speech once they've been heard (EditorModel.checkForSpeech).
     struct SpeechCheck { IdSet ids; Project after; };
@@ -473,9 +522,21 @@ private:
     std::optional<Project> lastRecovered_;
     QString slot_;
     quint64 serial_ = 0;
-    /// A grade copied from a clip. What the clip hadn't got is taken off where it's pasted, so they match.
-    std::optional<GradeCopy> copiedGrade_;
+    struct SectionCopy {
+        ClipSection section;
+        Clip source;
+        /// Playback can include the volume of the video's linked sound.
+        std::optional<double> volume;
+        /// Copy Grade in the Clip menu includes Hue/Saturation and Levels. Copying just the Grade section leaves those
+        /// sections alone.
+        bool wholeGrade = false;
+    };
+    /// At most one of these: the inspector has one clipboard.
+    std::optional<SectionCopy> copiedSection_;
     std::optional<PropertiesCopy> copiedProperties_;
+    bool showScopes_ = false;
+    double playbackSpeed_ = 1;
+    int projectsLoaded_ = 0;
     std::set<Uuid> importingFolders_;
     int transcriptVersion_ = 0;
     mutable std::optional<std::pair<QByteArray, std::vector<CaptionBlock>>> captionCache_;

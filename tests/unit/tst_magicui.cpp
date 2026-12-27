@@ -127,6 +127,16 @@ private slots:
         QCOMPARE(local[2].second.front().name, QStringLiteral("Even out levels"));
     }
 
+    /// The Mac's list for Claude: Opus 5.6 first (what's used unless another is picked), the previous Opus still there.
+    void claudeModels() {
+        const auto list = MagicAgent(*c, *server).models(MagicAgent::Kind::claude);
+        QCOMPARE(list.size(), size_t(5));
+        QCOMPARE(list[0].id, QStringLiteral("claude-opus-5-6"));
+        QCOMPARE(list[0].name, QStringLiteral("Opus 5.6"));
+        QCOMPARE(list[0].defaultEffort, QStringLiteral("medium"));
+        QCOMPARE(list[1].id, QStringLiteral("claude-opus-5-5"));
+    }
+
     void localPrompt() {
         QSettings().setValue(QStringLiteral("magicTabsShown"), QStringList{QStringLiteral("claude"), QStringLiteral("local")});
         QSettings().setValue(QStringLiteral("magicTab"), QStringLiteral("local"));
@@ -294,7 +304,8 @@ private slots:
         QVERIFY(button->working());
         QCOMPARE(button->worker(), QStringLiteral("Claude"));
         QCOMPARE(button->toolTip(), QStringLiteral("Stop Magic (esc)"));
-        QVERIFY(!pop->isVisible());
+        // (Gone already, or about to be: it deletes itself as it closes.)
+        QVERIFY(!guard || !guard->isVisible());
         QCOMPARE(c->model().magicHistory().front().text, QStringLiteral("add a title"));
         QCOMPARE(agent.prompt, QString());
         settle();

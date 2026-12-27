@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(EditroomLX VERSION 1.3.7.1 LANGUAGES CXX)
+project(EditroomLX VERSION 1.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,7 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 find_package(FFmpeg REQUIRED)
 
 # Mac baseline this tree is synced to (see docs/sync/).
-set(EDITROOM_MAC_BASELINE "bc3d5ae")
+set(EDITROOM_MAC_BASELINE "5749f1c")
 
 add_subdirectory(src/model)
 add_subdirectory(src/editor)
@@ -44,7 +44,8 @@ target_include_directories(onnxruntime_headers SYSTEM INTERFACE "${CMAKE_SOURCE_
 # Optimised even in debug builds: unoptimised, hearing a minute of speech takes minutes.
 foreach(t whisper ggml ggml-base ggml-cpu)
   if(TARGET ${t})
-    target_compile_options(${t} PRIVATE -O3)
+    # (And their messages name their source files, without the folders of the computer they were built on.)
+    target_compile_options(${t} PRIVATE -O3 "-fmacro-prefix-map=${CMAKE_SOURCE_DIR}/=")
   endif()
 endforeach()
 add_subdirectory(src/analysis)

@@ -136,6 +136,54 @@ private slots:
         settle();
     }
 
+    /// The trash that shows beside an effect's title while the pointer is over it, and the Recording menu of a clip whose
+    /// file has several.
+    void trashAndRecording() {
+        m().setSelection({video});
+        m().mutate([&](Project& p) { p.clips[*p.index(video)].grain = FilmGrain(); });
+        settle();
+        auto* grain = section("Grain");
+        QVERIFY(grain);
+        auto* trash = grain->findChild<TrashButton*>();
+        QVERIFY(trash && !trash->isVisible());
+        QCOMPARE(trash->toolTip(), QStringLiteral("Remove Grain"));
+        QEnterEvent over(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5));
+        QApplication::sendEvent(grain, &over);
+        QVERIFY(trash->isVisible());
+        const size_t before = m().undoDepth();
+        trash->click();
+        settle();
+        QVERIFY(!clip(video).grain && !section("Grain"));
+        QCOMPARE(m().undoDepth(), before + 1);
+        // Playback isn't an effect: nothing to throw away.
+        QVERIFY(section("Playback") && !section("Playback")->findChild<TrashButton*>());
+        const auto file = c->media().importFile(QStringLiteral(ER_TEST_MEDIA "/recordings.mkv"));
+        QVERIFY(file);
+        m().changeLibrary([&](Project& p) { p.assets.push_back(*file); });
+        Clip s(m().project().audioTracks[1].id, ClipKind::audio, 0, 2);
+        s.assetID = file->id;
+        m().mutate([&](Project& p) { p.clips.push_back(s); });
+        m().setSelection({s.id});
+        settle();
+        auto menu = [&]() -> MenuField* {
+            for (auto* f : section("Playback")->findChildren<MenuField*>()) if (f->toolTip().startsWith("Which of the file's recordings")) return f;
+            return nullptr;
+        };
+        QVERIFY(menu());
+        const auto choices = menu()->menu()->actions();
+        QCOMPARE(choices.size(), 3);
+        QCOMPARE(choices[0]->text(), QStringLiteral("Camera (mono)"));
+        QCOMPARE(choices[1]->text(), QStringLiteral("Clip-on (stereo)"));
+        QVERIFY(choices[0]->isChecked());
+        choices[1]->trigger();
+        settle();
+        QCOMPARE(clip(s.id).recording, std::optional<int>(1));
+        QVERIFY(menu()->menu()->actions()[1]->isChecked());
+        m().undo();
+        QVERIFY(!clip(s.id).recording);
+        m().undo();
+    }
+
     void effects() {
         // Added effects show as sections; a slider changes every picked clip that has the effect, as one step;
         // the eye turns one off, keeping its settings.
@@ -355,6 +403,21 @@ private slots:
         QCOMPARE(clip(text).text.string, QStringLiteral("Hello there"));
         // Still the same field (it isn't rebuilt under the typing).
         QVERIFY(edit->hasFocus());
+        // Typed in the middle: the caret stays there, letter after letter.
+        QTextCursor in = edit->textCursor();
+        in.setPosition(5);
+        edit->setTextCursor(in);
+        for (const QChar ch : QStringLiteral(", you")) {
+            QTest::keyClicks(edit, QString(ch));
+            settle();
+        }
+        QCOMPARE(clip(text).text.string, QStringLiteral("Hello, you there"));
+        QCOMPARE(edit->textCursor().position(), 10);
+        // Changed from elsewhere (undo, an AI app): the box follows, and the caret keeps its place.
+        m().mutate([&](Project& p) { for (auto& c : p.clips) if (c.id == text) c.text.string = QStringLiteral("Hello, all of you there"); });
+        settle();
+        QCOMPARE(edit->toPlainText(), QStringLiteral("Hello, all of you there"));
+        QCOMPARE(edit->textCursor().position(), 10);
         shot("inspector-text");
     }
 };

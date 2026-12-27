@@ -63,11 +63,15 @@ private:
     void equalizerSection(QVBoxLayout* v, const std::vector<Clip>& clips);
     void fillAddEffect(QMenu* menu);
     void fillProperties(QMenu* menu);
-    /// A section's ⋯: Copy takes the section's values from `source`; Paste gives `targets` the values copied last under
-    /// `key` (one undo step, unlocked clips only); Reset and Remove when given.
-    std::function<void(QMenu*)> sectionMenu(const QString& key, std::optional<Clip> source, const std::vector<Clip>& targets,
-                                            std::function<void(Clip&, const Clip&)> apply, bool resettable,
-                                            std::function<void()> reset, std::function<void()> remove);
+    /// A section's trash (when it can be removed) and ⋯: Copy takes the section's values from `source` (and its `sound`'s
+    /// volume, for Playback); Paste gives every picked clip it fits what was copied; Reset and Remove when given.
+    void sectionMenu(InspectorSection* s, EditorModel::ClipSection section, const std::optional<Clip>& source, bool resettable = false,
+                     std::function<void()> reset = {}, std::function<void()> remove = {}, const std::optional<Clip>& sound = std::nullopt);
+    /// The one Paste command matching the inspector's clipboard, for the + and the header's ⋯.
+    struct Paste { EditorModel::ClipSection section; QString title; std::function<void()> run; };
+    std::optional<Paste> pasteAction(const std::vector<Clip>& clips);
+    /// A field being typed in lets go first, so its text isn't set again after the change.
+    void discardFocus();
     /// A row of numbers for an effect, kept showing the first clip's value.
     QWidget* effectRow(const Uuid& fid, const IdSet& ids, const QString& icon, const QString& label, double lo, double hi,
                        std::function<QString(double)> format, std::function<double(const Clip&)> get,

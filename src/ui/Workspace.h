@@ -38,6 +38,9 @@ public:
     void select(int i);
     void selectNext() { step(1); }
     void selectPrevious() { step(-1); }
+    bool canReorderTabs() const { return count() > 1 && !locked(); }
+    /// Change the order without suspending or switching the active project: the tab goes where `to` is now.
+    void moveTab(int from, int to);
     /// A new, empty tab, just after the one in front.
     void newTab();
     /// Opens a project: in front if it's already open, else in the tab in front when that's empty, else in a new tab.
@@ -56,6 +59,17 @@ public:
     bool confirmQuit();
     void autosaveAll();
 
+    // For AI apps
+    /// Why the tab in front can't be changed right now, if it can't: work playing in it, or a dialog waiting for the
+    /// person; empty when another project can come to the front.
+    QString busy();
+    /// An empty tab in front: the one there if nothing's in it, else a new one. What was in front stays open in its tab.
+    /// None when there couldn't be one (`busy` says why).
+    Controller* emptyTab();
+    /// The tab a project file is open in, however its path is written, or -1.
+    int tabHolding(const QString& path) const;
+    static bool sameFile(const QString& a, const QString& b);
+
     /// While Magic works on the tab in front, it stays in front (the app's wiring says when).
     static std::function<bool()>& lockedCheck();
     /// What a new tab's editor is set up with (the app's wiring: the window, autosave).
@@ -72,9 +86,11 @@ signals:
 private:
     struct Tab {
         QString slot;
+        /// Open when Editroom was last quit: what it had open is reopened when it's first shown. A new tab starts empty.
+        bool atLaunch = false;
         std::unique_ptr<Controller> c;
     };
-    Controller& ensure(int i, bool restore);
+    Controller& ensure(int i);
     void step(int by);
     void remember() const;
     bool locked() const { return lockedCheck() && lockedCheck()(); }

@@ -23,6 +23,22 @@ public:
     explicit Controller(QObject* parent = nullptr);
     ~Controller() override;
 
+    /// Held while something works on this project and waits (an AI app's tool): a tab closed meanwhile is kept until
+    /// that's over, so it isn't left working on nothing.
+    class Use {
+    public:
+        explicit Use(Controller& c) : c_(c) { ++c_.uses_; }
+        ~Use() { if (--c_.uses_ == 0 && c_.closed_) c_.deleteLater(); }
+        Use(const Use&) = delete;
+        Use& operator=(const Use&) = delete;
+    private:
+        Controller& c_;
+    };
+    /// Its tab was closed, and it's kept for what's using it.
+    bool closed() const { return closed_; }
+    /// A closed tab's: gone now, or as soon as nothing uses it.
+    static void letGo(std::unique_ptr<Controller> c);
+
     EditorModel& model() { return *model_; }
     MediaStore& media() { return media_; }
     SoundStore& sound() { return *sound_; }
@@ -35,9 +51,15 @@ public:
     ScrubCache& scrubCache() { return scrubCache_; }
     /// What's said in each file (Transcripts.swift).
     Transcripts& transcripts() { return transcripts_; }
+    /// The video scopes beside the viewer (its panel shows and hides them).
+    VideoScopes& scopes() { return scopes_; }
     /// What each clip and photo shows (SceneTagStore).
     SceneTagStore& scenes() { return scenes_; }
     std::optional<SceneTags> sceneTags(const Uuid& asset);
+    /// Studies a file for Magic in the background: a clip's best moments, or a song's beats (AnalysisWarmer, which is
+    /// built on top of this; the app's wiring says). And a file changed on disk, to be studied again.
+    static inline std::function<void(const QString& path, bool isImage, int orientation, bool song)> study;
+    static inline std::function<void(const QString& path)> studyAgain;
     /// Downloads the scene model with its progress showing (Settings).
     void downloadSceneModel();
     /// A library item or a trimmed edge's frame, shown in the viewer over the edit.
@@ -88,8 +110,8 @@ public:
 
     // EditorHost
     void rebuild(const Project& p, double playhead) override;
-    void seek(double t, bool fast) override;
-    void play() override;
+    void seek(double t) override;
+    void play(double from) override;
     void pause() override;
     double currentTime() const override;
     bool engineEmpty() const override;
@@ -97,18 +119,27 @@ public:
     void makeTranscript(const Uuid& asset, bool soon) override;
     bool transcriptsAvailable() const override { return Transcripts::available(); }
     bool transcriptPending(const Uuid& asset) const override;
+    QString soundPath(const Uuid& sound) const override { return media_.soundPath(sound); }
+    void wantTranscript(const Uuid& sound) override;
     bool offerSpeechModel() override;
     /// Downloads the speech model with its progress showing (Settings, or the offer).
     void downloadSpeechModel();
     void setLoopSpan(std::optional<Range> span) override;
+    void setPlaybackRate(double rate) override;
     void setTrackLevels(const std::map<Uuid, double>& levels) override;
-    std::optional<Transcript> transcript(const Uuid& asset) const override;
+    std::optional<Transcript> transcript(const Uuid& sound) const override;
+    Uuid soundID(const Clip& c) const override { return media_.soundID(c); }
     void prepareReversedAudio(const Uuid& asset) override;
     void scrubSound(double t) override;
     void audioScrubChanged(bool on) override;
     std::optional<double> envelopeDB(const Clip& c) const override;
     std::optional<double> peakDB(const Clip& c) const override;
     void expect(const std::vector<MediaAsset>& assets) override;
+    /// Waits for the project's files to be opened, the app going on meanwhile; false if they weren't in time, or the tab
+    /// was closed.
+    bool finishedLoading(double seconds);
+    bool loading() const override { return loading_ > 0; }
+    void endSourcePreview(bool all) override;
     int alert(const QString& message, const QString& info, const QStringList& buttons) override;
     void showError(const QString& message) override;
     void locate(const Uuid& asset, bool thenOthers) override;
@@ -135,7 +166,12 @@ private:
     bool background_ = false;
     bool rebuildOnWake_ = false;
     bool adoptingReplacements_ = false;
+    // Read by the parts below on threads of their own, so they're made first and go last (`~Controller`).
     MediaStore media_;
+    ScrubCache scrubCache_;
+    Transcripts transcripts_;
+    VideoScopes scopes_;
+    SceneTagStore scenes_;
     std::unique_ptr<SoundStore> sound_;
     std::unique_ptr<PlaybackEngine> engine_;
     std::unique_ptr<ExportQueue> exports_;
@@ -155,15 +191,19 @@ private:
     bool syncingFolders_ = false;
     std::pair<std::optional<MediaFolder>, bool> linkFolder(const QString& path);
     MeterState meters_;
-    ScrubCache scrubCache_;
-    Transcripts transcripts_;
-    SceneTagStore scenes_;
     /// Scene tags for the project's clips and photos, made in the background (once each).
     void makeSceneTags(const Project& p);
+    /// New media studied for Magic, in the background.
+    void studyMedia(const Project& p);
     /// Transcripts for the project's files with sound, made in the background (once each).
     void makeTranscripts(const Project& p);
-    /// Made-ahead scrub frames for the project's standard-colour videos (once each).
+    /// The project's standard-colour videos have scrub frames made ahead (ScrubCache makes them as they're needed).
     void makeScrubFrames(const Project& p);
+    void prepareScrub(double t);
+    /// Projects' files being opened (`expect`).
+    int loading_ = 0;
+    int uses_ = 0;
+    bool closed_ = false;
     AudioScrubber scrubber_;
     void tick();
     void prepareScrubber();

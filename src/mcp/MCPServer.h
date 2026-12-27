@@ -6,6 +6,7 @@
 #pragma once
 #include "ui/Controller.h"
 #include <QDateTime>
+#include <QPointer>
 #include <QJsonObject>
 #include <QTcpServer>
 #include <atomic>
@@ -24,6 +25,27 @@ std::optional<QJsonObject> handshake(const QJsonObject& req);
 bool opensEditroom(const QString& method);
 QJsonObject error(const QJsonValue& id, int code, const QString& message);
 }
+
+/// Which project an agent is working in: a tab, and the project it held then.
+class MCPPlace {
+public:
+    explicit MCPPlace(Controller& c);
+    bool isFront(const Controller& front) const;
+    QString refusal(const QString& tool, const QString& front) const;
+    /// The tab, if it's still open.
+    Controller* controller() const { return c_; }
+    const QString& title() const { return title_; }
+    /// Tools that choose the project to work in, by opening one or by looking at the one in front.
+    static bool settles(const QString& tool);
+    static bool opens(const QString& tool);
+    /// Tools that do no harm whichever project is in front.
+    static bool anywhere(const QString& tool);
+
+private:
+    QPointer<Controller> c_;
+    int loaded_;
+    QString title_, path_;
+};
 
 class MCPNet;
 
@@ -47,6 +69,8 @@ public:
     QString problem() const { return problem_; }
     const std::map<QString, Client>& clients() const { return clients_; }
     static QString displayName(const QString& raw);
+    /// An agent said hello, by its session.
+    void meet(const QString& session, const QString& client);
     /// One JSON-RPC request (for tests and the HTTP path).
     QJsonObject handle(const QJsonObject& req, const QString& session, const QString& draftToken = {});
     /// "AI Agents" (other apps may connect); off leaves only this copy's own Magic runs.
@@ -56,7 +80,9 @@ public:
 
 signals:
     void clientsChanged();
-    void toolCalled(const QString& tool, const QString& draftToken);
+    /// `doing`: what the call is about to do ("looking at karaoke"), if there's a way to say it.
+    void toolCalled(const QString& tool, const QString& draftToken, const QString& doing);
+    void toolFinished(const QString& draftToken);
 
 private:
     friend class MCPNet;
@@ -71,6 +97,8 @@ private:
     std::atomic<bool> enabledNow_{true};
     QString problem_;
     std::map<QString, Client> clients_;
+    /// The project each agent is working in, by session: tools work on the tab in front, which the person can change.
+    std::map<QString, MCPPlace> places_;
     bool enabled_ = true;
 };
 

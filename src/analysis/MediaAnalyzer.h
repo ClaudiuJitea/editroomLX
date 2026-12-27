@@ -7,6 +7,9 @@
 // a document): CLIP here, once the scene model is downloaded (SceneTagStore::aesthetics); until then the term
 // takes the Mac's own "not available" value, as on macOS 14 (docs/PARITY.md).
 #pragma once
+#include <QSet>
+#include <QThreadPool>
+#include <atomic>
 #include <QString>
 #include <functional>
 #include <optional>
@@ -47,11 +50,36 @@ struct MusicAnalysis {
 
 namespace MediaAnalyzer {
 inline constexpr int version = 2;
-std::optional<ClipAnalysis> clip(const QString& path, bool isImage, int orientation = 1);
-std::optional<MusicAnalysis> music(const QString& path);
+/// `stop`: gives up when it's set, keeping nothing.
+std::optional<ClipAnalysis> clip(const QString& path, bool isImage, int orientation = 1, const std::atomic<bool>* stop = nullptr);
+std::optional<MusicAnalysis> music(const QString& path, const std::atomic<bool>* stop = nullptr);
+/// Whether a file's results are kept already.
+bool studied(const QString& path, bool song);
 /// The beat tracker, on mono samples at `rate`.
 std::optional<MusicAnalysis> beats(const std::vector<float>& x, double rate);
 } // namespace MediaAnalyzer
+
+/// Studies new media in the background after import (each clip's moments, each song's beats), one file at a time, so
+/// Magic's first run on new footage doesn't wait for it. Results are kept on disk by MediaAnalyzer itself, so this does
+/// nothing for files already studied. Waits while an edit is playing.
+class AnalysisWarmer {
+public:
+    static AnalysisWarmer& shared();
+    ~AnalysisWarmer() { stop(); }
+    /// A file changed on disk, so it can be looked at again (its saved results are named for the old file).
+    void forget(const QString& path) { queued_.remove(path); }
+    /// Queues a file: a song (`song`) for its beats, anything else for its moments.
+    void warm(const QString& path, bool isImage, int orientation, bool song);
+    /// Editroom is quitting: what's going on is given up.
+    void stop();
+    bool waitForDone(int ms) { return pool_.waitForDone(ms); }
+
+private:
+    AnalysisWarmer();
+    QSet<QString> queued_;
+    std::atomic<bool> stop_{false};
+    QThreadPool pool_;
+};
 
 namespace AutoPlanner {
 double percentile(std::vector<double> v, double p);

@@ -7,6 +7,8 @@
 // Rendering is stateful per voice, so consecutive calls (playback, export) read on without seeking.
 #pragma once
 #include "AudioPlan.h"
+#include <QString>
+#include <functional>
 #include <memory>
 
 namespace er {
@@ -20,6 +22,10 @@ public:
     int rate() const;
     /// Lane volumes (0 silences a lane without rebuilding: mute and solo).
     void setLaneGains(const std::map<Uuid, double>& gains);
+    /// For an export, which can't have a hole in it: sound that can't be read is tried again at once, a few times, and
+    /// `failed` is then the path of the one that couldn't be (playing goes on without it, and tries again later).
+    void setExact(std::function<bool()> cancelled);
+    QString failed() const;
     /// `frames` stereo frames of the mix from timeline time `t0`, appended to `out`.
     void render(double t0, int frames, std::vector<float>& out);
     /// One lane's sound alone (for the meters and tests).

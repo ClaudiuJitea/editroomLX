@@ -1,5 +1,5 @@
 {
- "mac": "bc3d5ae",
+ "mac": "",
  "strings": {
   "+\\(queue.waiting)": {
    "mac": [
@@ -759,6 +759,11 @@
     "UI/InspectorView.swift"
    ]
   },
+  "Join Clips": {
+   "mac": [
+    "App/EditroomApp.swift"
+   ]
+  },
   "Keep Current": {
    "mac": [
     "Model/EditorModel.swift"
@@ -828,6 +833,11 @@
   "Look": {
    "mac": [
     "UI/InspectorView.swift"
+   ]
+  },
+  "Loop Playback": {
+   "mac": [
+    "App/EditroomApp.swift"
    ]
   },
   "MARKER": {
@@ -1011,6 +1021,11 @@
     "UI/InspectorView.swift"
    ]
   },
+  "Paste \\(name)": {
+   "mac": [
+    "UI/InspectorView.swift"
+   ]
+  },
   "Paste \\(title)": {
    "mac": [
     "UI/InspectorView.swift"
@@ -1031,9 +1046,24 @@
     "UI/InspectorView.swift"
    ]
   },
+  "Playback Speed": {
+   "mac": [
+    "App/EditroomApp.swift"
+   ]
+  },
+  "Playback Speed: click for normal speed": {
+   "mac": [
+    "UI/PreviewView.swift"
+   ]
+  },
   "Press keys…": {
    "mac": [
     "UI/SettingsView.swift"
+   ]
+  },
+  "Recording": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Redo": {
@@ -1069,6 +1099,11 @@
   "Remove Shortcut": {
    "mac": [
     "UI/SettingsView.swift"
+   ]
+  },
+  "Remove \\(title)": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Replace": {
@@ -1107,6 +1142,11 @@
    ]
   },
   "Reverse": {
+   "mac": [
+    "App/EditroomApp.swift"
+   ]
+  },
+  "Reverse as Group": {
    "mac": [
     "App/EditroomApp.swift"
    ]
@@ -1408,11 +1448,6 @@
     "UI/InspectorView.swift"
    ]
   },
-  "Title position": {
-   "mac": [
-    "UI/InspectorView.swift"
-   ]
-  },
   "Track level — drag, or click to type": {
    "mac": [
     "UI/TimelinePanel.swift"
@@ -1479,6 +1514,11 @@
     "UI/TimelinePanel.swift"
    ]
   },
+  "Video Scopes": {
+   "mac": [
+    "App/EditroomApp.swift"
+   ]
+  },
   "View": {
    "mac": [
     "UI/SettingsView.swift"
@@ -1522,6 +1562,11 @@
   "Which AI and model makes the edit": {
    "mac": [
     "UI/MagicPopover.swift"
+   ]
+  },
+  "Which of the file's recordings this clip plays": {
+   "mac": [
+    "UI/InspectorView.swift"
    ]
   },
   "Which way the shadow falls: 0° up, 90° right, 180° down": {
@@ -1724,6 +1769,11 @@
     "Engine/SourceColor.swift"
    ]
   },
+  "editroom.hover-cache": {
+   "mac": [
+    "Engine/ScrubStrips.swift"
+   ]
+  },
   "editroom.reverse": {
    "mac": [
     "Engine/Reverser.swift"
@@ -1732,6 +1782,11 @@
   "editroom.scrub": {
    "mac": [
     "Engine/PlaybackEngine.swift"
+   ]
+  },
+  "editroom.source-preview": {
+   "mac": [
+    "Model/SourcePreview.swift"
    ]
   },
   "· ": {

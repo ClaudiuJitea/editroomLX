@@ -7,6 +7,7 @@
 #include <QString>
 #include <functional>
 #include <map>
+#include <memory>
 
 namespace er {
 
@@ -63,6 +64,9 @@ struct AudioPlan {
 
 /// What the audio side needs from the media store.
 struct AudioSources {
+    /// Which sound a clip plays (MediaStore.soundID); unset: the clip's own soundID. The ids below are these.
+    std::function<Uuid(const Clip&)> soundID;
+    Uuid heard(const Clip& c) const { return soundID ? soundID(c) : c.soundID().value_or(Uuid()); }
     /// The file a clip's sound is read from, and its sound's time range ([start, end) in file seconds).
     std::function<std::optional<std::pair<QString, std::pair<double, double>>>(const Uuid& asset)> sound;
     /// The reversed copy of a file's sound and its length, once made (nullopt: not yet).
@@ -70,8 +74,9 @@ struct AudioSources {
     /// A file's Voice Isolation stems (the voice, everything else; in the file's time) and their length, once made
     /// (nullopt: not yet; asking starts them being made).
     std::function<std::optional<std::pair<std::pair<QString, QString>, double>>(const Uuid& asset)> isolated;
-    /// Waveform peaks (per second, values) for ducking; nullopt when there's no waveform yet.
-    std::function<const std::vector<float>*(const Uuid& asset, double* peaksPerSecond)> peaks;
+    /// A clip's waveform peaks (per second, values) for ducking, the way it plays them (mirrored for a reversed clip);
+    /// none when there's no waveform yet.
+    std::function<std::shared_ptr<const std::vector<float>>(const Clip& clip, double* peaksPerSecond)> peaks;
 };
 
 namespace AudioLevels {

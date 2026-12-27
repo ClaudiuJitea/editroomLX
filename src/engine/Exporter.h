@@ -31,10 +31,14 @@ struct ExportResult {
     std::optional<double> reachedPeak;
 };
 
-/// Runs one export (blocking). `progress` gets 0…1; `cancel` is checked every frame.
+/// Runs one export (blocking). `progress` gets 0…1; `cancel` is checked every frame. `aliveAt` is set (steadyMs) with
+/// every frame and stretch of sound done, and is 0 while nothing should be expected (getting ready, finishing the file).
 ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& sound, GpuRenderer* gpu,
                        const ExportSettings& settings, const QString& path,
-                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel);
+                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel,
+                       std::atomic<qint64>* aliveAt = nullptr);
+/// Milliseconds that only go up, whatever the clock is set to.
+qint64 steadyMs();
 
 class ExportQueue : public QObject {
     Q_OBJECT
@@ -70,6 +74,8 @@ public:
     std::optional<double> timeLeft() const;
     /// Set while the list is open, so finished items don't vanish from under the mouse.
     void setHoldOpen(bool hold);
+    /// How long without a sign of life is a stall, and then how long the export has to stop by itself (seconds; tests).
+    void setPatience(double stall, double stop, int checkEveryMs);
 
 signals:
     void changed();
@@ -80,19 +86,30 @@ private:
     void scheduleClear();
     MediaStore& media_;
     SoundStore& sound_;
-    std::unique_ptr<GpuRenderer> gpu_;
+    /// What a running export and the queue tell each other. The export's own: one left behind keeps it.
+    struct Run {
+        std::atomic<bool> cancel{false};
+        std::atomic<qint64> aliveAt{0};
+        bool stalled = false;
+        qint64 stalledAt = 0;
+        QString stalledMessage() const;
+    };
+    void watch();
+    void over(Uuid id, std::shared_ptr<Run> run, ExportResult res);
+    std::shared_ptr<GpuRenderer> gpu_;
     bool gpuTried_ = false;
     std::vector<Item> items_;
     double progress_ = 0;
     QDateTime startedAt_;
     std::thread worker_;
-    std::atomic<bool> cancel_{false};
+    std::shared_ptr<Run> run_;
+    /// Exports that were stuck and had to be left: they end when (if) what they're waiting for answers.
+    std::vector<std::thread> left_;
+    double stallAfter_ = 90, stopWithin_ = 5;
     QTimer clearTimer_;
     bool holdOpen_ = false;
     /// Notices an export that has stopped moving (an encoder that stopped answering), so it never hangs forever.
     QTimer watchdog_;
-    QDateTime lastActivity_;
-    std::atomic<bool> stalled_{false};
 };
 
 } // namespace er

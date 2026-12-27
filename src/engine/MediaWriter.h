@@ -51,8 +51,4 @@ private:
     std::unique_ptr<Impl> d;
 };
 
-/// The composition's frame duration as a rational (CompositionBuilder.frameDuration): whole rates exactly,
-/// NTSC-style rates (23.976, 29.97, 59.94) as 1001/…
-std::pair<int, int> frameDuration(double fps);
-
 } // namespace er

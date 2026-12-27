@@ -17,7 +17,7 @@ void MeterState::update(const Project& project, const WaveformFor& waveforms, do
         if (playing && project.isAudible(track)) {
             for (const auto& c : project.clips) {
                 if (c.trackID != track.id || c.kind != ClipKind::audio || !(t >= c.start && t < c.end()) || !c.assetID) continue;
-                const Waveform* wf = waveforms ? waveforms(*c.assetID) : nullptr;
+                const auto wf = waveforms ? waveforms(c) : nullptr;
                 if (!wf || wf->peaks.empty()) continue;
                 // The loudest peak over the last ~30ms of source.
                 const double src = c.sourceTime(t);

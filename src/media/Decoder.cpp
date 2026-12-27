@@ -1,5 +1,7 @@
 #include "Decoder.h"
+#include <QFileInfo>
 #include <QLoggingCategory>
+#include <QRegularExpression>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -88,7 +90,64 @@ int Probe::orientationForRotation(double r) {
     return 1;
 }
 
-std::optional<ProbeResult> Probe::file(const QString& path) {
+QString SoundPath::of(const QString& file, int recording) {
+    return recording > 0 ? file + QStringLiteral("#recording=%1").arg(recording) : file;
+}
+
+std::pair<QString, int> SoundPath::split(const QString& path) {
+    static const QRegularExpression tail(QStringLiteral("#recording=(\\d+)$"));
+    const auto m = tail.match(path);
+    // (A file can really be called that.)
+    if (!m.hasMatch() || QFileInfo::exists(path)) return {path, 0};
+    return {path.left(m.capturedStart()), m.captured(1).toInt()};
+}
+
+ProbeResult ProbeResult::playing(int n) const {
+    ProbeResult r = *this;
+    if (recordings.empty()) return r;
+    const Recording& s = recordings[n >= 0 && size_t(n) < recordings.size() ? size_t(n) : 0];
+    r.audioEnd = s.end;
+    r.audioRate = s.rate;
+    r.audioChannels = s.channels;
+    r.audioCodec = s.codec;
+    return r;
+}
+
+QString ProbeResult::recordingName(int n) const {
+    QStringList names;
+    for (const auto& r : recordings) if (!r.name.isEmpty() && !names.contains(r.name)) names << r.name;
+    return size_t(names.size()) == recordings.size() && n >= 0 && n < names.size() ? names[n] : QStringLiteral("Recording %1").arg(n + 1);
+}
+
+/// The file's sound streams that can be played, in the file's order.
+static std::vector<Recording> recordingsOf(AVFormatContext* fmt) {
+    std::vector<Recording> out;
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        AVStream* s = fmt->streams[i];
+        const AVCodecParameters* par = s->codecpar;
+        if (par->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        const AVCodec* codec = avcodec_find_decoder(par->codec_id);
+        // An iPhone's spatial sound (no decoder here) is the same recording again, not another one.
+        if (!codec) continue;
+        double start = seconds(s->start_time, s->time_base);
+        double dur = seconds(s->duration, s->time_base);
+        if (std::isnan(start)) start = 0;
+        if (std::isnan(dur) || dur <= 0) dur = fmt->duration > 0 ? double(fmt->duration) / AV_TIME_BASE : 0;
+        if (!(dur > 0)) continue;
+        Recording r;
+        r.stream = int(i);
+        r.end = start + dur;
+        r.rate = par->sample_rate;
+        r.channels = par->ch_layout.nb_channels;
+        r.codec = QString::fromLatin1(codec->name);
+        if (const AVDictionaryEntry* t = av_dict_get(s->metadata, "title", nullptr, 0)) r.name = QString::fromUtf8(t->value).trimmed();
+        out.push_back(r);
+    }
+    return out;
+}
+
+std::optional<ProbeResult> Probe::file(const QString& soundPath) {
+    const auto [path, n] = SoundPath::split(soundPath);
     auto fmt = openInput(path);
     if (!fmt) return std::nullopt;
     ProbeResult r;
@@ -120,21 +179,11 @@ std::optional<ProbeResult> Probe::file(const QString& path) {
             // Transparent footage (ProRes 4444, PNG/QuickTime Animation with alpha…) keeps its alpha.
             if (const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(AVPixelFormat(par->format)))
                 r.hasAlpha = (d->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
-        } else if (par->codec_type == AVMEDIA_TYPE_AUDIO && !r.hasAudio) {
-            const AVCodec* codec = avcodec_find_decoder(par->codec_id);
-            if (!codec) continue;
-            double start = seconds(s->start_time, s->time_base);
-            double dur = seconds(s->duration, s->time_base);
-            if (std::isnan(start)) start = 0;
-            if (std::isnan(dur) || dur <= 0) dur = fmt->duration > 0 ? double(fmt->duration) / AV_TIME_BASE : 0;
-            if (!(dur > 0)) continue;
-            r.hasAudio = true;
-            r.audioEnd = start + dur;
-            r.audioRate = par->sample_rate;
-            r.audioChannels = par->ch_layout.nb_channels;
-            r.audioCodec = QString::fromLatin1(codec->name);
         }
     }
+    r.recordings = recordingsOf(fmt.get());
+    r.hasAudio = !r.recordings.empty();
+    r = r.playing(n);
     if (!r.hasVideo && !r.hasAudio) return std::nullopt;
     // A file whose video can't be decoded isn't imported as audio (MediaStore.probe).
     if (!r.hasVideo && videoStreamPresent) return std::nullopt;
@@ -144,6 +193,12 @@ std::optional<ProbeResult> Probe::file(const QString& path) {
 }
 
 // MARK: Video
+
+/// Whether reading ended because the file couldn't be read, rather than at its end or on damage in it. (Some formats
+/// call a read that failed the end of the file: the file itself knows.)
+static bool cantRead(const AVFormatContext* fmt, int r) {
+    return (r != AVERROR_EOF && r != AVERROR_INVALIDDATA) || (fmt->pb && fmt->pb->error < 0 && fmt->pb->error != AVERROR_EOF);
+}
 
 struct VideoDecoder::Impl {
     FormatPtr fmt;
@@ -156,7 +211,7 @@ struct VideoDecoder::Impl {
     QString path = QStringLiteral("software");
     PacketPtr pkt{av_packet_alloc()};
     FramePtr frame{av_frame_alloc()}, sw{av_frame_alloc()};
-    bool eof = false;
+    bool eof = false, unreadable = false;
     double pos = 0;
     std::optional<VideoFrame> held; // the frame read past the one asked for, by frameAt
     SwsContext* sws = nullptr;
@@ -279,10 +334,13 @@ struct VideoDecoder::Impl {
             if (sws) {
                 const int cs = matrix == ER_MATRIX_601 ? SWS_CS_ITU601 : matrix == ER_MATRIX_2020 ? SWS_CS_BT2020 : SWS_CS_ITU709;
                 sws_setColorspaceDetails(sws, sws_getCoefficients(cs), fullRange ? 1 : 0, sws_getCoefficients(cs), 1, 0, 1 << 16, 1 << 16);
-                std::vector<uint8_t> px(size_t(f->width) * f->height * 4);
+                // (Room after the picture: swscale writes whole vectors, up to 32 bytes past the last row's end.)
+                const size_t size = size_t(f->width) * f->height * 4;
+                std::vector<uint8_t> px(size + 128);
                 uint8_t* dst[4] = {px.data(), nullptr, nullptr, nullptr};
                 int dstStride[4] = {f->width * 4, 0, 0, 0};
                 sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dstStride);
+                px.resize(size);
                 for (size_t i = 0; i < px.size(); i += 4) {
                     const unsigned a = px[i + 3];
                     if (a == 255) continue;
@@ -353,6 +411,7 @@ struct VideoDecoder::Impl {
                 r = av_read_frame(fmt.get(), pkt.get());
                 if (r < 0) {
                     eof = true;
+                    unreadable = cantRead(fmt.get(), r);
                     avcodec_send_packet(ctx.get(), nullptr);
                     break;
                 }
@@ -445,11 +504,14 @@ bool VideoDecoder::seek(double t) {
     const int64_t ts = int64_t(std::floor(t / av_q2d(I.tb)));
     if (av_seek_frame(I.fmt.get(), I.stream, ts, AVSEEK_FLAG_BACKWARD) < 0) return false;
     avcodec_flush_buffers(I.ctx.get());
-    I.eof = false;
+    I.eof = I.unreadable = false;
+    if (I.fmt->pb) I.fmt->pb->error = 0;
     I.held.reset();
     I.pos = t;
     return true;
 }
+
+bool VideoDecoder::readError() const { return d->unreadable; }
 
 std::optional<VideoFrame> VideoDecoder::next() {
     if (d->held) { auto h = d->held; d->held.reset(); return h; }
@@ -458,8 +520,9 @@ std::optional<VideoFrame> VideoDecoder::next() {
 
 std::optional<VideoFrame> VideoDecoder::frameAt(double t) {
     std::optional<VideoFrame> last;
+    const double by = t + slack(d->fps);
     while (auto f = next()) {
-        if (f->time > t + 1e-6) {
+        if (f->time > by) {
             if (!last) return f; // the first frame starts after t: it's the one showing
             d->held = f;
             return last;
@@ -486,7 +549,7 @@ struct AudioDecoder::Impl {
     AVRational tb{1, 1};
     PacketPtr pkt{av_packet_alloc()};
     FramePtr frame{av_frame_alloc()};
-    bool eof = false;
+    bool eof = false, broken = false, unreadable = false;
     std::vector<float> pending;
     double duration = 0;
     double start = 0;
@@ -528,7 +591,7 @@ struct AudioDecoder::Impl {
             if (eof) { avcodec_send_packet(ctx.get(), nullptr); continue; }
             while (true) {
                 r = av_read_frame(fmt.get(), pkt.get());
-                if (r < 0) { eof = true; avcodec_send_packet(ctx.get(), nullptr); break; }
+                if (r < 0) { eof = true; unreadable = cantRead(fmt.get(), r); broken = unreadable || r != AVERROR_EOF; avcodec_send_packet(ctx.get(), nullptr); break; }
                 if (pkt->stream_index != stream) { av_packet_unref(pkt.get()); continue; }
                 avcodec_send_packet(ctx.get(), pkt.get());
                 av_packet_unref(pkt.get());
@@ -541,14 +604,18 @@ struct AudioDecoder::Impl {
 AudioDecoder::AudioDecoder() : d(std::make_unique<Impl>()) {}
 AudioDecoder::~AudioDecoder() = default;
 
-std::unique_ptr<AudioDecoder> AudioDecoder::open(const QString& path, int rate, QString* why) {
+std::unique_ptr<AudioDecoder> AudioDecoder::open(const QString& soundPath, int rate, QString* why) {
+    const auto [path, n] = SoundPath::split(soundPath);
     std::unique_ptr<AudioDecoder> a(new AudioDecoder());
     Impl& I = *a->d;
     I.rate = rate;
     I.fmt = openInput(path);
     if (!I.fmt) { if (why) *why = QStringLiteral("can't open"); return nullptr; }
-    const AVCodec* codec = nullptr;
-    I.stream = av_find_best_stream(I.fmt.get(), AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+    // The recording asked for, as Probe lists them: the first unless said otherwise (not FFmpeg's "best" one, which
+    // can be another).
+    const auto recordings = recordingsOf(I.fmt.get());
+    if (!recordings.empty()) I.stream = recordings[size_t(n) < recordings.size() ? size_t(n) : 0].stream;
+    const AVCodec* codec = I.stream >= 0 ? avcodec_find_decoder(I.fmt->streams[I.stream]->codecpar->codec_id) : nullptr;
     if (I.stream < 0 || !codec) { if (why) *why = QStringLiteral("no audio"); return nullptr; }
     for (unsigned i = 0; i < I.fmt->nb_streams; ++i) if (int(i) != I.stream) I.fmt->streams[i]->discard = AVDISCARD_ALL;
     AVStream* s = I.fmt->streams[I.stream];
@@ -576,7 +643,8 @@ bool AudioDecoder::seek(double t) {
     if (av_seek_frame(I.fmt.get(), I.stream, ts, AVSEEK_FLAG_BACKWARD) < 0) return false;
     avcodec_flush_buffers(I.ctx.get());
     swr_init(I.swr);
-    I.eof = false;
+    I.eof = I.broken = I.unreadable = false;
+    if (I.fmt->pb) I.fmt->pb->error = 0;
     I.pending.clear();
     I.seekTarget = std::max(0.0, t);
     return true;
@@ -601,6 +669,8 @@ std::vector<float> AudioDecoder::readRange(double t0, double t1) {
     return out;
 }
 
+bool AudioDecoder::failed() const { return d->broken; }
+bool AudioDecoder::readError() const { return d->unreadable; }
 int AudioDecoder::rate() const { return d->rate; }
 double AudioDecoder::duration() const { return d->duration; }
 double AudioDecoder::startTime() const { return d->start; }

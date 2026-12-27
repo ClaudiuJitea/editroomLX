@@ -3,6 +3,7 @@
 // picture against the pre-encode frame (PSNR ≥ 40 dB).
 #include "../RenderHelpers.h"
 #include "audio/Loudness.h"
+#include "engine/ExportFrames.h"
 #include "engine/Exporter.h"
 #include "engine/MediaWriter.h"
 #include "media/Decoder.h"
@@ -13,6 +14,8 @@
 #include <QTemporaryDir>
 #include "engine/FCPXMLExporter.h"
 #include <QXmlStreamReader>
+#include <QElapsedTimer>
+#include <QSignalSpy>
 #include <QTest>
 
 extern "C" {
@@ -88,8 +91,8 @@ private slots:
         s.codec = ExportSettings::Codec::hevc;
         s.quality = ExportSettings::Quality::web;
         QCOMPARE(s.videoBitrate(3840, 2160, 120), (long long)(3840.0 * 2160 * 60 * 0.085 * 0.62));
-        QCOMPARE(frameDuration(29.97), std::make_pair(1001, 30000));
-        QCOMPARE(frameDuration(25), std::make_pair(1, 25));
+        QCOMPARE(CompositionBuilder::frameDuration(29.97), std::make_pair(1001, 30000));
+        QCOMPARE(CompositionBuilder::frameDuration(25), std::make_pair(1, 25));
         QCOMPARE(ExportSettings::label(ExportSettings::Shape::vertical), QStringLiteral("Vertical 9:16"));
     }
 
@@ -224,6 +227,64 @@ private slots:
         QVERIFY2(px[at] >= 253 && px[at + 1] >= 253 && px[at + 2] >= 253, qPrintable(QStringLiteral("%1 %2 %3").arg(px[at]).arg(px[at + 1]).arg(px[at + 2])));
     }
 
+    /// Three stretches of a counting clip butted together, exported: every frame is the one that belongs there, on both
+    /// sides of each cut and to the end, at whole and NTSC rates (the Mac's FRACTIONAL CUTS self-test).
+    void everyFrameAtCuts_data() {
+        QTest::addColumn<QString>("source");
+        QTest::addColumn<double>("fps");
+        QTest::newRow("30") << QStringLiteral("count30.mp4") << 30.0;
+        QTest::newRow("29.97") << QStringLiteral("count2997.mp4") << 29.97;
+        QTest::newRow("29.97 mkv") << QStringLiteral("count2997.mkv") << 29.97;
+    }
+    void everyFrameAtCuts() {
+        QFETCH(QString, source);
+        QFETCH(double, fps);
+        if (!QFile::exists(clip(qPrintable(source)))) QSKIP("Run scripts/make-test-clips.py --set tests/media first");
+        const MediaAsset a = *media.importFile(clip(qPrintable(source)));
+        Project p;
+        p.width = 320; p.height = 180; p.fps = fps;
+        p.assets = {a};
+        const int first[] = {0, 30, 10};
+        for (int i = 0; i < 3; ++i) {
+            Clip c(p.videoTracks[0].id, ClipKind::video, i * 20 / fps, 20 / fps, first[i] / a.fps);
+            c.assetID = a.id;
+            p.clips.push_back(c);
+        }
+        ExportSettings s;
+        std::atomic<bool> cancel{false};
+        const QString out = dir.filePath(QStringLiteral("cuts.mp4"));
+        const auto r = runExport(p, media, *sound, gpu.get(), s, out, {}, cancel);
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.frames, 60);
+        // The middle of each picture, against the source's own frames.
+        auto greys = [](const QString& path) {
+            std::vector<int> v;
+            auto dec = VideoDecoder::open(path, VideoDecoder::Accel::software);
+            while (auto f = dec->next()) v.push_back((*f->bytes())[size_t(f->offset[0]) + size_t(f->stride[0]) * 90 + 160]);
+            return v;
+        };
+        const auto got = greys(out), want = greys(a.path);
+        QCOMPARE(got.size(), size_t(60));
+        QCOMPARE(want.size(), size_t(50));
+        for (int k = 0; k < 60; ++k)
+            QVERIFY2(std::abs(got[size_t(k)] - want[size_t(first[k / 20] + k % 20)]) <= 1,
+                     qPrintable(QStringLiteral("frame %1: %2, not %3").arg(k).arg(got[size_t(k)]).arg(want[size_t(first[k / 20] + k % 20)])));
+    }
+
+    void frameCounts() {
+        // A cut saved at n / 29.97 is n frames of 1001 / 30000, even hours in; no black frame is added at the end.
+        for (double fps : {23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 119.88})
+            for (long long n : {1LL, 90LL, 1799LL, 100000LL}) {
+                Project p;
+                p.fps = fps;
+                p.clips = {Clip(p.videoTracks[0].id, ClipKind::solid, 0, double(n) / fps)};
+                BuildOptions o;
+                o.renderW = o.renderH = 16;
+                const auto plan = CompositionBuilder::build(p, media, o);
+                QCOMPARE(CompositionBuilder::frameCount(plan->duration, fps), n);
+            }
+    }
+
     void range() {
         Project p = edit();
         p.inPoint = 1;
@@ -293,6 +354,113 @@ private slots:
         QVERIFY(runExport(p, media, *sound, gpu.get(), s, out, {}, cancel).ok);
         QFile f(out);
         QVERIFY(f.open(QIODevice::ReadOnly) && f.readAll().contains("<sequence format=\"r1\""));
+    }
+
+    /// The Mac's EXPORT RESUME: a reader that gets stuck or fails partway is replaced, and the export carries on: the same
+    /// frames at the same times, looking the same, with the same sound. One that never gives a frame again fails, and
+    /// leaves no file.
+    void resumes() {
+        Project p = edit();
+        p.clips[0].duration = p.clips[1].duration = 4;
+        p.clips[0].assetID = main.id;
+        auto run = [&](const QString& name, std::map<long long, ExportFrames::Trouble> trouble) {
+            ExportFrames::simulated = std::move(trouble);
+            std::atomic<bool> cancel{false};
+            const auto r = runExport(p, media, *sound, gpu.get(), ExportSettings(), dir.filePath(name), {}, cancel);
+            ExportFrames::simulated.clear();
+            return r;
+        };
+        auto looks = [&](const QString& name) {
+            std::vector<std::pair<double, std::vector<int>>> out;
+            auto dec = VideoDecoder::open(dir.filePath(name), VideoDecoder::Accel::software);
+            while (auto f = dec ? dec->next() : std::nullopt) {
+                const auto* px = f->bytes();
+                if (!px) return out;
+                std::vector<int> grid;
+                for (int k = 0; k < 144; ++k) grid.push_back((*px)[size_t(f->offset[0] + (k / 16 * 2 + 1) * f->height / 18 * f->stride[0] + (k % 16 * 2 + 1) * f->width / 32)]);
+                out.push_back({f->time, grid});
+            }
+            return out;
+        };
+        using T = ExportFrames::Trouble;
+        QVERIFY(run(QStringLiteral("resume_plain.mp4"), {}).ok);
+        const auto hurt = run(QStringLiteral("resume_hurt.mp4"), {{0, T::stuck}, {37, T::stuck}, {61, T::failed}, {90, T::stuck}});
+        QVERIFY2(hurt.ok, qPrintable(hurt.error));
+        const auto a = looks(QStringLiteral("resume_plain.mp4")), b = looks(QStringLiteral("resume_hurt.mp4"));
+        QCOMPARE(a.size(), size_t(120));
+        QCOMPARE(b.size(), a.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            QVERIFY(std::abs(a[i].first - b[i].first) < 1e-4);
+            double apart = 0;
+            for (size_t k = 0; k < 144; ++k) apart += std::abs(a[i].second[k] - b[i].second[k]) / 144.0;
+            QVERIFY2(apart < 4, qPrintable(QStringLiteral("frame %1: %2").arg(i).arg(apart)));
+        }
+        QCOMPARE(tag(dir.filePath("resume_hurt.mp4"), "duration"), tag(dir.filePath("resume_plain.mp4"), "duration"));
+        const auto dead = run(QStringLiteral("resume_dead.mp4"), {{20, T::dead}});
+        QVERIFY(!dead.ok && !dead.cancelled);
+        QVERIFY2(dead.error.startsWith(QLatin1String("Export stalled")), qPrintable(dead.error));
+        QVERIFY(!QFile::exists(dir.filePath("resume_dead.mp4")));
+    }
+
+    /// A picture or a sound that can't be read any more fails the export, by name: no black, no silence, no file.
+    void unreadable() {
+        for (const bool picture : {true, false}) {
+            const QString from = clip(picture ? "sdr_h264.mp4" : "b_tone.wav"), copy = dir.filePath(picture ? "gone.mp4" : "gone.wav");
+            QVERIFY(QFile::copy(from, copy));
+            MediaStore store;
+            const auto asset = *store.importFile(copy);
+            SoundStore sounds(store);
+            Project p;
+            p.width = 320; p.height = 180; p.fps = 30;
+            p.assets = {asset};
+            Clip k(picture ? p.videoTracks[0].id : p.audioTracks[0].id, picture ? ClipKind::video : ClipKind::audio, 0, 1);
+            k.assetID = asset.id;
+            p.clips = {k};
+            QVERIFY(QFile::remove(copy));
+            ExportSettings s;
+            if (!picture) s.format = ExportSettings::Format::wav;
+            std::atomic<bool> cancel{false};
+            const QString out = dir.filePath(picture ? "gone_out.mp4" : "gone_out.wav");
+            const auto r = runExport(p, store, sounds, gpu.get(), s, out, {}, cancel);
+            QVERIFY(!r.ok);
+            QCOMPARE(r.error, QStringLiteral("Export failed: “%1” can't be read.").arg(QFileInfo(copy).fileName()));
+            QVERIFY(!QFile::exists(out));
+        }
+    }
+
+    /// A slow export isn't a stalled one; one stuck for good is said to have stalled, and the next goes ahead.
+    void stalls() {
+        ExportQueue queue(media, *sound);
+        QSignalSpy finished(&queue, &ExportQueue::finished);
+        Project p = edit();
+        p.clips[0].duration = p.clips[1].duration = 1;
+        ExportSettings s;
+        // Less patience than the whole export takes, but more than any frame.
+        queue.setPatience(0.6, 0.3, 20);
+        QElapsedTimer took;
+        took.start();
+        s.height = 2160;
+        queue.add(p, s, dir.filePath(QStringLiteral("slow.mp4")));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 60000);
+        QVERIFY2(finished[0][1].toBool(), qPrintable(finished[0][2].toString()));
+        qInfo() << "slow export took" << took.elapsed() << "ms";
+        ExportFrames::released = false;
+        ExportFrames::simulated = {{5, ExportFrames::Trouble::hung}};
+        const QString stuck = dir.filePath(QStringLiteral("stuck.mp4"));
+        queue.add(p, ExportSettings(), stuck);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 10000);
+        ExportFrames::simulated.clear();
+        QVERIFY(!finished[1][1].toBool() && finished[1][2].toString().startsWith(QLatin1String("Export stalled")));
+        QCOMPARE(queue.items().back().status, ExportQueue::Status::failed);
+        // A newer one of the same name isn't touched when the old one comes back.
+        queue.add(p, ExportSettings(), stuck);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 3, 30000);
+        QVERIFY(finished[2][1].toBool());
+        ExportFrames::released = true;
+        QTest::qWait(300);
+        QVERIFY(QFile::exists(stuck));
+        QCOMPARE(finished.count(), 3);
+        QCOMPARE(queue.items().back().status, ExportQueue::Status::done);
     }
 
     void cancelled() {

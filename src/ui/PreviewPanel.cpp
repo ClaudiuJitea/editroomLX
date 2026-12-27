@@ -5,6 +5,8 @@
 #include "LevelMeter.h"
 #include "Symbols.h"
 #include "Theme.h"
+#include "TransportFit.h"
+#include "VideoScopesPanel.h"
 #include "Widgets.h"
 #include "model/Timecode.h"
 #include <QAbstractButton>
@@ -163,7 +165,12 @@ void Viewer::updatePresenting() {
 
 Viewer::Viewer(Controller& c, QWidget* parent) : QWidget(parent), c_(c) {
     setMouseTracking(true);
-    connect(&c_, &Controller::frame, this, [this](const QImage& img, double) { setFrame(img); });
+    connect(&c_, &Controller::frame, this, [this](const QImage& img, double) {
+        setFrame(img);
+        // A trim's picture gives way to the edit's own.
+        if (c_.sourcePreview().waitingForTimelineFrame()) c_.sourcePreview().clear();
+    });
+    connect(&c_.model(), &EditorModel::playingChanged, this, [this] { if (c_.sourcePreview().waitingForTimelineFrame() && !c_.model().isPlaying()) c_.sourcePreview().clear(); });
     connect(&c_.sourcePreview(), &SourcePreview::changed, this, [this] { updatePresenting(); update(); });
     connect(&c_.model(), &EditorModel::changed, this, [this] { updatePresenting(); update(); });
     connect(&c_.model(), &EditorModel::viewerOnlyChanged, this, [this] { updatePresenting(); update(); });
@@ -682,33 +689,57 @@ private:
     PreviewPanel* panel_;
 };
 
+/// The speed the edit plays at, only at another than normal, so it isn't forgotten. Clicked, it's normal again.
+class SpeedChip : public Painted {
+public:
+    SpeedChip(EditorModel& m, QWidget* parent)
+        : Painted(QSize(int(TransportFit::speedWidth), 24), [&m](QPainter& p, const QRectF& r, bool) {
+              p.setPen(Qt::NoPen);
+              p.setBrush(Theme::field());
+              p.drawRoundedRect(r, 6, 6);
+              p.setFont(Theme::font(11.5, 500));
+              p.setPen(Theme::text());
+              p.drawText(r, Qt::AlignCenter, EditorModel::speedLabel(m.playbackSpeed()));
+          }, parent) {
+        setToolTip(QStringLiteral("Playback Speed: click for normal speed"));
+        QObject::connect(this, &QAbstractButton::clicked, this, [&m] { m.setPlaybackSpeed(1); });
+    }
+};
+
+/// The time on the left, the tools on the right, and the playback buttons in the middle of the bar, moved over only as
+/// far as they must be to stay clear of the other two. What doesn't fit is left out (TransportFit).
 class TransportBar : public QWidget {
 public:
     TransportBar(Controller& c, PreviewPanel* panel, QWidget* parent) : QWidget(parent), c_(c) {
         setFixedHeight(76);
         EditorModel& m = c_.model();
-        // Left and right: the times; loop, meters, zoom, full screen.
-        auto* row = new QHBoxLayout(this);
-        row->setContentsMargins(16, 0, 16, 0);
-        row->setSpacing(10);
+        using P = TransportFit::Part;
+        auto add = [this](QWidget* w, std::optional<P> part) { w->setParent(this); parts_.emplace_back(w, part); return w; };
         time_ = new TimecodeField(c_, this);
-        row->addWidget(time_);
         // The length, on the time's baseline.
         length_ = new QLabel(this);
         length_->setFont(Theme::mono(11.5, 400));
         length_->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(Theme::textFaint().name()));
-        length_->setFixedHeight(26);
         length_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         {
             const QFontMetricsF big(time_->font()), small(length_->font());
             const double baseline = 13 + (big.ascent() - big.descent()) / 2;
             length_->setContentsMargins(0, int(std::round(baseline - small.ascent())), 0, 0);
         }
-        row->addWidget(length_);
-        row->addStretch(1);
-        row->addWidget(iconButton([] { return QStringLiteral("repeat"); }, 28, [&m] { return m.loop(); },
-                                  [] { return QStringLiteral("Loop Playback (L)"); }, [&m] { m.setLoop(!m.loop()); }));
-        // Output level, left and right.
+        add(length_, P::total);
+        // The transport.
+        middle_ = {
+            add(iconButton([] { return QStringLiteral("backward.end.fill"); }, 32, {}, [] { return QStringLiteral("Previous Edit (Up or Shift+Left)"); },
+                           [&m] { m.jumpToEdit(false); }), P::edits),
+            add(iconButton([] { return QStringLiteral("backward.frame.fill"); }, 32, {}, [] { return QStringLiteral("Back One Frame (Left)"); },
+                           [&m] { m.step(-1); }), P::frames),
+            add(new PlayButton(c_, this), std::nullopt),
+            add(iconButton([] { return QStringLiteral("forward.frame.fill"); }, 32, {}, [] { return QStringLiteral("Forward One Frame (Right)"); },
+                           [&m] { m.step(1); }), P::frames),
+            add(iconButton([] { return QStringLiteral("forward.end.fill"); }, 32, {}, [] { return QStringLiteral("Next Edit (Down or Shift+Right)"); },
+                           [&m] { m.jumpToEdit(true); }), P::edits),
+        };
+        // The tools, from the right: the full-screen viewer, the zoom, the output level, the scopes, loop, the speed.
         auto* meters = new QWidget(this);
         meters->setToolTip(QStringLiteral("Output level, left and right"));
         meters->setFixedSize(4 + 2 + 4 + 8, 24);
@@ -717,32 +748,23 @@ public:
         mh->setSpacing(2);
         mh->addWidget(new LevelMeter(c_, std::nullopt, LevelMeter::Side::left, meters));
         mh->addWidget(new LevelMeter(c_, std::nullopt, LevelMeter::Side::right, meters));
-        row->addWidget(meters);
         zoom_ = new ZoomMenu(panel, this);
-        row->addWidget(zoom_);
-        row->addWidget(iconButton([&m] { return m.viewerOnly() ? QStringLiteral("arrow.down.right.and.arrow.up.left") : QStringLiteral("arrow.up.left.and.arrow.down.right"); },
-                                  28, {}, [&m] { return m.viewerOnly() ? QStringLiteral("Exit Full Screen (F or Esc)") : QStringLiteral("Full Screen Viewer (F)"); },
-                                  [&m] { m.toggleViewerFullScreen(); }));
-        // In the middle of the bar: the transport.
-        centre_ = new QWidget(this);
-        auto* ch = new QHBoxLayout(centre_);
-        ch->setContentsMargins(0, 0, 0, 0);
-        ch->setSpacing(4);
-        ch->addWidget(iconButton([] { return QStringLiteral("backward.end.fill"); }, 32, {}, [] { return QStringLiteral("Previous Edit (Up or Shift+Left)"); },
-                                 [&m] { m.jumpToEdit(false); }));
-        ch->addWidget(iconButton([] { return QStringLiteral("backward.frame.fill"); }, 32, {}, [] { return QStringLiteral("Back One Frame (Left)"); },
-                                 [&m] { m.step(-1); }));
-        ch->addSpacing(10 - 4);
-        ch->addWidget(new PlayButton(c_, centre_));
-        ch->addSpacing(10 - 4);
-        ch->addWidget(iconButton([] { return QStringLiteral("forward.frame.fill"); }, 32, {}, [] { return QStringLiteral("Forward One Frame (Right)"); },
-                                 [&m] { m.step(1); }));
-        ch->addWidget(iconButton([] { return QStringLiteral("forward.end.fill"); }, 32, {}, [] { return QStringLiteral("Next Edit (Down or Shift+Right)"); },
-                                 [&m] { m.jumpToEdit(true); }));
-        centre_->adjustSize();
+        right_ = {
+            add(iconButton([&m] { return m.viewerOnly() ? QStringLiteral("arrow.down.right.and.arrow.up.left") : QStringLiteral("arrow.up.left.and.arrow.down.right"); },
+                           28, {}, [&m] { return m.viewerOnly() ? QStringLiteral("Exit Full Screen (F or Esc)") : QStringLiteral("Full Screen Viewer (F)"); },
+                           [&m] { m.toggleViewerFullScreen(); }), std::nullopt),
+            add(zoom_, P::zoom),
+            add(meters, P::meters),
+            add(iconButton([] { return QStringLiteral("scopes"); }, 28, [&m] { return m.showScopes(); }, [] { return QStringLiteral("Video Scopes"); },
+                           [&m] { m.setShowScopes(!m.showScopes()); }), P::scopes),
+            add(iconButton([] { return QStringLiteral("repeat"); }, 28, [&m] { return m.loop(); }, [] { return QStringLiteral("Loop Playback (L)"); },
+                           [&m] { m.setLoop(!m.loop()); }), P::loop),
+            add(new SpeedChip(m, this), P::speed),
+        };
         auto refresh = [this] {
             time_->refresh();
             length_->setText(QStringLiteral("/ ") + Timecode::string(c_.model().project().duration(), c_.model().project().fps));
+            arrange();
             update();
             for (auto* w : findChildren<QWidget*>()) w->update();
         };
@@ -752,14 +774,46 @@ public:
         connect(&m, &EditorModel::viewerOnlyChanged, this, refresh);
         refresh();
     }
+    void arrange() {
+        const EditorModel& m = c_.model();
+        const double width = this->width() - 32;
+        const double total = std::ceil(QFontMetricsF(length_->font()).horizontalAdvance(length_->text()));
+        const auto out = TransportFit::hidden(width, time_->width(), total, zoom_->width(), !m.viewerOnly(), m.playbackSpeed() != 1);
+        for (auto& [w, part] : parts_) w->setVisible(!part || !out.count(*part));
+        const int mid = height() / 2;
+        time_->move(16, mid - time_->height() / 2);
+        length_->setGeometry(16 + time_->width() + 10, mid - 13, int(total) + 2, 26);
+        const double left = time_->width() + (length_->isHidden() ? 0 : 10 + total);
+        // From the right, 10 between.
+        double x = 16 + width;
+        for (QWidget* w : right_) {
+            if (w->isHidden()) continue;
+            if (x < 16 + width) x -= 10;
+            x -= w->width();
+            w->move(int(std::round(x)), mid - w->height() / 2);
+        }
+        const double right = 16 + width - x;
+        // The playback buttons, 4 between; Play has 10 more on each side of its 46 (its ring is drawn outside that).
+        double w = -4;
+        for (QWidget* b : middle_) if (!b->isHidden()) w += 4 + (b->width() == 56 ? 66 : b->width());
+        double at = 16 + std::max(left + TransportFit::gap, std::min(width / 2 - w / 2, width - right - TransportFit::gap - w));
+        for (QWidget* b : middle_) {
+            if (b->isHidden()) continue;
+            const double room = b->width() == 56 ? 66 : b->width();
+            b->move(int(std::round(at + (room - b->width()) / 2)), mid - b->height() / 2);
+            at += room + 4;
+        }
+    }
 protected:
-    void resizeEvent(QResizeEvent*) override { centre_->move((width() - centre_->width()) / 2, (height() - centre_->height()) / 2); }
+    void resizeEvent(QResizeEvent*) override { arrange(); }
 private:
     Controller& c_;
     TimecodeField* time_;
     QLabel* length_;
     ZoomMenu* zoom_;
-    QWidget* centre_;
+    /// What can be left out, with which part of the bar it is.
+    std::vector<std::pair<QWidget*, std::optional<TransportFit::Part>>> parts_;
+    std::vector<QWidget*> middle_, right_;
 };
 
 // MARK: Panel
@@ -768,8 +822,9 @@ PreviewPanel::PreviewPanel(Controller& c, QWidget* parent) : QWidget(parent), c_
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
-    auto* pad = new QVBoxLayout;
+    auto* pad = new QHBoxLayout;
     pad->setContentsMargins(16, 16, 16, 0);
+    pad->setSpacing(16);
     area_ = new QScrollArea;
     area_->setFrameShape(QFrame::NoFrame);
     area_->setWidgetResizable(false);
@@ -778,12 +833,40 @@ PreviewPanel::PreviewPanel(Controller& c, QWidget* parent) : QWidget(parent), c_
     viewer_ = new Viewer(c_);
     area_->setWidget(viewer_);
     pad->addWidget(area_, 1);
+    // The video scopes, in a column beside the picture.
+    scopes_ = new VideoScopesPanel(c_.scopes());
+    scopes_->hide();
+    pad->addWidget(scopes_);
     v->addLayout(pad, 1);
     // The bar takes the whole width under the picture, so its controls sit in the middle of it.
     bar_ = new TransportBar(c_, this, this);
     v->addWidget(bar_);
     connect(&c_.model(), &EditorModel::changed, this, &PreviewPanel::place);
     connect(&c_.model(), &EditorModel::viewerOnlyChanged, this, [this] { update(); });
+    connect(&c_.model(), &EditorModel::changed, this, &PreviewPanel::updateScopes);
+    connect(&c_.model(), &EditorModel::viewerOnlyChanged, this, &PreviewPanel::updateScopes);
+    connect(&c_.sourcePreview(), &SourcePreview::changed, this, &PreviewPanel::updateScopes);
+    updateScopes();
+}
+
+PreviewPanel::~PreviewPanel() {
+    c_.engine().setScopes(false);
+    c_.scopes().setOn(false);
+}
+
+void PreviewPanel::updateScopes() {
+    const EditorModel& m = c_.model();
+    const bool on = m.showScopes() && !m.viewerOnly();
+    scopes_->setHdr(m.project().isHDR());
+    if (scopes_->isHidden() == on) {
+        scopes_->setVisible(on);
+        // The picture fits the space that's left, once the layout has given it out.
+        QTimer::singleShot(0, this, &PreviewPanel::place);
+    }
+    // Not while a source clip covers the timeline's picture.
+    const bool reads = on && !c_.sourcePreview().current();
+    c_.scopes().setOn(reads);
+    c_.engine().setScopes(reads);
 }
 
 void PreviewPanel::paintEvent(QPaintEvent*) {

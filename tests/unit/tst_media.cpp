@@ -86,6 +86,71 @@ private slots:
         }
     }
 
+    /// Every frame of a counting clip, asked for at its time, forwards and backwards. MKV keeps whole milliseconds
+    /// (0.067 for the third frame at 30 fps): it must still be that frame, not the one before.
+    void everyFrame_data() {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<double>("rate");
+        for (const char* n : {"count30.mp4", "count30.mkv"}) QTest::newRow(n) << QString::fromLatin1(n) << 30.0;
+        for (const char* n : {"count2997.mp4", "count2997.mkv"}) QTest::newRow(n) << QString::fromLatin1(n) << 30000.0 / 1001;
+    }
+    void everyFrame() {
+        QFETCH(QString, name);
+        QFETCH(double, rate);
+        const QString path = clip(qPrintable(name));
+        if (!QFile::exists(path)) QSKIP("Run scripts/make-test-clips.py --set tests/media first");
+        auto cache = ChunkCache::create(path);
+        for (int n = 0; n < 50; ++n) {
+            auto f = cache->frameAt(n / rate, 320);
+            QVERIFY(f);
+            QCOMPARE(int(std::lround(f->time * rate)), n);
+        }
+        for (int n = 49; n > 0; --n) {
+            auto f = cache->frameBefore(n / rate, 320);
+            QVERIFY(f);
+            QCOMPARE(int(std::lround(f->time * rate)), n - 1);
+        }
+        auto dec = VideoDecoder::open(path, VideoDecoder::Accel::software);
+        for (int n = 0; n < 50; n += 7) QCOMPARE(int(std::lround(dec->frameAt(n / rate)->time * rate)), n);
+    }
+
+    void recordings() {
+        const QString path = clip("recordings.mkv");
+        if (!QFile::exists(path)) QSKIP("Run scripts/make-test-clips.py --set tests/media first");
+        MediaStore media;
+        const MediaAsset file = *media.importFile(path);
+        const auto p = *media.probe(file.id);
+        QCOMPARE(p.recordings.size(), size_t(3));
+        QCOMPARE(p.recordingName(0), QStringLiteral("Camera"));
+        QCOMPARE(p.recordingName(1), QStringLiteral("Clip-on"));
+        QCOMPARE(p.audioChannels, 1);
+        // Each by its own tone: the first is the file's own, though the file marks the second as its default.
+        Clip c(newUuid(), ClipKind::audio, 0, 1);
+        c.assetID = file.id;
+        auto tone = [&] {
+            auto s = AudioDecoder::open(media.soundPath(c), 48000)->readRange(1.0, 2.0);
+            int up = 0;
+            for (size_t i = 2; i < s.size(); i += 2) up += s[i - 2] < 0 && s[i] >= 0;
+            return up;
+        };
+        const int want[] = {440, 880, 1320, 440};
+        int i = 0;
+        for (std::optional<int> n : {std::optional<int>(), std::optional<int>(1), std::optional<int>(2), std::optional<int>(9)}) {
+            c.recording = n;
+            QVERIFY2(std::abs(tone() - want[i]) <= 2, qPrintable(QStringLiteral("%1: %2").arg(i).arg(tone())));
+            ++i;
+        }
+        c.recording = 1;
+        QCOMPARE(media.soundPath(c), path + QStringLiteral("#recording=1"));
+        QCOMPARE(media.probe(media.soundID(c))->audioChannels, 2);
+        // Closing the file lets all of them go.
+        const Uuid other = media.soundID(c);
+        media.forget(file.id);
+        QVERIFY(media.soundPath(other).isEmpty());
+        QCOMPARE(SoundPath::split(QStringLiteral("/x/a.mov#recording=2")), std::make_pair(QStringLiteral("/x/a.mov"), 2));
+        QCOMPARE(SoundPath::split(QStringLiteral("/x/a.mov")), std::make_pair(QStringLiteral("/x/a.mov"), 0));
+    }
+
     void audio() {
         auto a = AudioDecoder::open(clip("b_tone.wav"), 48000);
         QVERIFY(a);

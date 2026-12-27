@@ -106,6 +106,8 @@ QString MagicButton::worker() const {
 QString MagicButton::status() const {
     if (agent_.running()) {
         const QString name = MagicAgent::name(agent_.kind());
+        // What it's doing right now, while the thinking show runs; the swarm says "Editing".
+        if (MagicThinking::current() && !MagicShow::running() && !agent_.activity().isEmpty()) return sentence(agent_.activity());
         QString s = agent_.status();
         if (s.startsWith(name + QStringLiteral(" is "))) s = s.mid(name.size() + 4);
         if (!s.isEmpty()) return sentence(s);

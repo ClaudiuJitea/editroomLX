@@ -1,7 +1,7 @@
 # IMPLEMENTATION — Editroom LX
 
 The plan for porting `../Editroom` (Mac, Swift, ~33.9k lines at the first port) to Linux (C++20 / Qt 6 / Vulkan), following
-[PROMPT.md](PROMPT.md). Mac baseline: `editroom@7b7b865`, version 1.0.3 (build 4); synced since to `editroom@bc3d5ae`, version 1.3.7 (build 38).
+[PROMPT.md](PROMPT.md). Mac baseline: `editroom@7b7b865`, version 1.0.3 (build 4); synced since to `editroom@5749f1c`, version 1.7 (build 48).
 
 Contents:
 1. Inventory of the Mac app

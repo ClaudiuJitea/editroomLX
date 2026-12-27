@@ -14,7 +14,7 @@ struct LocalOutcome {
     QString said;
 };
 
-using TranscriptOf = std::function<std::optional<Transcript>(const Uuid& asset)>;
+using TranscriptOf = std::function<std::optional<Transcript>(const Clip&)>;
 
 namespace LocalPointed {
 std::optional<LocalOutcome> plan(const QString& request, const LocalRecipe& recipe, const MagicPointers& ptr, const Project& p);

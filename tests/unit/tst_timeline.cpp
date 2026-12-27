@@ -250,6 +250,36 @@ private slots:
         shot("timeline-marker");
         m().setEditingMarker(std::nullopt);
         settle();
+        // Its name isn't part of it: a click there moves the playhead.
+        m().updateMarkerLive(m().project().markerList()[0].id, [](Marker& mk) { mk.name = QStringLiteral("A chapter with a long name that runs on"); });
+        m().commitLive();
+        settle();
+        const double at = m().project().markerList()[0].time;
+        click(canvas(), QPointF(canvas()->x(at) + 60, 8));
+        settle();
+        QVERIFY(!m().editingMarker);
+        QVERIFY(std::abs(m().playhead() - canvas()->time(canvas()->x(at) + 60)) < 0.1);
+        // Cut at 150, before the next flag, and only the flag when there's hardly any room.
+        const Uuid mark = m().project().markerList()[0].id;
+        QCOMPARE(canvas()->markerNameWidth(mark), std::optional<double>(150));
+        m().seek(at + 100 / pps);
+        m().addMarker();
+        // (100 along, less the flag's own room, to within a frame.)
+        QVERIFY(std::abs(*canvas()->markerNameWidth(mark) - 82) <= pps / m().project().fps);
+        m().undo();
+        m().seek(at + 40 / pps);
+        m().addMarker();
+        QCOMPARE(canvas()->markerNameWidth(mark), std::optional<double>(0));
+        // One just added at the playhead is clicked by its flag, to the playhead's right; on the playhead itself, the
+        // playhead takes the click.
+        click(canvas(), QPointF(canvas()->x(m().playhead()) + 4, 8));
+        settle();
+        QVERIFY(m().editingMarker.has_value() && *m().editingMarker != mark);
+        m().setEditingMarker(std::nullopt);
+        click(canvas(), QPointF(canvas()->x(m().playhead()), 8));
+        QVERIFY(!m().editingMarker);
+        m().undo();
+        settle();
         // The in/out range: drag its end.
         m().seek(1);
         m().setInPoint();

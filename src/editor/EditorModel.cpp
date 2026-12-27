@@ -75,7 +75,35 @@ void EditorModel::setAudioScrub(bool on) {
     host_->audioScrubChanged(on);
 }
 void EditorModel::setSticky(bool on) { sticky_ = on; setBoolSetting("stickyEdges", on); }
-void EditorModel::setLoop(bool on) { loop_ = on; setBoolSetting("loopPlayback", on); }
+void EditorModel::setLoop(bool on) {
+    if (on == loop_) return;
+    loop_ = on;
+    setBoolSetting("loopPlayback", on);
+    // Playing, the sound's told at once, so what's queued goes round (or on) as it should.
+    if (isPlaying_) host_->setLoopSpan(loop_ && project_.duration() > 0 ? std::optional<Range>(loopSpan()) : std::nullopt);
+    emit changed();
+}
+
+const std::vector<double>& EditorModel::playbackSpeeds() {
+    static const std::vector<double> s{0.5, 1, 1.25, 1.5, 2};
+    return s;
+}
+
+void EditorModel::setPlaybackSpeed(double speed) {
+    const auto& all = playbackSpeeds();
+    if (speed == playbackSpeed_ || std::find(all.begin(), all.end(), speed) == all.end()) return;
+    playbackSpeed_ = speed;
+    // Playing, it carries on from here at the new speed.
+    if (isPlaying_) {
+        const double at = host_->currentTime();
+        host_->pause();
+        host_->setPlaybackRate(speed);
+        host_->play(at);
+    } else {
+        host_->setPlaybackRate(speed);
+    }
+    emit changed();
+}
 
 void EditorModel::reloadSharedSettings() {
     skimming_ = boolSetting("skimming", true);
@@ -90,7 +118,8 @@ void EditorModel::reloadSharedSettings() {
 QString EditorModel::recoveryPath(const QString& slot, bool test) {
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/Editroom/Recovery");
     QDir().mkpath(dir);
-    if (test) return dir + QStringLiteral("/Untitled (test).room");
+    // Test launches (`--open`, `--selftest`) keep theirs apart, so they never touch a real tab's.
+    if (test) return dir + (slot.isEmpty() ? QStringLiteral("/Untitled (test).room") : QStringLiteral("/Untitled (test) %1.room").arg(slot));
     return dir + (slot.isEmpty() ? QStringLiteral("/Untitled.room") : QStringLiteral("/Untitled %1.room").arg(slot));
 }
 QString EditorModel::recoveryPath() const { return recoveryPath(slot_, testLaunch); }
@@ -141,10 +170,8 @@ bool EditorModel::closeProject() {
 
 void EditorModel::forgetSlot() {
     QFile::remove(recoveryPath());
-    if (testLaunch) return;
-    QSettings s;
-    s.remove(slotKey(slot_, QStringLiteral("lastSession")));
-    s.remove(slotKey(slot_, QStringLiteral("recoveryFor")));
+    setLastSession(std::nullopt);
+    setRecoveryFor(std::nullopt);
     autosaveTimer_.stop();
 }
 
@@ -210,6 +237,8 @@ static std::optional<SavedDocument> readDocument(const QString& path, QString* e
     return r.document;
 }
 
+bool EditorModel::readable(const QString& path) { return readDocument(path).has_value(); }
+
 void EditorModel::restoreLastSession() {
     const auto last = lastSession();
     if (!last) return;
@@ -235,15 +264,18 @@ void EditorModel::restoreLastSession() {
 }
 
 bool EditorModel::open(const QString& path) {
+    if (openFile(path)) return true;
+    const QString msg = QStringLiteral("Couldn't open %1.").arg(QFileInfo(path).fileName());
+    host_->showError(msg);
+    emit errorRaised(msg);
+    return false;
+}
+
+bool EditorModel::openFile(const QString& path, bool offerLocate) {
     auto doc = readDocument(path);
-    if (!doc) {
-        const QString msg = QStringLiteral("Couldn't open %1.").arg(QFileInfo(path).fileName());
-        host_->showError(msg);
-        emit errorRaised(msg);
-        return false;
-    }
+    if (!doc) return false;
     doc->project.resolveMovedMedia(QFileInfo(path).absolutePath());
-    load(doc->project, QFileInfo(path).absoluteFilePath(), true);
+    load(doc->project, QFileInfo(path).absoluteFilePath(), offerLocate);
     noteRecent(QFileInfo(path).absoluteFilePath());
     setLastSession(QFileInfo(path).absoluteFilePath());
     return true;
@@ -466,11 +498,16 @@ void EditorModel::didChange() {
 
 // MARK: Zoom
 
+void EditorModel::takeTimelineSize(const EditorModel& other) {
+    if (!other.view_.needsInitialCentering) setViewSize(other.view_.viewWidth, other.view_.viewHeight);
+}
+
 void EditorModel::setViewSize(double width, double height) {
+    if (width <= 0 || height <= 0) return;
     if (width == view_.viewWidth && height == view_.viewHeight && !view_.needsInitialCentering && !view_.needsInitialFit) return;
     view_.viewWidth = width;
     view_.viewHeight = height;
-    if (view_.needsInitialCentering && height > 0) {
+    if (view_.needsInitialCentering) {
         view_.needsInitialCentering = false;
         fitRows();
     }
@@ -577,7 +614,7 @@ void EditorModel::rebuildNow() {
     if (!rebuildPending_) return;
     rebuildPending_ = false;
     lastRebuildMs_ = nowMs();
-    host_->rebuild(project_, playhead_);
+    host_->rebuild(project_, skimTime_.value_or(playhead_));
     if (isPlaying_ && host_->engineEmpty()) { isPlaying_ = false; emit playingChanged(false); }
 }
 
@@ -592,8 +629,7 @@ void EditorModel::engineEnded() {
     if (loop_ && project_.duration() > 0) {
         const double start = loopSpan().start;
         playhead_ = start;
-        host_->seek(start);
-        host_->play();
+        host_->play(start);
         emit playheadChanged(playhead_);
         return;
     }
@@ -605,13 +641,11 @@ void EditorModel::engineEnded() {
 
 void EditorModel::tick() {
     if (!isPlaying_) return;
-    playhead_ = std::min(host_->currentTime(), std::max(project_.duration(), 0.0));
+    const double duration = project_.duration();
     const Range span = loopSpan();
-    if (loop_ && span.end > 0 && playhead_ >= span.end - 1 / project_.fps) {
-        playhead_ = span.start;
-        host_->seek(span.start);
-        host_->play();
-    }
+    // Looping: the player starts over on its own, with no pause, and says where it is as it's heard.
+    host_->setLoopSpan(loop_ && duration > 0 ? std::optional<Range>(span) : std::nullopt);
+    playhead_ = std::min(host_->currentTime(), std::max(duration, 0.0));
     emit playheadChanged(playhead_);
 }
 
@@ -621,16 +655,17 @@ void EditorModel::skim(std::optional<double> t) {
     if (!t) {
         if (skimTime_) {
             skimTime_.reset();
+            settleTimer_.stop();
             if (!isPlaying_) host_->seek(playhead_);
         }
         return;
     }
-    if (!skimming_ || isPlaying_) return;
+    host_->endSourcePreview(false);
+    if (!skimming_ || isPlaying_ || !(project_.duration() > 0)) return;
     const double time = std::min(std::max(0.0, project_.snapFrame(*t)), project_.duration());
     if (skimTime_ == time) return;
     skimTime_ = time;
-    if (!host_->showScrubFrame(time)) host_->seek(time, true);
-    settleSoon();
+    previewScrub(time);
     scrubSound(time);
 }
 
@@ -640,7 +675,15 @@ void EditorModel::scrubSound(double t) {
     lastScrubSound_ = {t, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()};
 }
 
+void EditorModel::previewScrub(double time) {
+    settleTimer_.stop();
+    // A made-ahead frame at once if it's there, and the exact one once the mouse rests; the exact one otherwise.
+    if (host_->showScrubFrame(time)) settleSoon();
+    else host_->seek(time);
+}
+
 void EditorModel::play() {
+    host_->endSourcePreview(true);
     if (skimTime_) {
         if (boolSetting(playFromSkimmerKey, true)) playhead_ = *skimTime_;
         else host_->seek(playhead_);
@@ -656,11 +699,10 @@ void EditorModel::play() {
     if (playhead_ >= project_.duration() - 1 / project_.fps ||
         (loop_ && project_.playRange() && (playhead_ < span.start || playhead_ >= span.end - 1 / project_.fps))) {
         playhead_ = span.start;
-        host_->seek(span.start);
     }
     // Looping: the start is made ready to follow the end right away.
     host_->setLoopSpan(loop_ ? std::optional<Range>(span) : std::nullopt);
-    host_->play();
+    host_->play(playhead_);
     isPlaying_ = true;
     emit playingChanged(true);
     emit playheadChanged(playhead_);
@@ -671,13 +713,14 @@ void EditorModel::pause() {
     host_->pause();
     host_->setLoopSpan(std::nullopt);
     isPlaying_ = false;
-    playhead_ = project_.snapFrame(host_->currentTime());
+    playhead_ = std::min(project_.snapFrame(host_->currentTime()), std::max(0.0, project_.duration()));
     host_->seek(playhead_);
     emit playingChanged(false);
     emit playheadChanged(playhead_);
 }
 
 void EditorModel::seek(double time) {
+    host_->endSourcePreview(true);
     skimTime_.reset();
     settleTimer_.stop();
     host_->endScrubFrames();
@@ -692,6 +735,7 @@ void EditorModel::seek(double time) {
 }
 
 void EditorModel::scrub(double time) {
+    host_->endSourcePreview(true);
     skimTime_.reset();
     if (isPlaying_) {
         host_->pause();
@@ -699,9 +743,27 @@ void EditorModel::scrub(double time) {
         emit playingChanged(false);
     }
     playhead_ = std::max(0.0, project_.snapFrame(time));
-    // A frame from the made-ahead ones at once if they're there; the player's own seek otherwise.
-    if (!host_->showScrubFrame(playhead_)) host_->seek(playhead_, true);
-    settleSoon();
+    previewScrub(playhead_);
+    emit playheadChanged(playhead_);
+}
+
+void EditorModel::previewAt(double time) {
+    skimTime_.reset();
+    settleTimer_.stop();
+    if (isPlaying_) return;
+    playhead_ = std::max(0.0, project_.snapFrame(time));
+    rebuildNow();
+    if (!host_->showScrubFrame(playhead_)) host_->seek(playhead_);
+    emit playheadChanged(playhead_);
+}
+
+void EditorModel::endPreview(double time) {
+    skimTime_.reset();
+    settleTimer_.stop();
+    if (isPlaying_) return;
+    playhead_ = std::max(0.0, project_.snapFrame(time));
+    rebuildNow();
+    host_->seek(playhead_);
     emit playheadChanged(playhead_);
 }
 
@@ -881,7 +943,7 @@ void EditorModel::deleteSelection(bool ripple) {
     if (selection_.empty()) return;
     const IdSet ids = project_.unlocked(project_.linked(selection_));
     if (ids.empty()) return;
-    mutate([&](Project& p) { p.remove(ids, ripple); });
+    mutate([&](Project& p) { if (ripple) p.rippleDelete(ids); else p.remove(ids, false); });
 }
 
 void EditorModel::deleteSelected(bool ripple) {
@@ -964,6 +1026,14 @@ void EditorModel::splitAtPlayhead() {
     const IdSet targets = project_.unlocked(project_.linked(selected.empty() ? under : selected));
     if (targets.empty()) return;
     mutate([&](Project& p) { p.split(targets, t); });
+}
+
+void EditorModel::joinClips() {
+    if (!canJoinClips()) return;
+    const IdSet picked = selection_;
+    IdSet left = picked;
+    mutate([&](Project& p) { left = p.joinClips(picked, playhead_); });
+    setSelection(left);
 }
 
 void EditorModel::rippleTrim(bool head) {
@@ -1162,14 +1232,18 @@ std::vector<CaptionBlock> EditorModel::captionBlocks() const {
     keyed.captionFixes = project_.captionFixes;
     QByteArray key = codec::compactBytes(SavedDocument{1, keyed, {}});
     key += QByteArray::number(transcriptVersion_);
+    // Which of their files have loaded: a project just opened has none yet, and its captions come in as they do.
+    for (const auto& c : keyed.clips) key += '|' + host_->soundPath(host_->soundID(c)).toUtf8();
     if (captionCache_ && captionCache_->first == key) return captionCache_->second;
-    auto blocks = CaptionLayout::blocks(project_, [this](const MediaAsset& a) { return host_->transcript(a.id); });
+    auto blocks = CaptionLayout::blocks(project_, [this](const Clip& c) { return host_->transcript(host_->soundID(c)); });
     captionCache_ = std::make_pair(key, blocks);
+    // A recording past the first is heard once something captioned plays it.
+    for (const auto& c : keyed.clips) if (c.recording) host_->wantTranscript(host_->soundID(c));
     return blocks;
 }
 
 bool EditorModel::captionsWaiting() const {
-    for (const auto& c : project_.captionedClips()) if (c.assetID && host_->transcriptPending(*c.assetID)) return true;
+    for (const auto& c : project_.captionedClips()) if (c.assetID && host_->transcriptPending(host_->soundID(c))) return true;
     return false;
 }
 
@@ -1194,7 +1268,7 @@ int EditorModel::addCaptions(const std::optional<IdSet>& idsIn) {
     if (targets.empty()) return 0;
     // No speech model yet: offered (only downloaded when the person says so).
     if (!host_->transcriptsAvailable() && !host_->offerSpeechModel()) return -1;
-    for (const auto& c : project_.clips) if (targets.count(c.id) && c.assetID) host_->makeTranscript(*c.assetID, true);
+    for (const auto& c : project_.clips) if (targets.count(c.id) && c.assetID) host_->makeTranscript(host_->soundID(c), true);
     mutate([&](Project& p) { p.addCaptions(targets); });
     return int(targets.size());
 }
@@ -1237,8 +1311,8 @@ void EditorModel::checkForSpeech() {
     if (clips.empty()) { speechCheck_.reset(); return; }
     for (const auto& c : clips) {
         if (!c.assetID) { speechCheck_.reset(); return; }
-        if (host_->transcriptPending(*c.assetID)) return; // not heard yet: asked again when it is
-        const auto heard = host_->transcript(*c.assetID);
+        if (host_->transcriptPending(host_->soundID(c))) return; // not heard yet: asked again when it is
+        const auto heard = host_->transcript(host_->soundID(c));
         if (!heard) { speechCheck_.reset(); return; }
         const double lo = c.sourceStart, hi = c.sourceStart + c.sourceLength();
         if (std::any_of(heard->words.begin(), heard->words.end(), [&](const Transcript::Word& w) { return w.end > lo && w.start < hi; })) {
@@ -1381,40 +1455,86 @@ void EditorModel::freezeFrame(double hold) {
 
 // MARK: Reverse
 
-void EditorModel::reverseSelection() {
-    const Clip* found = nullptr;
-    for (const auto& c : project_.clips)
-        if (selection_.count(c.id) && c.playsSource() && !project_.isLocked(c.trackID)) { found = &c; break; }
-    if (!found) return;
-    const Clip c = *found;
-    const IdSet group = project_.unlocked(project_.linked({c.id}));
+std::vector<Clip> EditorModel::reverseTargets() const {
+    const IdSet ids = project_.unlocked(project_.linked(project_.unlocked(selection_)));
+    std::vector<Clip> out;
+    for (const auto& c : project_.clips) if (ids.count(c.id) && c.playsSource()) out.push_back(c);
+    return out;
+}
 
-    // Older projects reversed into a copy of the file: point back at the original footage.
-    if (c.reversedFrom) {
-        mutate([&](Project& p) {
-            for (auto& x : p.clips) {
-                if (!group.count(x.id) || !x.reversedFrom) continue;
-                x.assetID = x.reversedFrom->assetID;
-                x.sourceStart = x.reversedFrom->sourceStart;
-                x.reversedFrom.reset();
-            }
+QString EditorModel::reverseTitle() const {
+    const auto clips = reverseTargets();
+    const auto reversed = std::count_if(clips.begin(), clips.end(), [](const Clip& c) { return c.isReversed(); });
+    if (reversed == 0) return QStringLiteral("Reverse");
+    return size_t(reversed) == clips.size() ? QStringLiteral("Play Forwards") : QStringLiteral("Toggle Reverse");
+}
+
+/// The entire range reflected in time, keeping track assignments, gaps and linked offsets. A locked pair is never
+/// split, nor a clip outside the selection overwritten.
+std::optional<std::map<Uuid, Clip>> EditorModel::mirroredSelection() const {
+    const IdSet ids = project_.linked(selection_);
+    if (ids.size() < 2 || project_.unlocked(ids) != ids) return std::nullopt;
+    std::vector<Clip> clips;
+    for (const auto& c : project_.clips) if (ids.count(c.id)) clips.push_back(c);
+    if (clips.empty()) return std::nullopt;
+    double first = clips.front().start, last = clips.front().end();
+    for (const auto& c : clips) { first = std::min(first, c.start); last = std::max(last, c.end()); }
+    std::map<Uuid, Clip> changes;
+    bool moved = false;
+    for (Clip c : clips) {
+        const double start = first + (last - c.end());
+        if (std::abs(start - c.start) > 1e-6) moved = true;
+        c.start = start;
+        changes[c.id] = c;
+    }
+    if (!moved || !project_.fits(changes)) return std::nullopt;
+    // Transitions stay at the cuts. After reflection an interior cut leads into the former left clip, and a cut at the
+    // range's start leads into the new first clip.
+    for (const auto& c : clips) if (c.transitionIn) changes[c.id].transitionIn.reset();
+    for (const auto& c : clips) {
+        if (!c.transitionIn) continue;
+        const Clip* before = project_.previousTouching(c);
+        if (before && ids.count(before->id)) { changes[before->id].transitionIn = c.transitionIn; continue; }
+        auto at = std::find_if(changes.begin(), changes.end(), [&](const auto& e) {
+            return e.second.trackID == c.trackID && std::abs(e.second.start - c.start) < 1e-6;
         });
+        (at != changes.end() ? at->second : changes[c.id]).transitionIn = c.transitionIn;
+    }
+    return changes;
+}
+
+void EditorModel::reverseSelection(bool asGroup) {
+    const auto targets = reverseTargets();
+    std::map<Uuid, Clip> changes;
+    if (asGroup) {
+        auto moved = mirroredSelection();
+        if (!moved) return;
+        changes = std::move(*moved);
+    } else if (targets.empty()) {
         return;
     }
-    const bool backwards = !c.playsBackwards();
-    if (backwards)
-        for (const auto& m : project_.clips) if (group.count(m.id) && m.kind == ClipKind::audio && m.assetID) host_->prepareReversedAudio(*m.assetID);
+    IdSet ids;
+    for (const auto& c : targets) {
+        ids.insert(c.id);
+        if (c.kind == ClipKind::audio && !c.isReversed() && c.assetID) host_->prepareReversedAudio(host_->soundID(c));
+    }
     mutate([&](Project& p) {
         for (auto& x : p.clips) {
-            if (!group.count(x.id) || !x.playsSource() || x.reversedFrom) continue;
-            const MediaAsset* a = p.asset(x.assetID);
-            if (!a) continue;
-            const double length = a->duration;
+            if (auto it = changes.find(x.id); it != changes.end()) x = it->second;
+            if (!ids.count(x.id)) continue;
             const Clip m = x;
-            // The same stretch of the file, measured from the other end.
-            x.sourceStart = std::max(0.0, length - (m.sourceStart + m.sourceLength()));
-            x.ramp = m.ramp ? std::optional<SpeedRamp>(m.ramp->mirrored(length)) : std::nullopt;
-            x.reversed = backwards ? std::optional<bool>(true) : std::nullopt;
+            if (m.reversedFrom) {
+                // Older projects reversed into a copy of the file.
+                x.assetID = m.reversedFrom->assetID;
+                x.sourceStart = m.reversedFrom->sourceStart;
+                x.reversedFrom.reset();
+            } else if (const MediaAsset* a = p.asset(m.assetID)) {
+                // The same stretch of the file, measured from the other end.
+                const double length = a->duration;
+                x.sourceStart = std::max(0.0, length - (m.sourceStart + m.sourceLength()));
+                x.ramp = m.ramp ? std::optional<SpeedRamp>(m.ramp->mirrored(length)) : std::nullopt;
+                x.reversed = m.playsBackwards() ? std::nullopt : std::optional<bool>(true);
+            }
         }
     });
 }
@@ -1446,39 +1566,152 @@ void EditorModel::closeAllGaps(const std::optional<std::vector<Uuid>>& tracks) {
 // MARK: Copy, paste, grade
 
 /// Selected clips that take a colour grade (video and photos: not sound, titles or solids), on unlocked tracks.
-std::vector<Clip> EditorModel::gradableSelection() const {
+std::vector<Clip> EditorModel::unlockedSelection() const {
     const IdSet ids = project_.unlocked(selection_);
     std::vector<Clip> out;
-    for (const auto& c : project_.clips)
-        if (ids.count(c.id) && (c.kind == ClipKind::video || c.kind == ClipKind::image)) out.push_back(c);
+    for (const auto& c : project_.clips) if (ids.count(c.id)) out.push_back(c);
     return out;
 }
 
+std::vector<Clip> EditorModel::gradableSelection() const {
+    std::vector<Clip> out;
+    for (const auto& c : unlockedSelection()) if (accepts(ClipSection::grade, c)) out.push_back(c);
+    return out;
+}
+
+QString EditorModel::sectionName(ClipSection s) {
+    switch (s) {
+    case ClipSection::grade: return QStringLiteral("Grade");
+    case ClipSection::hueSaturation: return QStringLiteral("Hue/Saturation");
+    case ClipSection::levels: return QStringLiteral("Levels");
+    case ClipSection::grain: return QStringLiteral("Grain");
+    case ClipSection::mask: return QStringLiteral("Mask");
+    case ClipSection::greenScreen: return QStringLiteral("Green Screen");
+    case ClipSection::dropShadow: return QStringLiteral("Drop Shadow");
+    case ClipSection::blend: return QStringLiteral("Blend");
+    case ClipSection::voiceIsolation: return QStringLiteral("Voice Isolation");
+    case ClipSection::equalizer: return QStringLiteral("Equalizer");
+    case ClipSection::playback: return QStringLiteral("Playback");
+    case ClipSection::transform: return QStringLiteral("Transform");
+    case ClipSection::videoFade: return QStringLiteral("Video fade");
+    case ClipSection::audioFade: return QStringLiteral("Audio fade");
+    case ClipSection::solid: return QStringLiteral("Solid");
+    case ClipSection::text: return QStringLiteral("Text");
+    case ClipSection::outline: return QStringLiteral("Outline");
+    case ClipSection::shadow: return QStringLiteral("Shadow");
+    case ClipSection::titlePosition: return QStringLiteral("Title Position");
+    }
+    return {};
+}
+
+bool EditorModel::accepts(ClipSection s, const Clip& c) {
+    switch (s) {
+    case ClipSection::grade: case ClipSection::hueSaturation: case ClipSection::levels: case ClipSection::greenScreen:
+        return c.kind == ClipKind::video || c.kind == ClipKind::image;
+    case ClipSection::grain: case ClipSection::mask: case ClipSection::dropShadow: case ClipSection::blend: case ClipSection::transform:
+        return c.isTransformable();
+    case ClipSection::voiceIsolation: case ClipSection::equalizer: case ClipSection::audioFade: return c.kind == ClipKind::audio;
+    case ClipSection::videoFade: return c.kind != ClipKind::audio;
+    case ClipSection::playback: return c.playsSource();
+    case ClipSection::solid: return c.kind == ClipKind::solid;
+    case ClipSection::text: case ClipSection::outline: case ClipSection::shadow: case ClipSection::titlePosition: return c.kind == ClipKind::text;
+    }
+    return false;
+}
+
+void EditorModel::copySection(ClipSection section, const Clip& source, const Clip* sound) {
+    std::optional<double> volume;
+    if (section == ClipSection::playback) {
+        if (sound) volume = sound->gainDB;
+        else if (source.kind == ClipKind::audio) volume = source.gainDB;
+    }
+    copiedSection_ = SectionCopy{section, source, volume, false};
+    copiedProperties_.reset();
+    emit changed();
+}
+
+std::optional<EditorModel::ClipSection> EditorModel::pasteableSection() const {
+    if (!copiedSection_) return std::nullopt;
+    for (const auto& c : unlockedSelection()) if (accepts(copiedSection_->section, c)) return copiedSection_->section;
+    return std::nullopt;
+}
+
+std::vector<EditorModel::ClipSection> EditorModel::pastedSections(ClipSection section) const {
+    if (section != ClipSection::grade || !copiedSection_ || !copiedSection_->wholeGrade) return {section};
+    std::vector<ClipSection> out;
+    if (copiedSection_->source.grade) out.push_back(ClipSection::grade);
+    if (copiedSection_->source.hueSaturation) out.push_back(ClipSection::hueSaturation);
+    if (copiedSection_->source.levels) out.push_back(ClipSection::levels);
+    return out;
+}
+
+void EditorModel::pasteSection(ClipSection section) {
+    if (!hasSectionCopy(section)) return;
+    const SectionCopy copy = *copiedSection_;
+    IdSet ids;
+    for (const auto& c : unlockedSelection()) if (accepts(section, c)) ids.insert(c.id);
+    if (ids.empty()) return;
+    const Clip& source = copy.source;
+    if (section == ClipSection::playback) {
+        const IdSet group = project_.unlocked(project_.linked(ids));
+        const bool st = sticky_;
+        mutate([&](Project& p) {
+            // A ramp belongs to the source footage. The steady speed is pasted, as the Speed field does.
+            p.retime(group, st, [&](Clip& c) { c.speed = source.speed; c.ramp.reset(); });
+            if (copy.volume) for (auto& c : p.clips) if (ids.count(c.id) && c.kind == ClipKind::audio) c.gainDB = *copy.volume;
+        });
+        return;
+    }
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) {
+            if (!ids.count(c.id)) continue;
+            switch (section) {
+            case ClipSection::grade:
+                c.grade = source.grade;
+                if (copy.wholeGrade) { c.hueSaturation = source.hueSaturation; c.levels = source.levels; }
+                break;
+            case ClipSection::hueSaturation: c.hueSaturation = source.hueSaturation; break;
+            case ClipSection::levels: c.levels = source.levels; break;
+            case ClipSection::grain: c.grain = source.grain; break;
+            case ClipSection::mask: c.mask = source.mask; break;
+            case ClipSection::greenScreen: c.greenScreen = source.greenScreen; break;
+            case ClipSection::dropShadow: c.dropShadow = source.dropShadow; break;
+            case ClipSection::blend: c.blend = source.blend; break;
+            case ClipSection::voiceIsolation: c.voiceIsolation = source.voiceIsolation; break;
+            case ClipSection::equalizer: c.eq = source.eq; break;
+            case ClipSection::transform: c.transform = source.transform; break;
+            case ClipSection::videoFade: case ClipSection::audioFade:
+                c.fadeIn = std::min(source.fadeIn, c.duration); c.fadeOut = std::min(source.fadeOut, c.duration);
+                c.fadeInCurve = source.fadeInCurve; c.fadeOutCurve = source.fadeOutCurve;
+                break;
+            case ClipSection::solid: c.color = source.color; break;
+            case ClipSection::text:
+                c.text.fontName = source.text.fontName; c.text.bold = source.text.bold; c.text.size = source.text.size;
+                c.text.color = source.text.color; c.text.tracking = source.text.tracking;
+                break;
+            case ClipSection::outline: c.text.outline = source.text.outline; break;
+            case ClipSection::shadow: c.text.shadow = source.text.shadow; break;
+            case ClipSection::titlePosition: c.text.x = source.text.x; c.text.y = source.text.y; break;
+            case ClipSection::playback: break;
+            }
+        }
+    });
+}
+
 bool EditorModel::canCopyGrade() const { return gradableSelection().size() == 1; }
-bool EditorModel::canPasteGrade() const { return copiedGrade_.has_value() && !gradableSelection().empty(); }
+bool EditorModel::canPasteGrade() const { return hasSectionCopy(ClipSection::grade) && !gradableSelection().empty(); }
 
 /// Copies the selected clip's grade: its Color (look, adjustments, wheels), Hue/Saturation and Levels.
 void EditorModel::copyGrade() {
     const auto g = gradableSelection();
     if (g.empty()) return;
-    copiedGrade_ = GradeCopy{g.front().grade, g.front().hueSaturation, g.front().levels};
+    copiedSection_ = SectionCopy{ClipSection::grade, g.front(), std::nullopt, true};
+    copiedProperties_.reset();
     emit changed();
 }
 
 /// Gives every selected clip the copied grade, replacing theirs, as one undoable edit.
-void EditorModel::pasteGrade() {
-    if (!copiedGrade_) return;
-    IdSet ids;
-    for (const auto& c : gradableSelection()) ids.insert(c.id);
-    if (ids.empty()) return;
-    const auto copied = *copiedGrade_;
-    mutate([&](Project& p) {
-        for (auto& c : p.clips) {
-            if (!ids.count(c.id)) continue;
-            c.grade = copied.color; c.hueSaturation = copied.hueSaturation; c.levels = copied.levels;
-        }
-    });
-}
+void EditorModel::pasteGrade() { pasteSection(ClipSection::grade); }
 
 // MARK: Copy and paste properties
 
@@ -1495,10 +1728,17 @@ std::optional<EditorModel::PropertiesCopy> EditorModel::propertiesSource() const
     return out;
 }
 
+bool EditorModel::canPasteProperties() const {
+    if (!copiedProperties_) return false;
+    for (const auto& c : unlockedSelection()) if (c.kind == ClipKind::audio ? copiedProperties_->sound.has_value() : copiedProperties_->picture.has_value()) return true;
+    return false;
+}
+
 void EditorModel::copyProperties() {
     auto s = propertiesSource();
     if (!s) return;
     copiedProperties_ = s;
+    copiedSection_.reset();
     emit changed();
 }
 
@@ -1807,7 +2047,14 @@ bool EditorModel::canDeleteSelected() const {
     return !selection_.empty() || !mediaSelection.empty() || !folderSelection.empty() || !captionSelection_.empty();
 }
 
-bool EditorModel::canCaption() const { return !project_.captionTargets(selection_).empty() || selection_.empty(); }
+/// Picked clips with sound to caption (or captions to remove).
+bool EditorModel::canCaption() const { return host_->transcriptsAvailable() && !project_.captionTargets(selection_).empty(); }
+
+void EditorModel::setRecording(int n, const IdSet& ids) {
+    mutate([&](Project& p) {
+        for (auto& c : p.clips) if (ids.count(c.id) && c.kind == ClipKind::audio) c.recording = n == 0 ? std::nullopt : std::optional<int>(n);
+    });
+}
 
 void EditorModel::resetPlayback(const IdSet& volume) {
     const IdSet ids = project_.linked(selection_);
@@ -1985,15 +2232,24 @@ void EditorModel::saveAs() {
 }
 
 bool EditorModel::writeTo(const QString& path) {
+    if (writeFile(path)) return true;
+    const QString msg = QStringLiteral("Couldn't save to %1.").arg(QFileInfo(path).fileName());
+    host_->showError(msg);
+    emit errorRaised(msg);
+    return false;
+}
+
+bool EditorModel::saveAs(const QString& path) {
+    if (!writeFile(path)) return false;
+    noteRecent(QFileInfo(path).absoluteFilePath());
+    return true;
+}
+
+bool EditorModel::writeFile(const QString& path) {
     commitLive();
     Project saved = project_;
     saved.stampRelativePaths(QFileInfo(path).absolutePath());
-    if (!writeAtomic(path, codec::saveBytes(SavedDocument{1, saved, {}}))) {
-        const QString msg = QStringLiteral("Couldn't save to %1.").arg(QFileInfo(path).fileName());
-        host_->showError(msg);
-        emit errorRaised(msg);
-        return false;
-    }
+    if (!writeAtomic(path, codec::saveBytes(SavedDocument{1, saved, {}}))) return false;
     if (fileUrl_.isEmpty() || recoveryFor()) QFile::remove(recoveryPath());
     setRecoveryFor(std::nullopt);
     lastRecovered_.reset();
@@ -2005,7 +2261,9 @@ bool EditorModel::writeTo(const QString& path) {
 }
 
 void EditorModel::load(const Project& p, const QString& path, bool offerLocate) {
+    ++projectsLoaded_;
     if (isPlaying_) pause();
+    setPlaybackSpeed(1);
     commitLive();
     undoStack_.clear();
     redoStack_.clear();

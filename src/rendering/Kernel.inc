@@ -6,6 +6,7 @@
 //   int er_byte(ErSource s, int byteOffset);   int er_u16(ErSource s, int byteOffset);   float er_cubef(int index);
 //   ivec2 er_u16x2(ErSource s, int byteOffset);   (two little-endian u16s: the shader reads them as one word)
 // (Offsets are within the source; the source's `pad0` is its index, for hosts that keep sources apart.)
+// ER_WHOLE_WINDOW builds it for frames whose window sits on whole pixels, which nearly all do: one canvas pixel each.
 // ER_NO_EFFECTS builds it without the clip effects (green screen, mask, grain, shadow, Hue/Saturation and Levels,
 // blend modes): the GPU's lean pipeline, for frames that use none of them. Unused, their code still costs a quarter
 // more GPU time per frame (registers held for paths not taken), so frames without them shouldn't pay for it.
@@ -407,16 +408,16 @@ ER_INLINE vec4 er_layer_picture(ER_IN(ErLayer) L, vec2 P, ErFrame F) {
     if (L.kind == ER_LAYER_SOLID) {
         if (q.x < 0.0 || q.y < 0.0 || q.x >= W || q.y >= H) return vec4(0.0);
         c = vec4(L.r, L.g, L.b, L.a);
-    } else if (L.kind == ER_LAYER_PIXMAP) {
-        c = er_sample(er_source(L.source), vec2(q.x - float(L.pixX), q.y - float(L.pixY)));
     } else {
         ErSource s = er_source(L.source);
+        bool pixmap = L.kind == ER_LAYER_PIXMAP;
         vec2 sp = vec2((q.x - L.fitX) / L.fitScale, (q.y - L.fitY) / L.fitScale);
+        if (pixmap) sp = vec2(q.x - float(L.pixX), q.y - float(L.pixY));
         // Video drawn bigger than its own pixels, on export: enlarged with detail rebuilt rather than stretched.
-        c = L.upscale != 0 ? er_sample_easu(s, sp) : er_sample(s, sp);
+        c = !pixmap && L.upscale != 0 ? er_sample_easu(s, sp) : er_sample(s, sp);
         // HDR and Log to Rec.709, after scaling (SourceColor.toRec709). An HDR project's HDR clips have none: they
         // stay HLG (PQ made HLG).
-        c = er_apply_cube(c, L.colorCube, 64);
+        if (!pixmap) c = er_apply_cube(c, L.colorCube, 64);
     }
     if (c.w <= 0.0 && c.x == 0.0 && c.y == 0.0 && c.z == 0.0) return c;
     // An HDR project: what the layer's values mean, into the working space (SDR at standard white).
@@ -557,21 +558,31 @@ ER_INLINE vec4 er_canvas_pixel(int x, int y, ErFrame F) {
 /// pixels, as Core Image's translate does), then the captions on top, in the output's own frame.
 ER_INLINE vec4 er_output_pixel(int x, int y) {
     ErFrame F = er_frame();
-    vec4 c;
-    float fx = F.offsetX - floor(F.offsetX);
-    float fy = F.offsetY - floor(F.offsetY);
-    if (fx == 0.0 && fy == 0.0) {
-        c = er_canvas_pixel(x + int(F.offsetX), y + int(F.offsetY), F);
-    } else {
-        ivec2 p0;
-        vec2 f;
-        er_bilinear_taps(float(x) + 0.5 + F.offsetX, float(y) + 0.5 + F.offsetY, p0, f);
-        vec4 a = er_canvas_pixel(p0.x, p0.y, F);
-        vec4 b = f.x == 0.0 ? a : er_canvas_pixel(p0.x + 1, p0.y, F);
-        vec4 cc = f.y == 0.0 ? a : er_canvas_pixel(p0.x, p0.y + 1, F);
-        vec4 d = f.x == 0.0 ? cc : (f.y == 0.0 ? b : er_canvas_pixel(p0.x + 1, p0.y + 1, F));
-        c = er_bilerp(a, b, cc, d, f);
+#ifdef ER_WHOLE_WINDOW
+    vec4 c = er_canvas_pixel(x + int(F.offsetX), y + int(F.offsetY), F);
+#else
+    bool whole = F.offsetX == floor(F.offsetX) && F.offsetY == floor(F.offsetY);
+    ivec2 p0 = ivec2(x + int(F.offsetX), y + int(F.offsetY));
+    vec2 f = vec2(0.0, 0.0);
+    if (!whole) er_bilinear_taps(float(x) + 0.5 + F.offsetX, float(y) + 0.5 + F.offsetY, p0, f);
+    // The canvas pixel and the ones right, below and diagonally; one with no weight takes its neighbour's value. A loop,
+    // so the compositor is in the shader once: drivers inline every call, and took over a minute to compile five of them.
+    vec4 a = vec4(0.0);
+    vec4 b = vec4(0.0);
+    vec4 cc = vec4(0.0);
+    vec4 d = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        int dx = k & 1;
+        int dy = k >> 1;
+        if ((dx == 1 && f.x == 0.0) || (dy == 1 && f.y == 0.0)) continue;
+        vec4 v = er_canvas_pixel(p0.x + dx, p0.y + dy, F);
+        if (k == 0) { a = v; b = v; cc = v; }
+        if (k == 1) b = v;
+        if (k == 2) cc = v;
+        d = v;
     }
+    vec4 c = whole ? a : er_bilerp(a, b, cc, d, f);
+#endif
     for (int i = 0; i < F.captionCount; i++) {
         ER_IN(ErLayer) L = er_layer(F.firstCaption + i);
         ErSource s = er_source(L.source);
@@ -586,4 +597,14 @@ ER_INLINE vec4 er_output_pixel(int x, int y) {
     // An HDR project: written as HLG, or shown as Rec.709 on a screen without HDR.
     if (F.hdr != ER_HDR_OFF) c = er_from_working(c, F.hdr);
     return c;
+}
+
+/// Which output pixel one of the scopes' points is (ER_SCOPE_W × ER_SCOPE_H of them, spread over the output).
+ER_INLINE ivec2 er_scope_place(int x, int y, int outW, int outH) {
+    return ivec2((2 * x + 1) * outW / (2 * ER_SCOPE_W), (2 * y + 1) * outH / (2 * ER_SCOPE_H));
+}
+
+/// A finished pixel's red, green and blue as the scopes see them, 0 to 255, in one number from the lowest byte.
+ER_INLINE int er_scope_levels(vec4 c, int hdr) {
+    return er_scope_level(c.x, hdr) | (er_scope_level(c.y, hdr) << 8) | (er_scope_level(c.z, hdr) << 16);
 }

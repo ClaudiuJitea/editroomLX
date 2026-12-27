@@ -17,14 +17,20 @@ foreach(shader rendering pack)
   list(APPEND ER_SPV_HEADERS ${out})
 endforeach()
 # The compositor again without the clip effects (Kernel.inc, ER_NO_EFFECTS): the lean pipeline for frames without them.
-set(out ${CMAKE_CURRENT_BINARY_DIR}/rendering_plain_spv.h)
-add_custom_command(
-  OUTPUT ${out}
-  COMMAND ${ER_GLSLANG} -V --target-env vulkan1.1 -I${CMAKE_CURRENT_SOURCE_DIR} -DER_NO_EFFECTS
-          --vn er_rendering_plain_spv -o ${out} ${CMAKE_SOURCE_DIR}/shaders/rendering.comp
-  DEPENDS ${CMAKE_SOURCE_DIR}/shaders/rendering.comp ColorMath.h Kernel.inc
-  COMMENT "SPIR-V rendering.comp (no effects)")
-list(APPEND ER_SPV_HEADERS ${out})
+# And both for frames whose window sits on whole pixels (ER_WHOLE_WINDOW), which nearly all do.
+foreach(variant "plain:-DER_NO_EFFECTS" "whole:-DER_WHOLE_WINDOW" "whole_plain:-DER_WHOLE_WINDOW -DER_NO_EFFECTS")
+  string(REGEX REPLACE ":.*" "" name "${variant}")
+  string(REGEX REPLACE "^[^:]*:" "" defines "${variant}")
+  separate_arguments(defines)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/rendering_${name}_spv.h)
+  add_custom_command(
+    OUTPUT ${out}
+    COMMAND ${ER_GLSLANG} -V --target-env vulkan1.1 -I${CMAKE_CURRENT_SOURCE_DIR} ${defines}
+            --vn er_rendering_${name}_spv -o ${out} ${CMAKE_SOURCE_DIR}/shaders/rendering.comp
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/rendering.comp ColorMath.h Kernel.inc
+    COMMENT "SPIR-V rendering.comp (${name})")
+  list(APPEND ER_SPV_HEADERS ${out})
+endforeach()
 
 add_library(editroom_rendering STATIC
   ColorMath.h Kernel.inc VideoFrame.h VideoFrame.cpp SourceColor.h SourceColor.cpp

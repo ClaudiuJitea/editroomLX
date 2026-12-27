@@ -37,6 +37,8 @@ public:
     std::optional<QRectF> rect(const Clip& c, const Project& in) const;
     /// The timeline on screen, for Magic's cursors (none when there isn't one).
     static TimelineCanvas* current();
+    /// How much of a marker's name is drawn, in pixels: 0 with only room for its flag, none with no such marker (tests).
+    std::optional<double> markerNameWidth(const Uuid& id) const;
     /// What Magic's cursors have hold of (MagicMarks): clips shown selected, the edge, level or fade handle being
     /// dragged lit, snap guides as clips land, and the blade's line.
     struct MagicMarks {
@@ -120,7 +122,10 @@ private:
     void clearHover();
     void handleDrag(QPointF p);
     void press(QMouseEvent* e, int clickCount);
-    void scrub(QPointF p);
+    void scrub(QPointF p, bool exact = false);
+    /// Playback can scroll a different clip under a stationary pointer.
+    void refreshHoverAfterScroll();
+    void drawReadout(QPainter& ctx, const Project& project);
     void updateMove(const Clip& grabbed, double startTime, const std::vector<Clip>& originals, QPointF p);
     void updateTrim(const Clip& grabbed, bool left, double startTime, const std::vector<Clip>& originals, QPointF p);
     void updateStickyTrim(const Clip& grabbed, bool left, double startTime, const std::vector<Clip>& originals, QPointF p);
@@ -154,7 +159,12 @@ private:
     QImage graded(const QImage& img, const ThumbLook& look);
     std::optional<Uuid> markerHit(QPointF p) const;
     std::optional<bool> rangeEdgeHit(QPointF p) const;
-    double markerLabelWidth(const Marker& m) const;
+    /// Each marker with where its flag is, how wide its name is, and how wide it's drawn: cut short before the next flag
+    /// (and when it's very long), or 0 with only room for the flag.
+    struct MarkerLabel { Marker marker; double x, full, width; };
+    std::vector<MarkerLabel> markerLabels(const Project& project) const;
+    /// The whole name of the marker under a point on the ruler, when it's drawn cut short.
+    QString markerTip(QPointF p) const;
 
     Controller& c_;
     QWidget* playhead_;

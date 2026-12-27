@@ -5,8 +5,8 @@ This is the prompt for building and maintaining **Editroom LX**: the Linux versi
 Never change `../Editroom/`: it is the reference. The step-by-step plan is in [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
 Mac baseline for the first port: `editroom@7b7b865` (version 1.0.3, build 4, 2026-11-25). Current baseline:
-`editroom@bc3d5ae` (version 1.3.7, build 38, 2026-12-12); see `docs/sync/`. LX takes the Mac's version number in
-each sync (LX 1.3.7 is Mac 1.3.7), with a fourth number for LX-only releases in between.
+`editroom@5749f1c` (version 1.7, build 48, 2026-12-26); see `docs/sync/`. LX takes the Mac's version number in
+each sync (LX 1.7 is Mac 1.7), with a fourth number for LX-only releases in between.
 
 ---
 
@@ -26,7 +26,9 @@ Match the Mac app in:
   ramps; transitions on several clips and their edges dragged on the timeline; titles with outline, shadow and
   tracking; captions with a shared look and their own Transform; track names; FCPXML export; export loudness with a
   true-peak limiter; Gemini in Magic through the Antigravity CLI; and an MCP server that answers while the window is
-  busy.
+  busy. Since 1.4 to 1.7: video scopes; playback speed; a choice of recording for files with several; Join Clips;
+  Reverse for several clips and as a group; tabs dragged into order; exports that carry on when frames stop coming; and
+  AI apps that open, start and save projects, each kept to its own tab.
 - **UI layout.** A title strip with the project tabs (and the export pill, Magic and Export), then the Media panel
   on the left (252 px, resizable 190–440), viewer in the middle, inspector on the right (320 px), timeline below
   (360 px, resizable); the panels' sizes are the same in every tab. The window opens at 1480×940 with a minimum of 1080×680,
@@ -150,7 +152,7 @@ Apple's aesthetics model (LX uses the nearest open model, labelled as an approxi
 
 ## Keeping in sync with the Mac
 
-The Mac app moves fast (624 commits by 1.3.7). LX follows it in **syncs**:
+The Mac app moves fast (683 commits by 1.7). LX follows it in **syncs**:
 
 1. Find what changed since the last synced Mac commit (`git -C ../Editroom log <last>..HEAD`).
 2. Port each change, or list it as deferred or skipped with a reason.

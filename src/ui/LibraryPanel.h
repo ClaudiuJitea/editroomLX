@@ -62,13 +62,20 @@ private:
     void openFolder(const QString& folder);
     void assetMenu(const Item& it, QPoint at);
     void folderMenu(const Item& it, QPoint at);
+    /// How wide the whole panel is, whether or not its scroll bar is showing.
+    double panelWidth() const;
     double thumbWidth() const;
+    double gridWidth() const;
     Controller& c_;
     QString search_;
     std::vector<Item> items_;
     std::optional<size_t> hover_;
     /// Hover-scrubbing a video's picture: where across it, 0…1.
     std::optional<double> scrub_;
+    /// The item it's over, and the frame there: the viewer's, shown by both at once.
+    Uuid scrubbed_;
+    QImage scrubFrame_;
+    void endScrub();
     QPointF press_;
     std::optional<size_t> pressed_;
     bool layingOut_ = false;

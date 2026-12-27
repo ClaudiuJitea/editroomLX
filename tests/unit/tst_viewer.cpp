@@ -4,6 +4,8 @@
 #include "ui/PreviewPanel.h"
 #include "ui/Theme.h"
 #include "ui/HdrScreens.h"
+#include "ui/TransportFit.h"
+#include "ui/VideoScopesPanel.h"
 #include <QScreen>
 #include <QApplication>
 #include <QFile>
@@ -13,6 +15,7 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTest>
+#include "rendering/CpuRenderer.h"
 
 using namespace er;
 
@@ -159,6 +162,143 @@ private slots:
         QVERIFY(m().viewerOnly());
         m().toggleViewerFullScreen();
         QCOMPARE(spy.count(), 2);
+    }
+
+    /// The Mac's PLAYBACK BAR: at every width what's left fits, more goes as it narrows, and at its narrowest the time,
+    /// Play and Full Screen still have room.
+    void playbackBar() {
+        using namespace TransportFit;
+        for (const bool speed : {false, true}) {
+            std::vector<Part> order;
+            for (const Part p : TransportFit::parts) if (p != Part::speed || speed) order.push_back(p);
+            size_t last = 0;
+            for (double w = 1000; w >= 288; --w) {
+                const auto out = hidden(w, 140, 100, 50, true, speed);
+                auto gone = out;
+                if (!speed) gone.erase(Part::speed);
+                QVERIFY(needed(out, 140, 100, 50) <= w);
+                QVERIFY(gone.size() >= last);
+                QVERIFY(gone == std::set<Part>(order.begin(), order.begin() + long(gone.size())));
+                last = gone.size();
+            }
+            QCOMPARE(last, order.size());
+            QVERIFY(needed(speed ? std::set<Part>{} : std::set<Part>{Part::speed}, 140, 100, 50) <= 1000);
+        }
+    }
+
+    /// The bar itself, as the viewer is made narrower: nothing shown overlaps anything else or leaves the bar, and the
+    /// playback buttons are in the middle while there's room.
+    void barAtEveryWidth() {
+        auto tip = [this](const QString& t) -> QWidget* {
+            for (auto* w : panel->findChildren<QWidget*>()) if (w->toolTip() == t) return w;
+            return nullptr;
+        };
+        QWidget* play = tip(QStringLiteral("Play / Pause (Space)"));
+        QVERIFY(play);
+        QWidget* bar = play->parentWidget();
+        const QSize was = panel->size();
+        for (const double speed : {1.0, 1.5}) {
+            m().setPlaybackSpeed(speed);
+            for (int w = 1000; w >= 320; w -= 7) {
+                panel->resize(w, 600);
+                settle();
+                std::vector<QRect> boxes;
+                for (QObject* o : bar->children())
+                    if (auto* c = qobject_cast<QWidget*>(o); c && !c->isHidden()) boxes.push_back(c->geometry());
+                std::sort(boxes.begin(), boxes.end(), [](const QRect& a, const QRect& b) { return a.left() < b.left(); });
+                QVERIFY(boxes.front().left() >= 16 && boxes.back().right() < w - 16 + 1);
+                for (size_t i = 1; i < boxes.size(); ++i)
+                    QVERIFY2(boxes[i].left() > boxes[i - 1].right() - 1, qPrintable(QStringLiteral("width %1: %2 over %3").arg(w).arg(boxes[i].left()).arg(boxes[i - 1].right())));
+                if (w > 900) QVERIFY(std::abs(play->geometry().center().x() - w / 2) <= 1);
+                QVERIFY(!play->isHidden() && !tip(QStringLiteral("Click to type a time"))->isHidden());
+                QVERIFY(!tip(QStringLiteral("Full Screen Viewer (F)"))->isHidden());
+            }
+        }
+        // The speed shows only when it isn't normal; a click makes it normal again.
+        panel->resize(was);
+        settle();
+        QWidget* chip = tip(QStringLiteral("Playback Speed: click for normal speed"));
+        QVERIFY(chip && chip->isVisible());
+        QTest::mouseClick(chip, Qt::LeftButton);
+        settle();
+        QCOMPARE(m().playbackSpeed(), 1.0);
+        QVERIFY(!chip->isVisible());
+    }
+
+    /// The Mac's SCOPES: where black, white and red fall in each trace.
+    void scopeTraces() {
+        auto lit = [](const QImage& i, int x, int y) { return qGray(i.pixel(x, y)) > 40; };
+        auto points = [](std::function<std::array<int, 3>(int)> colour) {
+            std::vector<uint8_t> p(size_t(ER_SCOPE_W * ER_SCOPE_H * 4), 255);
+            for (int y = 0; y < ER_SCOPE_H; ++y)
+                for (int x = 0; x < ER_SCOPE_W; ++x)
+                    for (int k = 0; k < 3; ++k) p[size_t((y * ER_SCOPE_W + x) * 4 + k)] = uint8_t(colour(x)[size_t(k)]);
+            return p;
+        };
+        for (const bool hdr : {false, true}) {
+            // Black on the left, white on the right; then all red.
+            const auto halves = VideoScopes::read(points([](int x) { return x < 128 ? std::array<int, 3>{0, 0, 0} : std::array<int, 3>{255, 255, 255}; }), hdr);
+            QVERIFY(halves);
+            QVERIFY(lit(halves->waveform, 10, 255) && lit(halves->waveform, 245, 0));
+            QVERIFY(!lit(halves->waveform, 10, 0) && !lit(halves->waveform, 245, 255));
+            QVERIFY(lit(halves->vectorscope, 128, 127));
+            const auto red = VideoScopes::read(points([](int) { return std::array<int, 3>{255, 0, 0}; }), hdr);
+            const QPointF at = VideoScopes::target(255, 0, 0, hdr);
+            QVERIFY(lit(red->parade, 40, 0) && lit(red->parade, 125, 255) && lit(red->parade, 210, 255) && !lit(red->parade, 125, 0));
+            QVERIFY(lit(red->vectorscope, int(std::lround(at.x() * 255)), int(std::lround(at.y() * 255))));
+            QVERIFY(!lit(red->vectorscope, 128, 127));
+            QVERIFY(at.y() < 0.01 && at.x() < 0.45);
+        }
+        QVERIFY(!VideoScopes::read({}, false));
+    }
+
+    /// Shown beside the picture, they follow the frame; hidden, over a file from Media, or with only the viewer up,
+    /// nothing is read or kept.
+    void scopesFollowTheFrame() {
+        auto* scopes = panel->findChild<VideoScopesPanel*>();
+        QVERIFY(scopes && scopes->isHidden());
+        QVERIFY(!c->scopes().traces());
+        settle();
+        const QRectF alone = panel->viewer()->picture();
+        m().seek(1);
+        QTRY_VERIFY(std::abs(c->engine().shownTime() - 1) < 0.05);
+        m().setShowScopes(true);
+        settle();
+        QVERIFY(scopes->isVisible());
+        QCOMPARE(scopes->width(), 240);
+        const QRectF beside = panel->viewer()->picture();
+        QVERIFY2(beside.width() < alone.width(), qPrintable(QStringLiteral("%1, was %2; viewer %3, panel %4").arg(beside.width()).arg(alone.width()).arg(panel->viewer()->width()).arg(panel->width())));
+        QTRY_VERIFY(c->scopes().traces());
+        const QImage first = c->scopes().traces()->waveform.copy();
+        // Another frame: the last one asked for is always read, however quickly they came.
+        QSignalSpy spy(&c->scopes(), &VideoScopes::changed);
+        for (int i = 0; i < 6; ++i) m().seek(2 + i * 0.1);
+        QTRY_VERIFY(c->scopes().traces()->waveform != first);
+        QTRY_VERIFY(std::abs(c->engine().shownTime() - 2.5) < 0.05);
+        QTest::qWait(200);
+        const auto points = CpuRenderer::scopePoints(describeFrame(*c->engine().plan(), c->engine().shownTime(), c->media().provider(4096)));
+        // The frame on screen, not the one before: nearly the CPU's own trace of it (the GPU's levels can be one out).
+        auto apart = [](const QImage& a, const QImage& b) {
+            double sum = 0;
+            for (int y = 0; y < a.height(); ++y)
+                for (int x = 0; x < a.width(); ++x) sum += std::abs(qGray(a.pixel(x, y)) - qGray(b.pixel(x, y)));
+            return sum / (a.width() * a.height());
+        };
+        const QImage expected = VideoScopes::read(points, false)->waveform;
+        const double off = apart(c->scopes().traces()->waveform, expected), before = apart(first, expected);
+        QVERIFY2(off < before / 4, qPrintable(QStringLiteral("%1 from the frame's own, %2 from the last one's").arg(off).arg(before)));
+        QVERIFY(spy.count() <= 7);
+        // Only the viewer up: put away.
+        m().toggleViewerFullScreen();
+        settle();
+        QVERIFY(scopes->isHidden() && !c->scopes().traces());
+        m().toggleViewerFullScreen();
+        QTRY_VERIFY(scopes->isVisible() && c->scopes().traces());
+        m().setShowScopes(false);
+        settle();
+        QVERIFY(scopes->isHidden() && !c->scopes().traces());
+        QTest::qWait(150);
+        QVERIFY(!c->scopes().traces());
     }
 
     /// The viewer follows its screen's HDR switch (HdrScreens): on, an HDR project goes to an HDR swapchain where

@@ -6,6 +6,7 @@
 // to Codex (`~/.codex/config.toml`) for people's own sessions.
 #pragma once
 #include <QElapsedTimer>
+#include <QTimer>
 #include <cmath>
 #include "MagicMentions.h"
 #include "MCPServer.h"
@@ -52,12 +53,13 @@ public:
     /// The tab in front (Magic works on it; switching tabs waits while it does).
     void setController(Controller& c) { if (!running()) c_ = &c; }
     QString status() const { return status_; }
+    const QString& activity() const { return activity_; }
     /// The AI working now (or last).
     Kind kind() const { return kind_; }
-    /// "Opus 5.5 · Low": the model and how hard it thinks (MagicAgent.modelLabel).
+    /// "Opus 5.6 · Low": the model and how hard it thinks (MagicAgent.modelLabel).
     QString modelLabel(Kind k) const;
     static QString effortName(const QString& e);
-    /// The last run's model and how long it took, for the note: "Opus 5.5 · Low · 54s".
+    /// The last run's model and how long it took, for the note: "Opus 5.6 · Low · 54s".
     QString detail() const { return QStringLiteral("%1 · %2s").arg(runDetail_).arg(int(std::round(lastSeconds_))); }
     /// Editroom's connection is open to AI apps and this one has Editroom added (MagicAgent.connected).
     bool connected(Kind k) const;
@@ -85,6 +87,10 @@ private:
     void signIn(const QString& request, Kind k, bool again);
     void askToSignInToAntigravity();
     static QString doing(const QString& tool);
+    /// What the latest tool call is doing ("looking at karaoke", "placing boat_wide"), said in place of the stage while
+    /// it's fresh; a moment after the call is done, back to the stage unless another has started.
+    QString activity_;
+    QTimer activityOver_;
     Controller* c_;
     MCPServer& server_;
     QProcess* process_ = nullptr;

@@ -41,9 +41,14 @@ public:
     void setStatus(QWidget* w);
     /// Places the accessory again (after the status changed width or was shown or hidden).
     void placeAccessory();
-    /// The ⋯ at the right of the header (SectionMenu: Copy, Paste, Reset, Remove), filled as it opens.
-    void setMenu(std::function<void(QMenu*)> fill);
+    /// The ⋯ at the right of the header (SectionMenu: Copy, Paste, Reset, Remove), filled as it opens, and the trash
+    /// beside it when the effect can be removed. Both show while the pointer is anywhere over the section.
+    void setMenu(std::function<void(QMenu*)> fill, std::function<void()> remove = {});
+protected:
+    void enterEvent(QEnterEvent*) override { showActions(true); }
+    void leaveEvent(QEvent*) override { showActions(false); }
 private:
+    void showActions(bool on);
     void toggle();
     void sync();
     QWidget* accessory_ = nullptr;
@@ -53,7 +58,8 @@ private:
     QWidget* content_;
     QVBoxLayout* body_;
     QAbstractButton* action_ = nullptr;
-    QAbstractButton* menu_ = nullptr;
+    /// The trash and the ⋯.
+    QWidget* actions_ = nullptr;
     QHBoxLayout* top_ = nullptr;
     bool collapsed_;
     bool marked_;
@@ -66,6 +72,8 @@ class GlyphMenuButton : public QAbstractButton {
     Q_OBJECT
 public:
     enum class Glyph { plus, ellipsis, ellipsisVertical };
+    /// Quieter, with nothing drawn behind it (a section's).
+    bool plain = false;
     GlyphMenuButton(Glyph g, const QString& tip, std::function<void(QMenu*)> fill, QWidget* parent = nullptr);
     QSize sizeHint() const override { return {24, 24}; }
     /// Whether opening it would show anything.
@@ -77,6 +85,18 @@ protected:
 private:
     Glyph glyph_;
     std::function<void(QMenu*)> fill_;
+};
+
+/// The trash in a section's header: Remove <section>, the same undoable edit as Remove Effect in its menu.
+class TrashButton : public QAbstractButton {
+    Q_OBJECT
+public:
+    TrashButton(const QString& title, std::function<void()> run, QWidget* parent = nullptr);
+    QSize sizeHint() const override { return {18, 16}; }
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void enterEvent(QEnterEvent*) override { update(); }
+    void leaveEvent(QEvent*) override { update(); }
 };
 
 /// A menu item that runs after the menu has closed (so a change that rebuilds the Inspector doesn't pull the menu

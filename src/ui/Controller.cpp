@@ -2,6 +2,8 @@
 #include "Alert.h"
 #include "audio/AudioPlan.h"
 #include "model/MediaFolders.h"
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QGuiApplication>
 #include <QPointer>
@@ -30,6 +32,7 @@ Controller::Controller(QObject* parent) : QObject(parent) {
     sourcePreview_ = std::make_unique<SourcePreview>(media_);
     model_ = std::make_unique<EditorModel>(this);
     connect(engine_.get(), &PlaybackEngine::frameReady, this, &Controller::frame);
+    connect(engine_.get(), &PlaybackEngine::scopesRead, &scopes_, &VideoScopes::update);
     connect(engine_.get(), &PlaybackEngine::ended, model_.get(), &EditorModel::engineEnded);
     // Waveforms and reversed sound arriving change what's heard (ducking, reversed clips): rebuild.
     connect(sound_.get(), &SoundStore::waveformReady, model_.get(), [this] { model_->setNeedsRebuild(); });
@@ -39,8 +42,8 @@ Controller::Controller(QObject* parent) : QObject(parent) {
     tick_.setInterval(16);
     connect(&tick_, &QTimer::timeout, this, &Controller::tick);
     if (model_->audioScrub()) scrubber_.warmUp();
-    engine_->setScrubFrames([this](const Uuid& id, double t) { return scrubCache_.frame(id, t); },
-                            [this](const Uuid& id) { return scrubCache_.has(id); });
+    engine_->setScrubFrames([this](const Uuid& id, double t, bool backwards) { return scrubCache_.frame(id, t, backwards); },
+                            [this](const Uuid& id, double t, bool backwards) { return scrubCache_.frameTime(id, t, backwards).has_value(); });
     connect(&media_, &MediaStore::visualChanged, this, [this] { makeScrubFrames(model_->project()); });
     // What's said, for captions, Magic and Media search: read through the media store, and when one is ready the
     // captions waiting for it appear.
@@ -50,10 +53,10 @@ Controller::Controller(QObject* parent) : QObject(parent) {
     connect(&scenes_, &SceneTagStore::modelInstalled, this, [this] { makeSceneTags(model_->project()); });
     // New tags: Media search may find more.
     connect(&scenes_, &SceneTagStore::changed, this, &Controller::importChanged);
-    sourcePreview_->quick = [this](const Uuid& id, double t) -> std::optional<QImage> {
-        auto f = scrubCache_.frame(id, t);
+    sourcePreview_->quick = [this](const Uuid& id, double t, bool backwards, bool prefetch) -> std::optional<QImage> {
+        auto f = scrubCache_.frame(id, t, backwards, prefetch);
         if (!f) return std::nullopt;
-        const MediaRuntime* rt = media_.runtime(id);
+        const auto rt = media_.runtimeHeld(id);
         f->orientation = rt ? rt->orientation : 1;
         return Thumbnails::fit(*f, SourceColor::standard, 1920);
     };
@@ -106,8 +109,9 @@ void Controller::rebuild(const Project& p, double playhead) {
     sound_->warm(p.assets);
     engine_->rebuild(p, playhead);
     makeScrubFrames(p);
+    if (const auto plan = engine_->plan()) scrubCache_.prepare(*plan, playhead);
     // A few seconds on, so opening a project stays quick.
-    QTimer::singleShot(3000, this, [this] { makeTranscripts(model_->project()); });
+    QTimer::singleShot(3000, this, [this] { studyMedia(model_->project()); makeTranscripts(model_->project()); });
     if (model_->audioScrub()) prepareScrubber();
 }
 
@@ -116,7 +120,7 @@ static double steadyNow() { return std::chrono::duration<double>(std::chrono::st
 void Controller::tick() {
     model_->tick();
     const Project& p = model_->project();
-    auto waveforms = [this](const Uuid& id) { return sound_->waveform(id, false); };
+    auto waveforms = [this](const Clip& c) { return sound_->waveform(c, false); };
     std::map<Uuid, MeterReading> before = meters_.tracks();
     const MeterReading masterBefore = meters_.master();
     // While scrubbing with sound, the meters show what's being heard.
@@ -148,8 +152,16 @@ void Controller::prepareScrubber() {
         const bool isolates = std::any_of(audio.clips.begin(), audio.clips.end(), [&](const Clip& c) {
             return c.assetID == a.id && c.voiceIsolation && c.voiceIsolation->on;
         });
-        print.append(a.id.toString() + (rt ? u'1' : u'0') + (sound_->reversed(a.id) ? u'1' : u'0') +
+        print.append(a.id.toString() + (rt ? u'1' : u'0') + (sound_->hasReversed(a.id) ? u'1' : u'0') +
                      (isolates && !sound_->isolationProgress(a.id) && sound_->isolated(a.id) ? u'1' : u'0'));
+    }
+    // Clips playing another of their file's recordings: that one's own reversed sound and stems.
+    for (const auto& c : audio.clips) {
+        if (c.recording.value_or(0) <= 0) continue;
+        const Uuid id = media_.soundID(c);
+        const bool isolates = c.voiceIsolation && c.voiceIsolation->on;
+        print.append(id.toString() + (sound_->hasReversed(id) ? u'1' : u'0') +
+                     (isolates && !sound_->isolationProgress(id) && sound_->isolated(id) ? u'1' : u'0'));
     }
     scrubber_.prepare(p, sound_->sources(), qHash(QJsonDocument(print).toJson(QJsonDocument::Compact)));
 }
@@ -165,7 +177,16 @@ void Controller::audioScrubChanged(bool on) {
     }
 }
 
-void Controller::seek(double t, bool fast) { engine_->seek(t, fast); }
+void Controller::seek(double t) {
+    engine_->seek(t);
+    prepareScrub(t);
+}
+
+/// What a drag from here would need, before one starts.
+void Controller::prepareScrub(double t) {
+    if (engine_->isPlaying()) return;
+    if (const auto plan = engine_->plan()) scrubCache_.prioritize(*plan, std::clamp(t, 0.0, engine_->duration()));
+}
 bool Controller::showScrubFrame(double t) { return engine_->showScrubFrame(t); }
 
 bool Controller::offerSpeechModel() {
@@ -205,6 +226,12 @@ void Controller::makeTranscript(const Uuid& asset, bool soon) {
     if (!path.isEmpty()) transcripts_.make(path, soon);
 }
 
+void Controller::wantTranscript(const Uuid& sound) {
+    const QString path = media_.soundPath(sound);
+    if (path.isEmpty() || !Transcripts::available() || transcripts_.state(path)) return;
+    QTimer::singleShot(0, this, [this, path] { transcripts_.make(path, true); });
+}
+
 void Controller::makeTranscripts(const Project& p) {
     if (!Transcripts::available()) return;
     for (const auto& a : p.assets) {
@@ -218,7 +245,7 @@ void Controller::makeScrubFrames(const Project& p) {
     for (const auto& a : p.assets) {
         if (a.kind != MediaKind::video || scrubCache_.has(a.id)) continue;
         const MediaRuntime* rt = media_.runtime(a.id);
-        if (rt && rt->color == SourceColor::standard && !media_.looksOffline(a)) scrubCache_.make(a.id, media_.readPath(a), a.duration);
+        if (rt && rt->color == SourceColor::standard && !media_.looksOffline(a)) scrubCache_.add(a.id, media_.readPath(a), a.duration);
     }
     // Once a file is open, what it shows too.
     makeSceneTags(p);
@@ -229,6 +256,18 @@ void Controller::makeSceneTags(const Project& p) {
     for (const auto& a : p.assets) {
         if (a.kind == MediaKind::audio || media_.looksOffline(a) || !media_.runtime(a.id)) continue;
         scenes_.make(media_.readPath(a), a.kind == MediaKind::video, a.duration);
+    }
+}
+
+void Controller::studyMedia(const Project& p) {
+    if (!study) return;
+    for (const auto& a : p.assets) {
+        const MediaRuntime* rt = media_.runtime(a.id);
+        if (!rt || media_.looksOffline(a)) continue;
+        // A song (sound only, 8 seconds or more): its tempo and beats, ready for Magic.
+        const bool song = a.kind == MediaKind::audio;
+        if (song && !(a.hasAudio && a.duration >= 8)) continue;
+        study(media_.readPath(a), a.kind == MediaKind::image, rt->orientation, song);
     }
 }
 
@@ -254,35 +293,63 @@ void Controller::downloadSceneModel() {
                               emit importChanged();
                           });
 }
-void Controller::play() { engine_->play(); }
-void Controller::pause() { engine_->pause(); }
+void Controller::play(double from) { engine_->play(from); }
+void Controller::pause() {
+    engine_->pause();
+    prepareScrub(engine_->currentTime());
+}
 double Controller::currentTime() const { return engine_->currentTime(); }
 bool Controller::engineEmpty() const { return engine_->isEmpty(); }
 void Controller::setLoopSpan(std::optional<Range> span) { engine_->setLoopSpan(span); }
+void Controller::setPlaybackRate(double rate) { engine_->setPlaybackRate(rate); }
 void Controller::setTrackLevels(const std::map<Uuid, double>& levels) { engine_->setTrackLevels(levels); }
 std::optional<Transcript> Controller::transcript(const Uuid& asset) const { return media_.transcript(asset); }
 void Controller::prepareReversedAudio(const Uuid& asset) { sound_->prepareReversed(asset); }
 
 std::optional<double> Controller::envelopeDB(const Clip& c) const {
     if (!c.assetID) return std::nullopt;
-    const Waveform* w = sound_->waveform(*c.assetID, false);
+    const auto w = sound_->waveform(c, false);
     return w ? AudioLevels::envelopeDB(c, w->peaks, w->peaksPerSecond) : std::nullopt;
 }
 
 std::optional<double> Controller::peakDB(const Clip& c) const {
     if (!c.assetID) return std::nullopt;
-    const Waveform* w = sound_->waveform(*c.assetID, false);
+    const auto w = sound_->waveform(c, false);
     return w ? AudioLevels::peakDB(c, w->peaks, w->peaksPerSecond) : std::nullopt;
 }
 
 void Controller::expect(const std::vector<MediaAsset>& assets) {
     media_.expect(assets);
+    ++loading_;
     // The project's files open in the background; the player rebuilds as they come.
     std::vector<MediaAsset> copy = assets;
     (void)QtConcurrent::run([this, copy] {
         media_.restore(copy);
-        QMetaObject::invokeMethod(model_.get(), [this] { model_->setNeedsRebuild(); emit importChanged(); syncFolders(); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(model_.get(), [this] { --loading_; model_->setNeedsRebuild(); emit importChanged(); syncFolders(); }, Qt::QueuedConnection);
     });
+}
+
+void Controller::letGo(std::unique_ptr<Controller> c) {
+    if (!c || c->uses_ == 0) return;
+    c->closed_ = true;
+    c.release();
+}
+
+bool Controller::finishedLoading(double seconds) {
+    const Use use(*this);
+    QElapsedTimer t;
+    t.start();
+    while (loading_ > 0) {
+        if (closed_ || t.elapsed() >= seconds * 1000) return false;
+        QEventLoop loop;
+        QTimer::singleShot(20, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    return true;
+}
+
+void Controller::endSourcePreview(bool all) {
+    if (all) sourcePreview_->clear(); else sourcePreview_->endHover();
 }
 
 int Controller::alert(const QString& message, const QString& info, const QStringList& buttons) {

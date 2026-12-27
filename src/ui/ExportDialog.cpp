@@ -318,7 +318,7 @@ void ExportPreviewPlayer::pause() {
 void ExportPreviewPlayer::seek(double fraction) {
     if (!ready_ || duration_ <= 0 || !engine_) return;
     progress_ = std::clamp(fraction, 0.0, 1.0);
-    engine_->seek(progress_ * duration_, playing_);
+    engine_->seek(progress_ * duration_);
     emit changed();
 }
 
@@ -677,6 +677,8 @@ void ExportDialog::refreshSummary() {
         v->addSpacing(-4);
         line(QStringLiteral("film"), QStringLiteral("%1 video tracks · %2 clips").arg(out.videoTracks.size()).arg(vClips));
         line(QStringLiteral("waveform"), QStringLiteral("%1 audio tracks · %2 clips").arg(out.audioTracks.size()).arg(aClips));
+        if (std::any_of(out.clips.begin(), out.clips.end(), [](const Clip& c) { return c.recording.has_value(); }))
+            line(QStringLiteral("exclamationmark.triangle"), QStringLiteral("Recording choices aren't included: pick them again in the other app"));
         line(QStringLiteral("slider.horizontal.3"), QStringLiteral("Cuts, transforms, speed, dissolves, audio levels%1")
                                                        .arg(markers > 0 ? QStringLiteral(", %1 markers").arg(markers) : QString()));
         v->addStretch();

@@ -37,7 +37,7 @@ inline constexpr double maxSeconds = 2.6;
 /// A pause this long starts a new caption.
 inline constexpr double pause = 0.5;
 
-using TranscriptFor = std::function<std::optional<Transcript>(const MediaAsset&)>;
+using TranscriptFor = std::function<std::optional<Transcript>(const Clip&)>;
 std::vector<CaptionBlock> blocks(const Project& project, const TranscriptFor& transcript);
 } // namespace CaptionLayout
 

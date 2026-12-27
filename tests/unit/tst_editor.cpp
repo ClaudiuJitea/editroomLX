@@ -43,6 +43,168 @@ private slots:
         QCOMPARE(m.magicHistory()[0].text, QStringLiteral("prompt 24"));
     }
 
+    /// The Mac's MULTI REVERSE: every picked clip (and its sound) in place, or the whole stretch mirrored as a group.
+    void multiReverse() {
+        Project p;
+        const MediaAsset film = asset("reverse.mp4");
+        p.assets = {film};
+        for (const auto& [start, length] : {std::pair(2.0, 3.0), std::pair(6.0, 1.0)}) {
+            const Uuid link = newUuid();
+            for (const Track* t : {&p.videoTracks[0], &p.audioTracks[0]}) {
+                Clip x(t->id, t->kind == TrackKind::video ? ClipKind::video : ClipKind::audio, start, length, 1);
+                x.assetID = film.id;
+                x.linkID = link;
+                p.clips.push_back(x);
+            }
+        }
+        auto starts = [](const EditorModel& m) { std::vector<double> v; for (const auto& x : m.project().clips) v.push_back(x.start); return v; };
+        auto from = [](const EditorModel& m) { std::vector<double> v; for (const auto& x : m.project().clips) v.push_back(x.sourceStart); return v; };
+        auto back = [](const EditorModel& m) { std::vector<bool> v; for (const auto& x : m.project().clips) v.push_back(x.playsBackwards()); return v; };
+        using D = std::vector<double>;
+        using B = std::vector<bool>;
+        EditorModel m;
+        m.load(p);
+        m.setSelection({p.clips[0].id, p.clips[1].id, p.clips[2].id});
+        QCOMPARE(m.reverseTitle(), QStringLiteral("Reverse"));
+        m.reverseSelection();
+        QCOMPARE(back(m), B(4, true));
+        QCOMPARE(starts(m), (D{2, 2, 6, 6}));
+        QCOMPARE(from(m), (D{6, 6, 8, 8}));
+        QCOMPARE(m.reverseTitle(), QStringLiteral("Play Forwards"));
+        m.reverseSelection();
+        QVERIFY(m.project().clips == p.clips);
+        QVERIFY(m.canReverseAsGroup());
+        m.reverseSelection(true);
+        QCOMPARE(starts(m), (D{4, 4, 2, 2}));
+        QCOMPARE(back(m), B(4, true));
+        m.undo();
+        QVERIFY(m.project().clips == p.clips);
+        // Something else in the stretch: not as a group.
+        p.clips.push_back(Clip(p.videoTracks[0].id, ClipKind::solid, 5, 1));
+        m.load(p);
+        m.setSelection({p.clips[0].id, p.clips[1].id, p.clips[2].id, p.clips[3].id});
+        QVERIFY(!m.canReverseAsGroup());
+        // One of them reversed already, its sound's track locked: each picked one turned over, the locked left alone.
+        p.clips[0].reversed = p.clips[1].reversed = true;
+        p.audioTracks[0].locked = true;
+        m.load(p);
+        m.setSelection({p.clips[0].id, p.clips[2].id});
+        QCOMPARE(m.reverseTitle(), QStringLiteral("Toggle Reverse"));
+        m.reverseSelection();
+        QCOMPARE(back(m), (B{false, true, true, false, false}));
+    }
+
+    /// The Mac's INSPECTOR PASTE: one clipboard for every section, a grade and all the properties; the last thing copied
+    /// goes onto every picked clip it fits, whether or not it has the effect.
+    void inspectorPaste() {
+        using S = EditorModel::ClipSection;
+        Project p;
+        p.videoTracks[1].locked = true;
+        const Uuid v = p.videoTracks[0].id;
+        Clip source(v, ClipKind::video, 0, 2);
+        source.grain = FilmGrain();
+        source.grain->amount = 73;
+        source.grain->size = 22;
+        source.grade = ColorGrade();
+        source.grade->exposure = 0.65;
+        source.hueSaturation = HueSaturation();
+        Clip plain(v, ClipKind::image, 2, 2);
+        plain.levels = LevelsAdjust();
+        Clip existing(v, ClipKind::video, 4, 2);
+        existing.grain = FilmGrain();
+        existing.grain->on = false;
+        const Clip solid(v, ClipKind::solid, 6, 2), title(v, ClipKind::text, 8, 2), locked(p.videoTracks[1].id, ClipKind::video, 0, 2),
+            audio(p.audioTracks[0].id, ClipKind::audio, 0, 2);
+        p.clips = {source, plain, existing, solid, title, locked, audio};
+        EditorModel m;
+        m.load(p);
+        auto now = [&m](const Clip& x) -> const Clip& { return *m.project().clip(x.id); };
+        m.setSelection({plain.id});
+        QVERIFY(!m.pasteableSection());
+        m.copySection(S::grain, source);
+        QVERIFY(m.pasteableSection() == S::grain);
+        m.pasteSection(S::grain);
+        QVERIFY(now(plain).grain == source.grain && !now(plain).grade);
+        m.undo();
+        m.copySection(S::grade, source);
+        m.setSelection({title.id, locked.id, audio.id});
+        QVERIFY(!m.pasteableSection());
+        m.setSelection({plain.id, existing.id, solid.id, title.id, locked.id, audio.id});
+        QVERIFY(m.pasteableSection() == S::grade && !m.hasSectionCopy(S::grain));
+        // Grain copied after Grade: an old Paste Grade does nothing.
+        m.copySection(S::grain, source);
+        QVERIFY(m.pasteableSection() == S::grain && !m.canPasteGrade());
+        m.pasteGrade();
+        QVERIFY(m.project().clips == p.clips);
+        m.pasteSection(S::grain);
+        for (const Clip* x : std::initializer_list<const Clip*>{&plain, &existing, &solid}) QVERIFY(now(*x).grain == source.grain);
+        for (const Clip* x : std::initializer_list<const Clip*>{&title, &locked, &audio}) QVERIFY(now(*x) == *x);
+        m.undo();
+        QVERIFY(m.project().clips == p.clips);
+        m.setSelection({plain.id, existing.id, solid.id});
+        m.copySection(S::grade, source);
+        m.pasteGrade();
+        QVERIFY(now(plain).grade == source.grade && now(existing).grade == source.grade && !now(solid).grade);
+        QVERIFY(!now(plain).hueSaturation && now(plain).levels == plain.levels);
+        // A whole grade: its Hue/Saturation too, and no Levels where it has none.
+        m.setSelection({source.id});
+        m.copyGrade();
+        m.setSelection({plain.id});
+        QVERIFY(m.canPasteGrade() && m.pasteableSection() == S::grade);
+        m.pasteSection(S::grade);
+        QVERIFY(!now(plain).levels && now(plain).hueSaturation == source.hueSaturation);
+        m.setSelection({source.id});
+        m.copyProperties();
+        m.setSelection({plain.id});
+        QVERIFY(m.canPasteProperties() && !m.pasteableSection() && !m.canPasteGrade());
+        m.pasteProperties();
+        QVERIFY(now(plain).grain == source.grain && now(plain).grade == source.grade);
+        m.undo();
+        Clip sound = audio;
+        sound.eq = Equalizer(-1, 2, 4);
+        m.copySection(S::equalizer, sound);
+        QVERIFY(!m.canPasteProperties() && !m.pasteableSection());
+        m.pasteProperties();
+        QVERIFY(!now(plain).grain);
+        m.setSelection({plain.id, audio.id});
+        m.pasteSection(S::equalizer);
+        QVERIFY(now(audio).eq == sound.eq && !now(plain).eq);
+    }
+
+    /// Join Clips is offered for two halves of the same take and puts them back as one, in one step; and a clip's
+    /// recording is one step too, for its sound only.
+    void joinAndRecording() {
+        Project p;
+        const MediaAsset film = asset("take.mp4");
+        p.assets = {film};
+        Clip x(p.videoTracks[0].id, ClipKind::video, 0, 4), s(p.audioTracks[0].id, ClipKind::audio, 0, 4);
+        x.assetID = s.assetID = film.id;
+        x.linkID = s.linkID = newUuid();
+        p.clips = {x, s};
+        EditorModel m;
+        m.load(p);
+        m.setSelection({x.id});
+        QVERIFY(!m.canJoinClips());
+        m.seek(1.5);
+        m.splitAtPlayhead();
+        QCOMPARE(m.project().clips.size(), size_t(4));
+        IdSet all;
+        for (const auto& c : m.project().clips) all.insert(c.id);
+        m.setSelection(all);
+        QVERIFY(m.canJoinClips());
+        m.joinClips();
+        QCOMPARE(m.project().clips.size(), size_t(2));
+        QCOMPARE(m.project().clip(x.id)->duration, 4.0);
+        m.undo();
+        QCOMPARE(m.project().clips.size(), size_t(4));
+        m.undo();
+        QVERIFY(m.project().clips == p.clips);
+        m.setRecording(1, {x.id, s.id});
+        QVERIFY(!m.project().clip(x.id)->recording && m.project().clip(s.id)->recording == 1);
+        m.setRecording(0, {s.id});
+        QVERIFY(m.project().clips == p.clips);
+    }
+
     // Magic's captions join the cut's undo step: one Undo takes both back.
     void captionUndo() {
         EditorModel m;
@@ -332,6 +494,63 @@ private slots:
         QCOMPARE(m.project().clips.back().trackID, m.project().videoTracks[1].id);
         QCOMPARE(EditorModel::standardFPS(29.97002997), 29.97);
         QCOMPARE(EditorModel::standardFPS(0), 30.0);
+    }
+
+    /// Turning Loop on or off while it plays is told to the sound at once, not at the next start.
+    void loopWhilePlaying() {
+        struct Host : EditorHost {
+            std::vector<std::optional<Range>> spans;
+            void setLoopSpan(std::optional<Range> r) override { spans.push_back(r); }
+        } host;
+        EditorModel m(&host);
+        m.load(solid(4));
+        m.setLoop(false);
+        m.play();
+        QVERIFY(m.isPlaying());
+        host.spans.clear();
+        m.setLoop(true);
+        QCOMPARE(host.spans.size(), size_t(1));
+        QVERIFY(host.spans[0] && host.spans[0]->start == 0 && std::abs(host.spans[0]->end - 4) < 1e-9);
+        m.setLoop(false);
+        QCOMPARE(host.spans.size(), size_t(2));
+        QVERIFY(!host.spans[1]);
+        m.pause();
+        host.spans.clear();
+        // Not playing: there's nothing to tell until it starts.
+        m.setLoop(true);
+        QVERIFY(host.spans.empty());
+        m.setLoop(false);
+    }
+
+    /// Skimming that ends before the exact frame was asked for leaves no late seek to where the mouse was.
+    void skimLeavesNothing() {
+        struct Host : EditorHost {
+            std::vector<double> seeks;
+            void seek(double t) override { seeks.push_back(t); }
+            bool showScrubFrame(double) override { return true; }
+        } host;
+        EditorModel m(&host);
+        m.setSkimming(true);
+        m.load(solid(4));
+        m.seek(1);
+        host.seeks.clear();
+        m.skim(3.0);
+        QVERIFY(host.seeks.empty());
+        // The mouse rests: the exact frame there.
+        QTRY_COMPARE_WITH_TIMEOUT(host.seeks, std::vector<double>{3.0}, 2000);
+        host.seeks.clear();
+        m.skim(2.0);
+        m.skim(std::nullopt);
+        QTest::qWait(300);
+        QCOMPARE(host.seeks, std::vector<double>{1.0});
+        QCOMPARE(m.playhead(), 1.0);
+    }
+
+private:
+    static Project solid(double length) {
+        Project p;
+        p.clips = {Clip(p.videoTracks[0].id, ClipKind::solid, 0, length)};
+        return p;
     }
 };
 

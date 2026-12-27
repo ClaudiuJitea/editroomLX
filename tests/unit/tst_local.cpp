@@ -243,7 +243,7 @@ private slots:
         auto ramp = LocalRamp::plan(QStringLiteral("add a slow-mo moment"), ptr, p);
         QVERIFY(ramp.plan && ramp.said.startsWith(QStringLiteral("Slowed a moment in the shot to 50%")));
         // Pauses: one stretch of talk in the middle of each shot's file part.
-        auto talk = [](const Uuid&) {
+        auto talk = [](const Clip&) {
             Transcript t;
             t.words = {{2.8, 3.2, QStringLiteral("hello")}, {3.3, 3.6, QStringLiteral("there")}};
             return std::optional<Transcript>(t);

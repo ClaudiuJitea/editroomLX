@@ -205,8 +205,25 @@ void MediaGrid::setSearch(const QString& s) {
     relayout();
 }
 
+static QScrollArea* scrollerOf(const QWidget* w) {
+    for (QWidget* up = w->parentWidget(); up; up = up->parentWidget()) if (auto* s = qobject_cast<QScrollArea*>(up)) return s;
+    return nullptr;
+}
+
+double MediaGrid::panelWidth() const {
+    const QScrollArea* s = scrollerOf(this);
+    return s ? s->width() : width() + 24;
+}
+
+/// How wide the thumbnails' grid is, with room always kept for the scroll bar. Otherwise the bar makes the thumbnails
+/// smaller, so they fit, so it goes, so they grow and it's back, over and over, until the app crashes.
+double MediaGrid::gridWidth() const {
+    const QScrollArea* s = scrollerOf(this);
+    return std::max(1.0, panelWidth() - 24 - (s ? s->verticalScrollBar()->sizeHint().width() : 0));
+}
+
 /// 64 points wide at the usual width, up to 104 as the panel is widened.
-double MediaGrid::thumbWidth() const { return std::min(104.0, std::max(64.0, 64 + (width() + 24 - 252) * 0.21)); }
+double MediaGrid::thumbWidth() const { return std::min(104.0, std::max(64.0, 64 + (panelWidth() - 252) * 0.21)); }
 
 /// The search: words in "quotes" are what's said in a clip; anything else is in its name.
 std::vector<MediaAsset> MediaGrid::shown(const std::vector<MediaAsset>& assets) const {
@@ -261,9 +278,10 @@ void MediaGrid::relayout() {
             if (auto t = c_.media().transcript(a.id)) it.said = t->snippet(ph.front(), true);
         items_.push_back(it);
     }
-    const double W = width();
+    const bool grid = mediaLayout() == MediaLayout::thumbnails;
+    const double W = grid ? gridWidth() : width();
     double y = 0;
-    if (mediaLayout() == MediaLayout::thumbnails) {
+    if (grid) {
         // LazyVGrid(.adaptive(minimum: 88), spacing 8), rows 10 apart.
         const int columns = std::max(1, int((W + 8) / (88 + 8)));
         const double tw = (W - 8.0 * (columns - 1)) / columns;
@@ -335,14 +353,8 @@ void MediaGrid::drawPicture(QPainter& p, const Item& it, bool compact) {
     p.fillRect(r, QColor(0, 0, 0, 128));
     const bool offline = c_.media().looksOffline(a);
     const bool scrubbing = hover_ && &items_[*hover_] == &it && scrub_;
-    QImage img;
-    if (scrubbing && a.kind == MediaKind::video) {
-        // Quantised so nearby positions share frames; until one is made, the poster stands in.
-        const double steps = 60;
-        const double t = std::max(0.0, std::min(a.duration - 0.05, std::round(*scrub_ * steps) / steps * a.duration));
-        img = c_.thumbnails().get(a, t, 240);
-        if (img.isNull()) img = c_.thumbnails().cached(a, t, 240);
-    }
+    // Until the first frame is read, the poster stands in.
+    QImage img = scrubbing ? scrubFrame_ : QImage();
     if (img.isNull() && a.kind != MediaKind::audio) img = a.kind == MediaKind::image ? c_.thumbnails().get(a, 0, 240) : c_.thumbnails().poster(a);
     if (!img.isNull()) {
         const double s = std::max(r.width() / img.width(), r.height() / img.height());
@@ -473,7 +485,7 @@ void MediaGrid::mouseMoveEvent(QMouseEvent* e) {
         auto* mime = new QMimeData;
         mime->setData(QLatin1String(kAssetMime), (QStringLiteral("editroom:") + ids.join(u',')).toUtf8());
         drag->setMimeData(mime);
-        c_.sourcePreview().clear();
+        endScrub();
         drag->exec(Qt::CopyAction);
         return;
     }
@@ -486,7 +498,15 @@ void MediaGrid::mouseMoveEvent(QMouseEvent* e) {
         // playback's colours.
         if (a.kind == MediaKind::video && !c_.media().looksOffline(a) && a.duration > 0 && it.picture.contains(pos)) {
             scrub = std::clamp((pos.x() - it.picture.left()) / std::max(1.0, it.picture.width()), 0.0, 1.0);
-            c_.sourcePreview().show(a, std::max(0.0, std::min(a.duration - 0.02, *scrub * a.duration)));
+            if (scrub_ && scrubbed_ != a.id) endScrub();
+            scrubbed_ = a.id;
+            const double time = std::min(*scrub * a.duration, std::max(0.0, a.duration - 1.0 / 60000));
+            c_.sourcePreview().hover(a, time, a.id, [this, id = a.id](const QImage& image) {
+                if (!scrub_ || scrubbed_ != id) return;
+                // As small as the tile, so drawing it as the pointer moves is quick.
+                scrubFrame_ = image.scaled(QSize(480, 480), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                update();
+            });
         }
         setToolTip(mediaLayout() == MediaLayout::list ? detailsOf(a) : QString());
     } else if (at) {
@@ -499,7 +519,7 @@ void MediaGrid::mouseMoveEvent(QMouseEvent* e) {
     } else {
         setToolTip(QString());
     }
-    if (scrub_ && !scrub) c_.sourcePreview().clear();
+    if (scrub_ && !scrub) endScrub();
     if (at != hover_ || scrub != scrub_) {
         hover_ = at;
         scrub_ = scrub;
@@ -508,9 +528,17 @@ void MediaGrid::mouseMoveEvent(QMouseEvent* e) {
 }
 
 void MediaGrid::leaveEvent(QEvent*) {
-    if (scrub_) c_.sourcePreview().clear();
+    endScrub();
     hover_.reset();
+    update();
+}
+
+/// The pointer left a video's picture: its tile and the viewer go back to what they were showing.
+void MediaGrid::endScrub() {
+    if (!scrub_) return;
     scrub_.reset();
+    scrubFrame_ = QImage();
+    c_.sourcePreview().endHover(scrubbed_);
     update();
 }
 

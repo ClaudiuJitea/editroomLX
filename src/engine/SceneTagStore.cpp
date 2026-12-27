@@ -2,6 +2,7 @@
 #include "ScrubCache.h"
 #include "audio/Waveform.h"
 #include "media/Decoder.h"
+#include "media/PlaybackGate.h"
 #include "media/Stills.h"
 #include "model/Json.h"
 #include <QCoreApplication>
@@ -303,6 +304,7 @@ SceneTagStore::~SceneTagStore() {
         std::lock_guard g(lock_);
         queue_.clear();
     }
+    stop_ = true;
     pool_.waitForDone();
 }
 
@@ -450,6 +452,8 @@ void SceneTagStore::next() {
         working_ = job.path;
     }
     pool_.start([this, job] {
+        PlaybackGate::waitUntilIdle(stop_);
+        if (stop_) return;
         auto result = job.isVideo ? seeVideo(job.path, job.duration) : seePhoto(job.path);
         QMetaObject::invokeMethod(this, [this, job, result] {
             bool saved = false;

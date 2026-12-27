@@ -6,6 +6,8 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <sys/stat.h>
 #include <vector>
 
 extern "C" {
@@ -125,13 +127,6 @@ bool keepsColour(const char* name, AVHWDeviceType hw, bool hevc) {
 
 namespace er {
 
-std::pair<int, int> frameDuration(double fps) {
-    const double rounded = std::round(fps);
-    if (std::abs(fps - rounded) < 0.001) return {1, int(rounded)};
-    // NTSC style rates: 23.976, 29.97, 59.94
-    return {1001, int(std::round(fps * 1.001)) * 1000};
-}
-
 struct MediaWriter::Impl {
     AVFormatContext* fmt = nullptr;
     AVCodecContext* venc = nullptr;
@@ -150,6 +145,8 @@ struct MediaWriter::Impl {
     bool headerWritten = false;
     bool hdr = false;
     QString path;
+    /// The file itself (its device and number), wherever its name goes.
+    std::optional<std::pair<dev_t, ino_t>> made;
 
     ~Impl() {
         av_frame_free(&vframe);
@@ -332,10 +329,14 @@ std::unique_ptr<MediaWriter> MediaWriter::open(const QString& path, const Writer
         if (why) *why = QStringLiteral("Nothing to export.");
         return nullptr;
     }
+    // A new file, never written over one that's there: an export left behind may still have that open.
+    QFile::remove(path);
     if (avio_open(&I.fmt->pb, p.constData(), AVIO_FLAG_WRITE) < 0) {
         if (why) *why = QStringLiteral("Couldn't create the file.");
         return nullptr;
     }
+    struct stat st;
+    if (::stat(p.constData(), &st) == 0) I.made = std::make_pair(st.st_dev, st.st_ino);
     AVDictionary* opts = nullptr;
     if (!wav) av_dict_set(&opts, "movflags", "+faststart", 0);
     const int r = avformat_write_header(I.fmt, &opts);
@@ -456,12 +457,20 @@ bool MediaWriter::finish() {
         ok = I.drain(I.venc, I.vst) && ok;
     }
     ok = av_write_trailer(I.fmt) >= 0 && ok;
+    // Written out to the disk's end: one that filled up only says so here.
+    if (I.fmt->pb) {
+        avio_flush(I.fmt->pb);
+        ok = I.fmt->pb->error >= 0 && ok;
+        ok = avio_closep(&I.fmt->pb) >= 0 && ok;
+    }
     return ok;
 }
 
 void MediaWriter::abort() {
     if (d->fmt && d->fmt->pb) avio_closep(&d->fmt->pb);
-    QFile::remove(d->path);
+    // Only this export's own file: by now there could be a newer one of the same name.
+    struct stat st;
+    if (d->made && ::stat(d->path.toUtf8().constData(), &st) == 0 && std::make_pair(st.st_dev, st.st_ino) == *d->made) QFile::remove(d->path);
 }
 
 QString MediaWriter::encoderName() const { return d->encoder.isEmpty() ? (d->aenc ? QString::fromLatin1(d->aenc->codec->name) : QString()) : d->encoder; }

@@ -51,11 +51,58 @@ std::optional<double> PlanLayer::wipe(double t) const {
 
 double PlanLayer::sourceTime(double t) const {
     if (!clock) return 0;
-    const double s = clock->source(t - 1e-4);
+    const double s = clock->source(t - cutTolerance);
     return reversed ? length - s : s;
 }
 
 // MARK: Build
+
+std::pair<int, int> CompositionBuilder::frameDuration(double fps) {
+    const double rounded = std::round(fps);
+    if (std::abs(fps - rounded) < 0.001) return {1, int(rounded)};
+    // NTSC style rates: 23.976, 29.97, 59.94, 119.88
+    return {1001, int(std::round(fps * 1.001)) * 1000};
+}
+
+// 60,000 ticks/s puts odd 23.976 and 119.88 frames between ticks. Every supported output frame is a whole number of
+// 120,000ths of a second.
+static constexpr long long videoTimescale = 120000;
+
+long long CompositionBuilder::frameCount(double duration, double fps) {
+    const auto [num, den] = frameDuration(fps);
+    const long long end = std::llround(duration * double(videoTimescale)) * den, frame = videoTimescale * num;
+    return end > 0 ? (end + frame - 1) / frame : 0;
+}
+
+namespace {
+/// Saved edits use frame / display fps (e.g. 29.97), while frames are asked for at frame * 1001 / 30000. Resolve both
+/// sides of a cut on the output clock.
+struct VideoGrid {
+    double fps;
+    std::pair<int, int> frame;
+    explicit VideoGrid(double f) : fps(f), frame(CompositionBuilder::frameDuration(f)) {}
+
+    double boundary(double t) const {
+        auto at = [&](double index) { return index * double(frame.first) / double(frame.second); };
+        const double exact = at(std::round(t * double(frame.second) / double(frame.first)));
+        // Include the same sliver describeFrame treats as the next layer.
+        if (t >= exact - PlanLayer::cutTolerance && t <= exact + PlanLayer::cutTolerance) return exact;
+        // The clocks drift farther apart on long timelines. Recognize edits snapped on the saved grid, leaving
+        // intentional subframe cuts alone.
+        const double index = std::round(t * fps);
+        return std::abs(t - index / fps) <= 1.0 / 60000 ? at(index) : t;
+    }
+
+    Clip aligned(const Clip& clip) const {
+        const double start = boundary(clip.start), end = boundary(clip.end());
+        if (!(end > start)) return clip;
+        Clip result = clip;
+        result.start = start;
+        result.duration = end - start;
+        return result;
+    }
+};
+} // namespace
 
 std::pair<int, int> CompositionBuilder::previewSize(const Project& project) {
     const double w = project.width, h = project.height;
@@ -87,7 +134,8 @@ std::optional<RenderPlan> CompositionBuilder::build(const Project& project, cons
     }
     plan.canvasW = int(cw);
     plan.canvasH = int(ch);
-    plan.duration = project.duration();
+    const VideoGrid grid(project.fps);
+    plan.duration = grid.boundary(project.duration());
     plan.fps = project.fps;
     if (!(plan.duration > 0)) return std::nullopt;
 
@@ -98,7 +146,7 @@ std::optional<RenderPlan> CompositionBuilder::build(const Project& project, cons
     for (const auto& track : project.videoTracks) {
         if (track.hidden) continue; // a hidden track adds nothing to the picture
         std::vector<Clip> clips;
-        for (const auto& c : project.clips) if (c.trackID == track.id) clips.push_back(c);
+        for (const auto& c : project.clips) if (c.trackID == track.id) clips.push_back(grid.aligned(c));
         std::stable_sort(clips.begin(), clips.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
         for (size_t index = 0; index < clips.size(); ++index) {
             const Clip& clip = clips[index];
@@ -203,7 +251,7 @@ std::optional<RenderPlan> CompositionBuilder::build(const Project& project, cons
     }
     // Captions: read from what's said in the captioned clips, unless the caption track is hidden.
     if (project.captions && !project.captions->hidden) {
-        auto blocks = CaptionLayout::blocks(project, [&](const MediaAsset& a) { return media.transcript(a.id); });
+        auto blocks = CaptionLayout::blocks(project, [&](const Clip& c) { return media.transcript(c); });
         plan.captions = CaptionRenderer::layers(blocks, project.captions->style);
     }
     QByteArray key = codec::compactBytes(SavedDocument{1, project, {}});
@@ -227,9 +275,11 @@ std::optional<RenderPlan> CompositionBuilder::build(const Project& project, cons
 
 // MARK: Frames
 
-FrameJob describeFrame(const RenderPlan& plan, double t, const FrameProvider& frames) {
+FrameJob describeFrame(const RenderPlan& plan, double time, const FrameProvider& frames) {
     FrameJob job;
-    job.time = t;
+    job.time = time;
+    // Just inside the incoming layer at a cut; the sources are read at `time` itself (PlanLayer::sourceTime).
+    const double t = time + PlanLayer::cutTolerance;
     const float W = float(plan.canvasW), H = float(plan.canvasH);
     std::map<uint64_t, int> sourceByKey;
     auto addSource = [&](const VideoFrame& f) -> int {

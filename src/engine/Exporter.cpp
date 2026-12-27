@@ -1,4 +1,5 @@
 #include "Exporter.h"
+#include "ExportFrames.h"
 #include "FCPXMLExporter.h"
 #include "MediaWriter.h"
 #include "media/Decoder.h"
@@ -14,10 +15,20 @@
 
 namespace er {
 
+qint64 steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& sound, GpuRenderer* gpu,
                        const ExportSettings& settings, const QString& path,
-                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel) {
+                       const std::function<void(double)>& progress, const std::atomic<bool>& cancel, std::atomic<qint64>* aliveAt) {
     ExportResult res;
+    auto alive = [&] { if (aliveAt) *aliveAt = steadyMs(); };
+    auto resting = [&] { if (aliveAt) *aliveAt = 0; };
+    resting();
+    auto cantRead = [](const QString& soundPath) {
+        return QStringLiteral("Export failed: “%1” can't be read.").arg(QFileInfo(SoundPath::split(soundPath).first).fileName());
+    };
     const auto t0 = std::chrono::steady_clock::now();
     Project project = settings.output(whole);
     if (settings.format == ExportSettings::Format::fcpxml) {
@@ -51,19 +62,25 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
             // over the ceiling, a true-peak limiter on the way out keeps them under it. The mix is read a stretch at a
             // time (never all at once), each round from the start.
             const double total = project.duration();
+            QString unread;
             auto measureWith = [&](double gainDB, std::optional<double> limit) -> std::optional<LoudnessMeter::Result> {
                 Mixer meter;
                 meter.setPlan(audio);
+                meter.setExact([&] { return cancel.load(); });
                 LoudnessMeter::Meter m(gainDB, limit);
                 for (double t = 0; t < total; t += 10) {
                     if (cancel) return std::nullopt;
+                    alive();
                     const auto mix = meter.renderRange(t, std::min(total, t + 10));
                     m.push(mix.data(), mix.size() / 2);
+                    if (!meter.failed().isEmpty()) { unread = meter.failed(); return std::nullopt; }
                 }
                 return m.finish();
             };
             const auto [g, l] = LoudnessMeter::targetGain(*settings.loudness, ceiling, equalized, measureWith);
             if (cancel) { res.cancelled = true; return res; }
+            if (!unread.isEmpty()) { res.error = cantRead(unread); return res; }
+            resting();
             audioGainDB = g;
             limitDB = l;
         }
@@ -72,7 +89,7 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
 
     WriterSettings ws;
     std::optional<RenderPlan> plan;
-    const auto fd = frameDuration(project.fps);
+    const auto fd = CompositionBuilder::frameDuration(project.fps);
     if (!wav) {
         BuildOptions o;
         o.renderW = w;
@@ -111,11 +128,14 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
 
     Mixer mixer;
     mixer.setPlan(audio);
+    mixer.setExact([&] { return cancel.load(); });
     const double duration = project.duration();
     const double frameSeconds = double(fd.first) / fd.second;
-    const long long frames = wav ? 0 : (long long)std::ceil(duration / frameSeconds - 1e-9);
+    // Audio can go on a little past the last video boundary: that doesn't make another (black) frame.
+    const long long frames = wav ? 0 : CompositionBuilder::frameCount(plan->duration, project.fps);
     const int limit = std::max(w, h);
-    auto provider = media.provider(std::max(limit, std::max(plan ? plan->canvasW : 0, plan ? plan->canvasH : 0)), true);
+    std::optional<ExportFrames> pictures;
+    if (plan) pictures.emplace(*plan, media, std::max(limit, std::max(plan->canvasW, plan->canvasH)), fd, frames, cancel, alive);
     long long audioFrames = 0;
     const long long totalAudio = (long long)std::llround(duration * 48000);
     const float audioGain = float(std::pow(10.0, audioGainDB / 20));
@@ -129,6 +149,8 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
             const int n = int(std::min<long long>(4800, until - audioFrames));
             std::vector<float> buf;
             mixer.render(double(audioFrames) / 48000, n, buf);
+            if (!mixer.failed().isEmpty()) return false;
+            alive();
             audioFrames += n;
             if (audioGain != 1) for (float& v : buf) v *= audioGain;
             if (!limiter) {
@@ -153,15 +175,19 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
         if (owed <= 0) return true;
         return writer->writeAudio(rest.data() + rest.size() - size_t(owed) * 2, int(owed));
     };
-    // The next frame is described (its pictures decoded) while this one renders and encodes.
-    auto describe = [&](long long k) { return describeFrame(*plan, double(k) * frameSeconds, provider); };
-    std::future<FrameJob> next;
-    if (frames > 0) next = std::async(std::launch::async, describe, 0);
+    auto stop = [&](const QString& why) {
+        writer->abort();
+        res.error = mixer.failed().isEmpty() ? why : cantRead(mixer.failed());
+        return res;
+    };
     double lastReported = -1;
+    alive();
     for (long long k = 0; k < frames; ++k) {
+        std::optional<FrameJob> next = pictures->next();
         if (cancel) { writer->abort(); res.cancelled = true; return res; }
-        FrameJob job = next.get();
-        if (k + 1 < frames) next = std::async(std::launch::async, describe, k + 1);
+        if (!next) return stop(pictures->error());
+        const FrameJob& job = *next;
+        alive();
         bool wrote;
         if (writer->isHDR()) {
             // Composed and packed as 10-bit (P010) on the GPU, one read back; the CPU does the same without one.
@@ -173,8 +199,9 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
             if (nv12.empty()) nv12 = CpuRenderer::renderNV12(job);
             wrote = writer->writeVideo(nv12.data(), k);
         }
-        if (!wrote) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
-        if (!writeAudioUntil(double(k + 1) * frameSeconds)) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
+        if (!wrote) return stop(QStringLiteral("The encoder stopped."));
+        alive();
+        if (!writeAudioUntil(double(k + 1) * frameSeconds)) return stop(QStringLiteral("The encoder stopped."));
         const double p = double(k + 1) / double(frames);
         if (p - lastReported >= 0.005) { lastReported = p; if (progress) progress(std::min(1.0, p)); }
         if (k == 0 && !job.pictures.empty()) {
@@ -184,11 +211,14 @@ ExportResult runExport(const Project& whole, MediaStore& media, SoundStore& soun
     // The sound (all of it, for WAV; the rest, for video).
     while (audioFrames < totalAudio && !audio.isEmpty()) {
         if (cancel) { writer->abort(); res.cancelled = true; return res; }
-        if (!writeAudioUntil(double(audioFrames + 48000) / 48000)) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
+        if (!writeAudioUntil(double(audioFrames + 48000) / 48000)) return stop(QStringLiteral("The encoder stopped."));
         if (wav && progress) progress(double(audioFrames) / std::max<long long>(1, totalAudio));
     }
-    if (!writeLimiterTail()) { writer->abort(); res.error = QStringLiteral("The encoder stopped."); return res; }
-    if (!writer->finish()) { res.error = QStringLiteral("Couldn't finish the file."); return res; }
+    if (cancel) { writer->abort(); res.cancelled = true; return res; }
+    if (!writeLimiterTail()) return stop(QStringLiteral("The encoder stopped."));
+    // Finishing moves the file's index to its start, which rewrites a big file: as long as that takes.
+    resting();
+    if (!writer->finish()) return stop(QStringLiteral("Couldn't finish the file."));
     if (settings.loudness && !audio.isEmpty()) {
         // What the file came out at, to say so (and whether the target was met), read a stretch at a time.
         if (auto dec = AudioDecoder::open(path, 48000)) {
@@ -228,20 +258,65 @@ ExportQueue::ExportQueue(MediaStore& media, SoundStore& sound, QObject* parent) 
     connect(&clearTimer_, &QTimer::timeout, this, [this] {
         if (!isBusy() && !holdOpen_) clearFinished();
     });
-    // Every 5 s: an export that has made no progress for 90 s has stalled, and is stopped and said so.
     watchdog_.setInterval(5000);
-    connect(&watchdog_, &QTimer::timeout, this, [this] {
-        if (!current()) { watchdog_.stop(); return; }
-        if (lastActivity_.msecsTo(QDateTime::currentDateTime()) >= 90000 && !stalled_) {
-            stalled_ = true;
-            cancel_ = true;
-        }
-    });
+    connect(&watchdog_, &QTimer::timeout, this, &ExportQueue::watch);
+}
+
+void ExportQueue::setPatience(double stall, double stop, int checkEveryMs) {
+    stallAfter_ = stall;
+    stopWithin_ = stop;
+    watchdog_.setInterval(checkEveryMs);
+}
+
+QString ExportQueue::Run::stalledMessage() const {
+    return QStringLiteral("Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment.");
+}
+
+/// Every 5 s: an export that has finished no frame and no sound for 90 s has stalled, and is stopped and said so. One
+/// that's stuck in a call that never returns is left behind, and reported as over.
+void ExportQueue::watch() {
+    const Item* job = current();
+    if (!job || !run_) { watchdog_.stop(); return; }
+    const qint64 now = steadyMs(), alive = run_->aliveAt;
+    if (!run_->stalled) {
+        if (alive == 0 || now - alive < stallAfter_ * 1000) return;
+        run_->stalled = true;
+        run_->stalledAt = now;
+        run_->cancel = true;
+    } else if (now - run_->stalledAt >= stopWithin_ * 1000) {
+        left_.push_back(std::move(worker_));
+        // It may be the GPU that's stuck: the next export has its own.
+        gpu_.reset();
+        gpuTried_ = false;
+        over(job->id, run_, ExportResult());
+    }
+}
+
+/// An export has ended, or has been given up on.
+void ExportQueue::over(Uuid id, std::shared_ptr<Run> run, ExportResult res) {
+    if (run != run_) return;   // left behind, and reported then
+    run_.reset();
+    watchdog_.stop();
+    if (run->stalled && !res.ok) { res.cancelled = false; res.error = run->stalledMessage(); }
+    QString path;
+    for (auto& i : items_) {
+        if (i.id != id) continue;
+        i.status = res.ok ? Status::done : res.cancelled ? Status::cancelled : Status::failed;
+        i.message = res.error;
+        i.reached = res.reachedLUFS;
+        i.reachedPeak = res.reachedPeak;
+        path = i.path;
+    }
+    emit finished(path, res.ok, res.error);
+    emit changed();
+    startNext();
 }
 
 ExportQueue::~ExportQueue() {
-    cancel_ = true;
+    if (run_) run_->cancel = true;
     if (worker_.joinable()) worker_.join();
+    // (What they use goes with this queue, so they're waited for.)
+    for (auto& t : left_) if (t.joinable()) t.join();
 }
 
 const ExportQueue::Item* ExportQueue::current() const {
@@ -280,7 +355,7 @@ void ExportQueue::add(const Project& project, const ExportSettings& settings, co
 void ExportQueue::cancel(const Uuid& id) {
     for (auto& i : items_) {
         if (i.id != id) continue;
-        if (i.status == Status::running) cancel_ = true;
+        if (i.status == Status::running) { if (run_) run_->cancel = true; }
         else if (i.status == Status::waiting) { i.status = Status::cancelled; emit changed(); }
     }
 }
@@ -314,32 +389,20 @@ void ExportQueue::startNext() {
     next->status = Status::running;
     progress_ = 0;
     startedAt_ = QDateTime::currentDateTime();
-    cancel_ = false;
-    stalled_ = false;
-    lastActivity_ = QDateTime::currentDateTime();
+    auto run = run_ = std::make_shared<Run>();
     watchdog_.start();
     const Item job = *next;
     emit changed();
-    worker_ = std::thread([this, job] {
-        auto res = runExport(job.project, media_, sound_, gpu_.get(), job.settings, job.path,
-                             [this](double p) { QMetaObject::invokeMethod(this, [this, p] { if (p > progress_) lastActivity_ = QDateTime::currentDateTime(); progress_ = std::max(progress_, p); emit changed(); }, Qt::QueuedConnection); },
-                             cancel_);
-        QMetaObject::invokeMethod(this, [this, id = job.id, res, path = job.path] {
-            for (auto& i : items_) {
-                if (i.id != id) continue;
-                i.status = res.ok ? Status::done : res.cancelled && !stalled_ ? Status::cancelled : Status::failed;
-                i.message = res.error;
-                i.reached = res.reachedLUFS;
-                i.reachedPeak = res.reachedPeak;
-                if (stalled_ && !res.ok)
-                    i.message = QStringLiteral("Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment.");
-            }
-            watchdog_.stop();
-            const bool stalled = stalled_ && !res.ok;
-            emit finished(path, res.ok, stalled ? QStringLiteral("Export stalled — the video encoder stopped responding. Try exporting at a lower resolution or shorter segment.") : res.error);
-            emit changed();
-            startNext();
-        }, Qt::QueuedConnection);
+    worker_ = std::thread([this, job, run, gpu = gpu_] {
+        auto progress = [this, run](double p) {
+            QMetaObject::invokeMethod(this, [this, run, p] {
+                if (run != run_) return;
+                progress_ = std::max(progress_, p);
+                emit changed();
+            }, Qt::QueuedConnection);
+        };
+        auto res = runExport(job.project, media_, sound_, gpu.get(), job.settings, job.path, progress, run->cancel, &run->aliveAt);
+        QMetaObject::invokeMethod(this, [this, id = job.id, run, res] { over(id, run, res); }, Qt::QueuedConnection);
     });
 }
 

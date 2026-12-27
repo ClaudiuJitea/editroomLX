@@ -18,7 +18,8 @@ QString WaveformReader::folder() {
     return dir;
 }
 
-QString WaveformReader::cacheName(const QString& source) {
+QString WaveformReader::cacheName(const QString& soundPath) {
+    const auto [source, recording] = SoundPath::split(soundPath);
     QFileInfo fi(source);
     // Swift interpolates the Date as "2026-11-25 19:33:00 +0000".
     const QString date = fi.exists() ? fi.lastModified().toUTC().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) + QStringLiteral(" +0000")
@@ -30,7 +31,7 @@ QString WaveformReader::cacheName(const QString& source) {
     const QByteArray stamp = (source + u'|' + QString::number(fi.exists() ? fi.size() : 0) + u'|' + date + u'|' + QString::number(number)).toUtf8();
     uint64_t hash = 0xcbf29ce484222325ull;
     for (char b : stamp) hash = (hash ^ uint8_t(b)) * 0x100000001b3ull;
-    return fi.completeBaseName() + u'-' + QString::number(hash, 36);
+    return fi.completeBaseName() + u'-' + QString::number(hash, 36) + (recording > 0 ? QStringLiteral("-r%1").arg(recording) : QString());
 }
 
 QString WaveformReader::cachePath(const QString& source) { return folder() + u'/' + cacheName(source) + QStringLiteral(".wave"); }

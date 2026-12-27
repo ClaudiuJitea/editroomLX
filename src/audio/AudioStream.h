@@ -5,6 +5,7 @@
 #pragma once
 #include "Mixer.h"
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace er {
@@ -20,7 +21,11 @@ public:
     void setPlan(const AudioPlan& plan);
     /// Each track's level: its gain, or 0 when muted or another is soloed (heard at once).
     void setTrackLevels(const std::map<Uuid, double>& levels);
+    /// What's looped (nil: nothing). Playing, it takes effect from what's queued next.
     void setLoop(std::optional<std::pair<double, double>> span);
+    /// How fast it plays, for watching only (Playback Speed; the pitch is kept). Used from the next start.
+    void setRate(double rate);
+    double rate() const;
     void play(double from);
     void pause();
     void seek(double t);
@@ -36,6 +41,10 @@ public:
     double outputLatency() const;
     /// The output's own delay as the sound server reports it (Bluetooth headphones: 0.15–0.3 s).
     double sinkLatency() const;
+    /// Testing: how much sound is queued ahead of what's been handed over, in seconds.
+    double queuedAhead() const;
+    /// Testing: sees everything handed over (interleaved stereo), before the output does.
+    void setTap(std::function<void(const float*, int frames)> tap);
 
 private:
     struct Impl;

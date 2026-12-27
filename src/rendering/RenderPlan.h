@@ -32,7 +32,11 @@ class MediaInfo {
 public:
     virtual ~MediaInfo() = default;
     virtual const MediaRuntime* runtime(const Uuid& asset) const = 0;
+    /// Which sound a clip plays: the recording picked for it, or the first when its file has no such one.
+    virtual Uuid soundID(const Clip& c) const { return c.soundID().value_or(Uuid()); }
+    /// What's said in a sound, by its id.
     virtual std::optional<Transcript> transcript(const Uuid&) const { return std::nullopt; }
+    std::optional<Transcript> transcript(const Clip& c) const { return transcript(soundID(c)); }
 };
 
 /// A rasterised text or caption: premultiplied RGBA8 at a whole-pixel place (top-left, y down).
@@ -42,6 +46,9 @@ struct Pixmap {
 };
 
 struct PlanLayer {
+    /// Look just inside the incoming layer at a cut. Only layer selection gets this tolerance; source frames are read
+    /// at the original timestamp (RenderLayer.cutTolerance).
+    static constexpr double cutTolerance = 1e-4;
     enum class Kind { video, image, solid, text } kind = Kind::solid;
     /// When the layer is drawn: the clip, plus any extra a transition shows before or after it.
     double start = 0, end = 0;
@@ -86,7 +93,7 @@ struct PlanLayer {
     bool occludesCanvas(double t, double opacity) const;
     /// For a wipe in progress, how much of the picture (from the left) is showing.
     std::optional<double> wipe(double t) const;
-    /// The file time a video layer shows at timeline time t (with the Mac's 1e-4 nudge).
+    /// The file time a video layer shows at `t`, a timeline time with `cutTolerance` added (as describeFrame has it).
     double sourceTime(double t) const;
 };
 
@@ -133,6 +140,11 @@ struct BuildOptions {
 };
 
 namespace CompositionBuilder {
+/// The composition's frame duration as a rational: whole rates exactly, NTSC-style rates (23.976, 29.97, 59.94,
+/// 119.88) as 1001/…
+std::pair<int, int> frameDuration(double fps);
+/// How many frames a picture this long has at this rate: the ones starting before its end.
+long long frameCount(double duration, double fps);
 std::optional<RenderPlan> build(const Project& project, const MediaInfo& media, const BuildOptions& options);
 /// The preview's size: the sequence, no bigger than 1920 on its long side, even numbers.
 std::pair<int, int> previewSize(const Project& project);
@@ -154,8 +166,8 @@ struct FrameJob {
     double time = 0;
 };
 
-/// The frame at timeline time `t` (TimelineCompositor.compose): every layer showing then.
-FrameJob describeFrame(const RenderPlan& plan, double t, const FrameProvider& frames);
+/// The frame at timeline time `time` (TimelineCompositor.compose): every layer showing then.
+FrameJob describeFrame(const RenderPlan& plan, double time, const FrameProvider& frames);
 
 namespace TextRenderer {
 /// The text drawn at its place on a canvas of this size (cached, 64 entries, as on the Mac).

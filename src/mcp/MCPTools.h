@@ -13,6 +13,7 @@
 
 namespace er {
 
+class Workspace;
 struct MCPToolError { QString message; };
 
 /// MCPDraft.swift: a Magic run's hidden copy of the project. Its agent's edits go here (each also kept,
@@ -40,6 +41,10 @@ const QJsonArray& definitions();
 const QString& instructions();
 /// Runs a tool; returns MCP `content` (or throws MCPToolError).
 QJsonArray call(const QString& name, const QJsonObject& args, Controller& c, const QString& who, MCPDraft* draft = nullptr);
+/// The projects open, for the tools that open and save them (the app's wiring says; none: they aren't available).
+Workspace*& workspace();
+/// What a call is doing, in a few words: "looking at karaoke", "placing boat_wide" (MCPHandler.describe).
+QString describe(const QString& name, const QJsonObject& args, const Project& p);
 /// `{"content": [...], "isError": true}`.
 QJsonObject failure(const QString& message);
 QString trackName(const Uuid& id, const Project& p);

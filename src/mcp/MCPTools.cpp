@@ -1,4 +1,5 @@
 #include "MCPTools.h"
+#include "ui/Workspace.h"
 #include <functional>
 #include "engine/Exporter.h"
 #include "model/Effects.h"
@@ -436,6 +437,21 @@ std::optional<RGBA> colorArg(const QJsonValue& v) {
 }
 
 /// The edits made at once, as one undo step (or, during a Magic edit, in its draft).
+/// The project a tool is working on, across a wait: the person can close it, or its tab, meanwhile. Then nothing more is
+/// done to it.
+class StillOpen {
+public:
+    explicit StillOpen(Controller& c) : c_(c), loaded_(c.model().projectsLoaded()), title_(c.model().title()) {}
+    void check() const {
+        if (c_.closed() || c_.model().projectsLoaded() != loaded_)
+            throw MCPToolError{QStringLiteral("The person closed “%1” while this was running, so it wasn't finished.").arg(title_)};
+    }
+private:
+    Controller& c_;
+    int loaded_;
+    QString title_;
+};
+
 /// Who's calling, for the cursor that plays their edits.
 thread_local QString performer;
 thread_local Controller* performing = nullptr;
@@ -553,6 +569,7 @@ std::vector<MediaAsset> importNow(Controller& c, const QStringList& paths) {
         if (MediaFolders::isFolder(p)) files += MediaFolders::mediaFiles(p);
         else files << p;
     }
+    const StillOpen open(c);
     std::vector<MediaAsset> out;
     for (const QString& f : files) {
         const Project& p = c.model().project();
@@ -560,6 +577,7 @@ std::vector<MediaAsset> importNow(Controller& c, const QStringList& paths) {
         if (existing != p.assets.end()) { out.push_back(*existing); continue; }
         auto future = QtConcurrent::run([&c, f] { return c.media().importFile(QFileInfo(f).absoluteFilePath()); });
         while (!future.isFinished()) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        open.check();
         if (auto a = future.result()) {
             c.model().changeLibrary([&](Project& q) { q.assets.push_back(*a); });
             out.push_back(*a);
@@ -638,11 +656,13 @@ namespace {
 /// Transcripts.ready: the transcript, made now if it isn't yet, waiting up to `limit` seconds (the app goes on
 /// meanwhile).
 std::optional<Transcript> waitTranscript(Controller& ctl, const QString& path, double limit = 90) {
+    const StillOpen open(ctl);
     std::optional<Transcript> got;
     bool done = false;
     QEventLoop loop;
     ctl.transcripts().ready(path, [&](std::optional<Transcript> t) { got = t; done = true; loop.quit(); }, limit);
     if (!done) loop.exec();
+    open.check();
     return got;
 }
 
@@ -738,7 +758,7 @@ void loudnessInto(QJsonObject& d, const ExportQueue::Item& item) {
 
 QJsonValue captionsJSON(const Project& p, Controller& ctl) {
     if (!p.captions) return QJsonValue::Null;
-    const auto blocks = CaptionLayout::blocks(p, [&ctl](const MediaAsset& a) { return ctl.media().transcript(a.id); });
+    const auto blocks = CaptionLayout::blocks(p, [&ctl](const Clip& c) { return ctl.media().transcript(c); });
     QJsonArray ids, caps;
     for (const auto& c : p.captionedClips()) ids.append(uuid(c.id));
     for (size_t i = 0; i < blocks.size() && i < 60; ++i) caps.append(QJsonObject{{"start", r3(blocks[i].start)}, {"end", r3(blocks[i].end)}, {"text", blocks[i].text()}});
@@ -751,7 +771,202 @@ QJsonValue captionsJSON(const Project& p, Controller& ctl) {
 }
 } // namespace
 
+namespace {
+QJsonArray operator+(QJsonArray a, const QJsonArray& b) { for (const auto& v : b) a.append(v); return a; }
+
+/// What placing, moving or trimming clips did to the clips underneath, as an extra note after the tool's result (none
+/// if nothing was): the agent can't see a neighbour lose its start, or a linked sound go.
+QJsonArray overwroteNote(const std::vector<MagicEdit>& edits, const Project& p) {
+    IdSet kept;
+    for (const auto& e : edits) {
+        if (e.kind == MagicEdit::Kind::place) for (const auto& c : e.clips) kept.insert(c.id);
+        if (e.kind == MagicEdit::Kind::move || e.kind == MagicEdit::Kind::trimHead || e.kind == MagicEdit::Kind::trimTail) kept.insert(e.ids.begin(), e.ids.end());
+    }
+    Project q = p;
+    for (const auto& e : edits) e.apply(q);
+    constexpr double eps = 1e-6;
+    QJsonArray hit;
+    for (const auto& c : p.clips) {
+        if (kept.count(c.id)) continue;
+        // What's left of it: itself, and the pieces cut off it, which have new ids.
+        std::vector<const Clip*> left;
+        for (const auto& x : q.clips)
+            if (x.id == c.id || (!p.clip(x.id) && !kept.count(x.id) && x.trackID == c.trackID && x.kind == c.kind && x.assetID == c.assetID
+                                 && x.start >= c.start - eps && x.end() <= c.end() + eps)) left.push_back(&x);
+        std::sort(left.begin(), left.end(), [](const Clip* a, const Clip* b) { return a->start < b->start; });
+        if (left.size() == 1 && std::abs(left[0]->start - c.start) < eps && std::abs(left[0]->end() - c.end()) < eps) continue;
+        QJsonObject d{{"id", uuid(c.id)}, {"name", p.name(c)}, {"kind", kindName(c.kind)}, {"track", MCPTools::trackName(c.trackID, p)},
+                      {"change", left.empty() ? "removed" : left.size() == 1 ? "trimmed" : "split"},
+                      {"was", QJsonObject{{"start", r3(c.start)}, {"end", r3(c.end())}}}};
+        if (!left.empty()) {
+            QJsonArray now;
+            for (const auto* x : left) now.append(QJsonObject{{"start", r3(x->start)}, {"end", r3(x->end())}});
+            d.insert("now", now);
+        }
+        hit.append(d);
+    }
+    if (hit.isEmpty()) return {};
+    return jsonOut(QJsonObject{{"overwrote", hit}, {"note", "These clips were underneath and were overwritten. If that wasn't intended, undo with history; moving the clip away again doesn't bring them back."}});
+}
+
+/// The tracks an edit across the whole sequence changes: the ones named, or every unlocked one.
+IdSet rippleTracks(const QJsonObject& args, const Project& p) {
+    IdSet tracks;
+    const QJsonArray names = args.value("tracks").toArray();
+    if (!names.isEmpty()) {
+        for (const auto& v : names) {
+            const QString tn = v.toString();
+            const Uuid id = trackArg(tn, p, tn.toUpper().startsWith(u'A') ? TrackKind::audio : TrackKind::video);
+            if (!p.isLocked(id)) tracks.insert(id);
+        }
+    } else {
+        for (const auto& t : p.videoTracks) if (!t.locked) tracks.insert(t.id);
+        for (const auto& t : p.audioTracks) if (!t.locked) tracks.insert(t.id);
+    }
+    if (tracks.empty()) throw MCPToolError{args.contains("tracks") ? QStringLiteral("Those tracks are locked.") : QStringLiteral("Every track is locked.")};
+    return tracks;
+}
+
+// MARK: Projects
+
+/// A file's path as an agent gives it: whole, or from the home folder with ~.
+QString pathArg(const QJsonValue& value) {
+    QString path = value.toString().trimmed();
+    if (path.isEmpty()) throw MCPToolError{QStringLiteral("path is needed.")};
+    if (path == QLatin1String("~") || path.startsWith(QLatin1String("~/"))) path = QDir::homePath() + path.mid(1);
+    if (!path.startsWith(u'/')) throw MCPToolError{QStringLiteral("Give the whole path, starting with / or ~.")};
+    return QDir::cleanPath(path);
+}
+
+/// Where to save a project: always a .room file, in a folder that exists, and never over another file unless that's
+/// asked for. `c` is the project being saved (none: a new one).
+QString saveTarget(const QJsonValue& value, const Controller* c, bool overwrite) {
+    QString path = pathArg(value);
+    if (QFileInfo(path).isDir()) throw MCPToolError{QStringLiteral("%1 is a folder. Add a file name, like %1/My Film.room.").arg(path)};
+    const QString own = c ? const_cast<Controller*>(c)->model().openPath() : QString();
+    if (!own.isEmpty() && Workspace::sameFile(own, path)) return own;
+    if (QFileInfo(path).suffix().toLower() != QLatin1String("room")) path += QStringLiteral(".room");
+    const QString parent = QFileInfo(path).absolutePath();
+    if (!QFileInfo(parent).isDir()) throw MCPToolError{QStringLiteral("There's no folder at %1.").arg(parent)};
+    if (!own.isEmpty() && Workspace::sameFile(own, path)) return own;
+    if (Workspace* ws = MCPTools::workspace())
+        for (int i = 0; i < ws->count(); ++i)
+            if ((!c || ws->loaded(i) != c) && !ws->openPath(i).isEmpty() && Workspace::sameFile(ws->openPath(i), path))
+                throw MCPToolError{QStringLiteral("%1 is open in another tab. Save under another name.").arg(QFileInfo(path).fileName())};
+    if (QFileInfo::exists(path)) {
+        if (QFileInfo(path).isDir()) throw MCPToolError{QStringLiteral("%1 is a folder.").arg(path)};
+        if (!overwrite)
+            throw MCPToolError{(c ? QStringLiteral("There's already a file at %1. Choose another name, or set overwrite if the person wants it replaced.")
+                                  : QStringLiteral("There's already a file at %1. Choose another name, or use open_project to open it.")).arg(path)};
+    }
+    return path;
+}
+
+void saveProject(Controller& c, const QString& path) {
+    if (c.model().saveAs(path)) return;
+    const QFileInfo folder(QFileInfo(path).absolutePath());
+    throw MCPToolError{QStringLiteral("Couldn't save to %1: %2").arg(path, folder.isWritable() ? QStringLiteral("the file couldn't be written.") : QStringLiteral("you don't have permission to save in that folder."))};
+}
+
+/// The projects open, once another can come to the front.
+Workspace& readyToSwitch() {
+    Workspace* ws = MCPTools::workspace();
+    if (!ws) throw MCPToolError{QStringLiteral("EditroomLX isn't ready yet.")};
+    if (const QString busy = ws->busy(); !busy.isEmpty()) throw MCPToolError{busy};
+    return *ws;
+}
+
+Controller& emptyTab(Workspace& ws) {
+    if (Controller* c = ws.emptyTab()) return *c;
+    const QString busy = ws.busy();
+    throw MCPToolError{busy.isEmpty() ? QStringLiteral("Couldn't open a new tab.") : busy};
+}
+
+QJsonValue pathOrNull(const EditorModel& m) { return m.openPath().isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m.openPath()); }
+
+/// The project now in front, in short.
+QJsonObject openedJSON(Controller& c) {
+    const EditorModel& m = c.model();
+    const Project& p = m.project();
+    QJsonObject d{{"name", m.title()}, {"path", pathOrNull(m)}, {"clips", int(p.clips.size())}, {"media", int(p.assets.size())},
+                  {"sequence", QJsonObject{{"width", p.width}, {"height", p.height}, {"fps", p.fps}, {"duration", r3(p.duration())}}}};
+    QJsonArray missing;
+    for (const auto& a : m.missingAssets()) missing.append(QJsonObject{{"name", a.name}, {"path", a.path}});
+    if (!missing.isEmpty()) d.insert("missing_media", missing);
+    return d;
+}
+} // namespace
+
+Workspace*& MCPTools::workspace() { static Workspace* w = nullptr; return w; }
+
+QString MCPTools::describe(const QString& name, const QJsonObject& args, const Project& p) {
+    auto brief = [](const QString& s) {
+        const QString base = QFileInfo(s).completeBaseName();
+        return base.size() > 24 ? base.left(23) + QStringLiteral("…") : base;
+    };
+    auto asset = [&]() -> QString {
+        const auto id = json::parseUuid(args.value("asset_id").toString());
+        const MediaAsset* a = id ? p.asset(*id) : nullptr;
+        return a ? brief(a->name) : QString();
+    };
+    auto clip = [&]() -> QString {
+        const auto id = json::parseUuid(args.value("clip_id").toString());
+        const Clip* c = id ? p.clip(*id) : nullptr;
+        return c ? brief(p.name(*c)) : QString();
+    };
+    auto quoted = [&](const char* key) -> QString {
+        const QString t = args.value(QLatin1String(key)).toString().trimmed();
+        return t.isEmpty() ? QString() : u'“' + (t.size() > 22 ? t.left(21) + QStringLiteral("…") : t) + u'”';
+    };
+    auto on = [](const char* verb, const QString& what) { return what.isEmpty() ? QString::fromUtf8(verb) : QString::fromUtf8(verb) + u' ' + what; };
+    const std::string n = name.toStdString();
+    if (n == "list_media") return QStringLiteral("going through the media");
+    if (n == "get_project") return QStringLiteral("reading the timeline");
+    if (n == "list_looks") return QStringLiteral("browsing looks");
+    if (n == "look_at_media") return on("looking at", asset());
+    if (n == "note_media") return on("taking notes on", asset());
+    if (n == "analyze_media") return on("studying", asset());
+    if (n == "get_transcript") return on("reading what’s said in", asset());
+    if (n == "get_frame") return on(asset().isEmpty() ? "checking a frame" : "checking a frame of", asset());
+    if (n == "search_media") {
+        if (const QString q = quoted("said"); !q.isEmpty()) return on("searching for", q);
+        return on("searching for", quoted("shows").isEmpty() ? QStringLiteral("a shot") : quoted("shows"));
+    }
+    if (n == "add_clip") return on("placing", asset());
+    if (n == "add_title") return on("adding the title", quoted("text"));
+    if (n == "add_solid") return QStringLiteral("adding a solid");
+    if (n == "move_clip") return on("moving", clip());
+    if (n == "trim_clip") return on("trimming", clip());
+    if (n == "split_clip") return on("splitting", clip());
+    if (n == "delete_clips") return QStringLiteral("removing clips");
+    if (n == "remove_range") return QStringLiteral("taking out a stretch");
+    if (n == "insert_gap") return QStringLiteral("making room");
+    if (n == "duplicate_clip") return on("duplicating", clip());
+    if (n == "set_speed" || n == "set_speed_ramp") return on("changing the speed of", clip());
+    if (n == "reverse_clip") return on("reversing", clip());
+    if (n == "freeze_frame") return on("freezing a frame of", clip());
+    if (n == "set_grade") return on("grading", clip());
+    if (n == "set_audio") return on("mixing", clip());
+    if (n == "detach_audio") return on("detaching the sound of", clip());
+    if (n == "set_transition") return QStringLiteral("adding a transition");
+    if (n == "set_transform") return on("framing", clip());
+    if (n == "set_title_style") {
+        std::set<QString> ids;
+        for (const auto& v : args.value("clip_ids").toArray()) ids.insert(v.toString());
+        return ids.size() > 1 ? QStringLiteral("styling titles") : QStringLiteral("styling the title");
+    }
+    if (n == "set_sequence") return QStringLiteral("setting up the sequence");
+    if (n == "add_track" || n == "set_track") return QStringLiteral("arranging tracks");
+    if (n == "set_marker" || n == "delete_markers") return QStringLiteral("marking moments");
+    if (n == "set_in_out") return QStringLiteral("setting the in and out");
+    if (n == "download_media") return on("downloading", quoted("name"));
+    if (n == "history") return QStringLiteral("undoing a step");
+    return {};
+}
+
 QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controller& ctl, const QString& who, MCPDraft* draft) {
+    // (Another call can come while this one waits: it puts this one's back when it's done.)
+    const auto back = qScopeGuard([name = performer, on = performing] { performer = name; performing = on; });
     performer = who;
     performing = &ctl;
 
@@ -763,8 +978,13 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
     const std::string n = name.toStdString();
     auto notInMagic = [&] { if (draft) throw MCPToolError{QStringLiteral("%1 isn't available while making a Magic edit.").arg(name)}; };
     const double playhead = draft ? draft->playhead : m.playhead();
+    const auto overwrote = [&p](const std::vector<MagicEdit>& edits) { return overwroteNote(edits, p); };
 
-    if (n == "get_project") return jsonOut(projectJSON(p, m.title(), playhead));
+    if (n == "get_project") {
+        QJsonObject d = projectJSON(p, m.title(), playhead);
+        d.insert("path", pathOrNull(m));
+        return jsonOut(d);
+    }
     if (n == "list_media") {
         // Labels most of the library shares ("structure", "people" in a vlog) don't tell clips apart: left out.
         std::vector<SceneTags> tagged;
@@ -909,14 +1129,27 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             throw MCPToolError{QStringLiteral("source_start is past the end of %1 (%2s).").arg(asset.name, json::formatNumber(r3(asset.duration)))};
         const double rest = asset.kind == MediaKind::image ? 5 : asset.duration - source;
         const double length = std::max(1 / p.fps, std::min(number(args, "duration").value_or(rest), asset.kind == MediaKind::image ? 3600 : rest));
-        const Uuid audioTrack = audioOnly ? track : p.freeTrack(TrackKind::audio, start, length).value_or(p.audioTracks.empty() ? TrackToken::newAudio() : p.audioTracks.front().id);
+        std::vector<MagicEdit> edits;
+        Uuid audioTrack = track;
+        if (!audioOnly) {
+            if (auto free = p.freeTrack(TrackKind::audio, p.snapFrame(start), p.snapFrame(length))) {
+                audioTrack = *free;
+            } else {
+                // Every audio track is busy there: its sound gets a new one, as in the app, and covers nothing.
+                audioTrack = newUuid();
+                if (asset.hasAudio) edits.push_back(addTrackEdit(TrackKind::audio, audioTrack));
+            }
+        }
         auto clips = m.makeClips(DragPayload::ofAsset(asset.id), p.snapFrame(start), audioOnly ? (p.videoTracks.empty() ? track : p.videoTracks.front().id) : track, audioTrack);
         for (auto& c : clips) { c.sourceStart = asset.kind == MediaKind::image ? 0 : source; c.duration = p.snapFrame(length); }
         if (clips.empty()) throw MCPToolError{QStringLiteral("Couldn't make a clip from %1.").arg(asset.name)};
-        perform({MagicEdit::place(clips, asset.id)}, m, draft);
+        edits.push_back(MagicEdit::place(clips, asset.id));
+        perform(edits, m, draft);
         QJsonArray added;
         for (const auto& c : clips) added.append(QJsonObject{{"id", uuid(c.id)}, {"track", trackName(c.trackID, now())}, {"start", r3(c.start)}, {"end", r3(c.end())}});
-        return jsonOut(QJsonObject{{"added", added}});
+        QJsonObject out{{"added", added}};
+        if (asset.kind == MediaKind::video && !asset.hasAudio) out.insert("note", QStringLiteral("%1 has no sound, so no audio clip was added.").arg(asset.name));
+        return jsonOut(out) + overwrote(edits);
     }
     if (n == "add_title") {
         const QString words = args.value("text").toString().trimmed();
@@ -938,10 +1171,15 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             else { track = newUuid(); edits.push_back(addTrackEdit(TrackKind::video, track)); }
         }
         Clip clip(track, ClipKind::text, p.snapFrame(start), p.snapFrame(length));
-        clip.text.string = words;
+        clip.text.string.clear();
         edits.push_back(MagicEdit::place({clip}, std::nullopt));
+        MagicEdit typed;
+        typed.kind = MagicEdit::Kind::type;
+        typed.clip = clip.id;
+        typed.text = words;
+        edits.push_back(typed);
         perform(edits, m, draft);
-        return jsonOut(QJsonObject{{"added", QJsonObject{{"id", uuid(clip.id)}, {"track", trackName(track, now())}, {"start", r3(clip.start)}, {"end", r3(clip.end())}}}});
+        return jsonOut(QJsonObject{{"added", QJsonObject{{"id", uuid(clip.id)}, {"track", trackName(track, now())}, {"start", r3(clip.start)}, {"end", r3(clip.end())}}}}) + overwrote(edits);
     }
     if (n == "move_clip") {
         const Clip& c = clipArg(args, p);
@@ -956,7 +1194,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         e.to = p.snapFrame(start);
         e.tracks = tracks;
         perform({e}, m, draft);
-        return jsonOut(clipsJSON(e.ids, now()));
+        return jsonOut(clipsJSON(e.ids, now())) + overwrote({e});
     }
     if (n == "trim_clip") {
         const Clip& c = clipArg(args, p);
@@ -974,11 +1212,17 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             newEnd = p.snapFrame(std::min(latest, *e));
         }
         if (!(newEnd - newStart >= 1 / p.fps)) throw MCPToolError{QStringLiteral("That would leave the clip with no length.")};
+        if (args.value("ripple").toBool() && (newStart != c.start || newEnd != c.end())) {
+            if (!group.count(c.id)) throw MCPToolError{QStringLiteral("That clip's track is locked.")};
+            perform({MagicEdit::change(c.id, QStringLiteral("Ripple Trim"), [c, group, newStart, newEnd](Project& q) { q.rippleTrim(c, group, newStart, newEnd); })}, m, draft);
+            return jsonOut(clipsJSON(ids, now()));
+        }
         std::vector<MagicEdit> edits;
         if (newStart != c.start) { MagicEdit e; e.kind = MagicEdit::Kind::trimHead; e.ids = ids; e.from = c.start; e.to = newStart; edits.push_back(e); }
         if (newEnd != c.end()) { MagicEdit e; e.kind = MagicEdit::Kind::trimTail; e.ids = ids; e.from = c.end(); e.to = newEnd; edits.push_back(e); }
-        if (!edits.empty()) perform(edits, m, draft);
-        return jsonOut(clipsJSON(ids, now()));
+        if (edits.empty()) return jsonOut(clipsJSON(ids, p));
+        perform(edits, m, draft);
+        return jsonOut(clipsJSON(ids, now())) + overwrote(edits);
     }
     if (n == "set_speed") {
         const Clip& c = clipArg(args, p);
@@ -1037,13 +1281,13 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         if (args.contains("edit") && !p.captions && targets.empty()) throw MCPToolError{QStringLiteral("There are no captions to edit.")};
         // What's said in them, heard first, so the captions are there when this returns.
         for (const auto& c : p.clips)
-            if (targets.count(c.id) && c.assetID) if (const QString sp = ctl.media().soundPath(*c.assetID); !sp.isEmpty()) waitTranscript(ctl, sp);
+            if (targets.count(c.id) && c.assetID) if (const QString sp = ctl.media().soundPath(c); !sp.isEmpty()) waitTranscript(ctl, sp);
         // Captions to fix, found on the captions as they'll be once these clips are captioned and look as asked.
         const auto restyle = captionStyleChange(args);
         Project after = p;
         after.addCaptions(targets);
         if (after.captions) restyle(after.captions->style);
-        const auto shown = CaptionLayout::blocks(after, [&ctl](const MediaAsset& a) { return ctl.media().transcript(a.id); });
+        const auto shown = CaptionLayout::blocks(after, [&ctl](const Clip& c) { return ctl.media().transcript(c); });
         std::vector<std::pair<CaptionBlock, QString>> fixes;
         for (const auto& ev : args.value("edit").toArray()) {
             const QJsonObject e = ev.toObject();
@@ -1105,22 +1349,22 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
     if (n == "remove_range") {
         const double a = p.snapFrame(numArg(args, "start")), b = p.snapFrame(numArg(args, "end"));
         if (!(a >= 0 && b > a + 0.5 / p.fps)) throw MCPToolError{QStringLiteral("end has to be after start (and start 0 or more).")};
-        IdSet tracks;
-        const QJsonArray names = args.value("tracks").toArray();
-        if (!names.isEmpty()) {
-            for (const auto& v : names) {
-                const QString tn = v.toString();
-                tracks.insert(trackArg(tn, p, tn.toUpper().startsWith(u'A') ? TrackKind::audio : TrackKind::video));
-            }
-        } else {
-            for (const auto& t : p.videoTracks) if (!t.locked) tracks.insert(t.id);
-            for (const auto& t : p.audioTracks) if (!t.locked) tracks.insert(t.id);
-        }
-        if (tracks.empty()) throw MCPToolError{QStringLiteral("Every track is locked.")};
+        const IdSet tracks = rippleTracks(args, p);
         perform({MagicEdit::change(std::nullopt, QStringLiteral("Ripple Delete"), [=](Project& q) { q.rippleRemove(a, b, tracks); })}, m, draft);
         return text(QStringLiteral("Took %1s out (%2–%3s) on %4 track%5; everything after it moved up.")
                         .arg(json::formatNumber(r3(b - a)), json::formatNumber(r3(a)), json::formatNumber(r3(b)))
                         .arg(tracks.size()).arg(tracks.size() == 1 ? QString() : QStringLiteral("s")));
+    }
+    if (n == "insert_gap") {
+        const double at = p.snapFrame(numArg(args, "at")), gap = p.snapFrame(numArg(args, "duration"));
+        if (!(at >= 0 && gap > 0.5 / p.fps)) throw MCPToolError{QStringLiteral("at has to be 0 or more, and duration at least a frame.")};
+        const IdSet tracks = rippleTracks(args, p);
+        QJsonArray cut;
+        for (const auto& c : p.clips)
+            if (tracks.count(c.trackID) && c.start < at - 0.5 / p.fps && c.end() > at + 0.5 / p.fps)
+                cut.append(QJsonObject{{"id", uuid(c.id)}, {"name", p.name(c)}, {"track", trackName(c.trackID, p)}});
+        perform({MagicEdit::change(std::nullopt, QStringLiteral("Insert Gap"), [=](Project& q) { q.insertGap(at, gap, tracks); })}, m, draft);
+        return jsonOut(QJsonObject{{"gap", QJsonObject{{"start", r3(at)}, {"end", r3(at + gap)}}}, {"tracks", int(tracks.size())}, {"cut", cut}});
     }
     if (n == "set_grade") {
         QStringList raw;
@@ -1297,18 +1541,59 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
     if (n == "auto_edit") {
         // Local Magic with no request: a new cut from the library, or the edit there improved.
         LocalMagic& local = LocalMagic::of(ctl);
+        const StillOpen open(ctl);
         QEventLoop loop;
         while (local.busy()) { QTimer::singleShot(50, &loop, &QEventLoop::quit); loop.exec(); }
+        open.check();
         bool done = false;
         local.start(LocalRecipe{}, [&](const QString&, bool) { done = true; loop.quit(); });
         if (!done) loop.exec();
+        open.check();
         return jsonOut(projectJSON(m.project(), m.title(), m.playhead()));
     }
     if (n == "save_project") {
         notInMagic();
-        if (m.fileName().isEmpty()) throw MCPToolError{QStringLiteral("This project has never been saved; ask the person to save it (File > Save).")};
-        m.save();
-        return text(QStringLiteral("Saved."));
+        if (!args.contains("path") && m.openPath().isEmpty())
+            throw MCPToolError{QStringLiteral("This project has never been saved. Give a path to save it to, or ask the person to save it (File > Save).")};
+        const QString path = args.contains("path") ? saveTarget(args.value("path"), &ctl, args.value("overwrite").toBool()) : m.openPath();
+        saveProject(ctl, path);
+        return jsonOut(QJsonObject{{"saved", true}, {"name", m.title()}, {"path", m.openPath()}});
+    }
+    if (n == "new_project") {
+        notInMagic();
+        // Checked before anything opens, so a wrong path leaves no empty tab behind.
+        const QString path = args.contains("path") ? saveTarget(args.value("path"), nullptr, false) : QString();
+        Controller& tab = emptyTab(readyToSwitch());
+        if (!path.isEmpty()) saveProject(tab, path);
+        return jsonOut(openedJSON(tab));
+    }
+    if (n == "open_project") {
+        notInMagic();
+        const QString path = pathArg(args.value("path"));
+        const QString file = QFileInfo(path).fileName();
+        if (!QFileInfo(path).isFile()) throw MCPToolError{QStringLiteral("There's no file at %1.").arg(path)};
+        if (!EditorModel::isProjectFile(path)) throw MCPToolError{QStringLiteral("%1 isn't an EditroomLX project (.room). To add media, use import_media.").arg(file)};
+        Workspace& ws = readyToSwitch();
+        Controller* tab = nullptr;
+        const int already = ws.tabHolding(path);
+        if (already >= 0) {
+            ws.select(already);
+            if (ws.activeIndex() != already) throw MCPToolError{QStringLiteral("Couldn't bring %1's tab to the front.").arg(file)};
+            tab = &ws.active();
+        } else {
+            // Read once first: one that can't be opened leaves no empty tab behind.
+            if (!EditorModel::readable(path)) throw MCPToolError{QStringLiteral("Couldn't open %1: it can't be read, or it isn't an EditroomLX project.").arg(file)};
+            tab = &emptyTab(ws);
+            // Missing media is reported in the answer rather than in a dialog the agent can't see.
+            if (!tab->model().openFile(path, false)) throw MCPToolError{QStringLiteral("Couldn't open %1.").arg(file)};
+        }
+        const Controller::Use use(*tab);
+        const bool ready = tab->finishedLoading(60);
+        if (tab->closed()) throw MCPToolError{QStringLiteral("The person closed %1.").arg(file)};
+        QJsonObject out = openedJSON(*tab);
+        if (already >= 0) out.insert("was_open", true);
+        if (!ready) out.insert("note", "Its media is still loading. Wait a little before editing.");
+        return jsonOut(out);
     }
     if (n == "export") {
         if (draft) throw MCPToolError{QStringLiteral("export isn't available while making a Magic edit; the person can export it when it's done.")};
@@ -1364,10 +1649,12 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         const auto [w, h] = s.renderSize(s.output(q));
         QJsonObject out{{"file", path}, {"size", s.format == ExportSettings::Format::wav ? QStringLiteral("audio") : QStringLiteral("%1×%2").arg(w).arg(h)}, {"status", "started"}};
         if (args.value("wait").toBool()) {
+            const StillOpen open(ctl);
             QElapsedTimer timer;
             timer.start();
             while (timer.elapsed() < 240000) {
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+                open.check();
                 const ExportQueue::Item* item = nullptr;
                 for (const auto& i : ctl.exports().items()) if (i.path == path) item = &i;
                 if (!item) break;
@@ -1917,7 +2204,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         if (!c.playsSource() || c.reversedFrom) throw MCPToolError{QStringLiteral("Only video and sound from a file can be reversed.")};
         const IdSet group = p.unlocked(p.linked({c.id}));
         const bool backwards = !c.playsBackwards();
-        if (backwards) for (const auto& x : p.clips) if (group.count(x.id) && x.kind == ClipKind::audio && x.assetID) ctl.prepareReversedAudio(*x.assetID);
+        if (backwards) for (const auto& x : p.clips) if (group.count(x.id) && x.kind == ClipKind::audio && x.assetID) ctl.prepareReversedAudio(ctl.soundID(x));
         perform({MagicEdit::change(c.id, backwards ? QStringLiteral("Reverse") : QStringLiteral("Forwards"), [=](Project& q) {
             for (auto& x : q.clips) {
                 if (!group.count(x.id) || !x.playsSource() || x.reversedFrom) continue;
@@ -1955,10 +2242,11 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
             x.start = at + (original.start - t0);
             copies.push_back(x);
         }
-        perform({MagicEdit::place(copies, c.assetID)}, m, draft);
+        const std::vector<MagicEdit> edits{MagicEdit::place(copies, c.assetID)};
+        perform(edits, m, draft);
         std::vector<Uuid> made;
         for (const auto& x : copies) made.push_back(x.id);
-        return jsonOut(clipsJSON(made, now()));
+        return jsonOut(clipsJSON(made, now())) + overwrote(edits);
     }
     if (n == "set_track") {
         if (!args.value("track").isString()) throw MCPToolError{QStringLiteral("track is needed (V1, A1…).")};
@@ -2009,7 +2297,7 @@ QJsonArray MCPTools::call(const QString& name, const QJsonObject& args, Controll
         solid.color = color;
         edits.push_back(MagicEdit::place({solid}, std::nullopt));
         perform(edits, m, draft);
-        return jsonOut(clipsJSON({solid.id}, now()));
+        return jsonOut(clipsJSON({solid.id}, now())) + overwrote(edits);
     }
     if (n == "set_solid_color") {
         const Clip& c = clipArg(args, p);

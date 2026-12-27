@@ -10,6 +10,7 @@
 #include "Thumbnails.h"
 #include "Controller.h"
 #include "engine/Sound.h"
+#include <QApplication>
 #include <QGraphicsOpacityEffect>
 #include <QLabel>
 #include <QMenu>
@@ -74,27 +75,57 @@ void InspectorPanel::effect(const IdSet& ids, const std::function<void(Clip&)>& 
     model().mutate([&](Project& p) { for (auto& c : p.clips) if (ids.count(c.id)) body(c); });
 }
 
-std::function<void(QMenu*)> InspectorPanel::sectionMenu(const QString& key, std::optional<Clip> source, const std::vector<Clip>& targets,
-                                                         std::function<void(Clip&, const Clip&)> apply, bool resettable,
-                                                         std::function<void()> reset, std::function<void()> remove) {
-    const IdSet ids = model().project().unlocked(idsOf(targets));
-    return [this, key, source, ids, apply, resettable, reset, remove](QMenu* menu) {
+void InspectorPanel::discardFocus() {
+    if (QWidget* w = QApplication::focusWidget(); w && isAncestorOf(w)) w->clearFocus();
+}
+
+void InspectorPanel::sectionMenu(InspectorSection* s, EditorModel::ClipSection section, const std::optional<Clip>& source, bool resettable,
+                                 std::function<void()> reset, std::function<void()> remove, const std::optional<Clip>& sound) {
+    auto letGo = [this](std::function<void()> run) -> std::function<void()> {
+        if (!run) return {};
+        return [this, run] { discardFocus(); run(); };
+    };
+    reset = letGo(std::move(reset));
+    remove = letGo(std::move(remove));
+    s->setMenu([this, section, source, sound, resettable, reset, remove](QMenu* menu) {
         EditorModel& m = model();
-        // As the Mac's SectionMenuButton: Copy and Paste name the section, then a divider, Reset and Remove Effect.
+        // As the Mac's SectionActions: Copy and Paste name the section, then a divider, Reset and Remove Effect.
         const QString title = menu->title();
         const auto named = [&title](const QString& verb) { return title.isEmpty() ? verb : verb + u' ' + title; };
-        addMenuAction(menu, named(QStringLiteral("Copy")), source ? std::function<void()>([&m, key, s = *source] { m.sectionCopies[key] = s; }) : nullptr);
-        std::function<void()> paste;
-        if (auto it = m.sectionCopies.find(key); it != m.sectionCopies.end() && !ids.empty()) {
-            paste = [&m, ids, apply, s = it->second] {
-                m.mutate([&](Project& p) { for (auto& c : p.clips) if (ids.count(c.id)) apply(c, s); });
-            };
-        }
-        addMenuAction(menu, named(QStringLiteral("Paste")), paste);
+        addMenuAction(menu, named(QStringLiteral("Copy")), source ? std::function<void()>([&m, section, c = *source, sound] {
+            m.copySection(section, c, sound ? &*sound : nullptr);
+        }) : nullptr);
+        addMenuAction(menu, named(QStringLiteral("Paste")), m.hasSectionCopy(section) ? std::function<void()>([&m, section] { m.pasteSection(section); }) : nullptr);
         if (resettable || remove) menu->addSeparator();
         if (resettable) addMenuAction(menu, QStringLiteral("Reset"), reset);
         if (remove) addMenuAction(menu, QStringLiteral("Remove Effect"), remove);
+    }, remove);
+}
+
+std::optional<InspectorPanel::Paste> InspectorPanel::pasteAction(const std::vector<Clip>& clips) {
+    using S = EditorModel::ClipSection;
+    const auto section = model().pasteableSection();
+    if (!section) return std::nullopt;
+    bool hasSound = false, hasPicture = false, movable = false;
+    for (const auto& c : clips) {
+        (c.kind == ClipKind::audio ? hasSound : hasPicture) = true;
+        if (c.isTransformable()) movable = true;
+    }
+    // The section's name as it's shown for what's picked.
+    auto title = [hasSound, hasPicture](S s) {
+        if (s == S::videoFade || s == S::audioFade) return hasSound && hasPicture ? EditorModel::sectionName(s) : QStringLiteral("Fade");
+        return s == S::titlePosition ? QStringLiteral("Transform") : EditorModel::sectionName(s);
     };
+    const QString name = *section == S::titlePosition && movable ? EditorModel::sectionName(*section) : title(*section);
+    return Paste{*section, QStringLiteral("Paste ") + name, [this, section = *section, title] {
+        discardFocus();
+        QStringList opens;
+        for (S s : model().pastedSections(section)) opens << title(s);
+        for (const auto& t : opens) QSettings().setValue(QStringLiteral("inspector.collapsed.") + t, false);
+        reveal_ = opens.value(0);
+        shown_.clear();
+        model().pasteSection(section);
+    }};
 }
 
 QWidget* InspectorPanel::effectRow(const Uuid& fid, const IdSet& ids, const QString& icon, const QString& label, double lo, double hi,
@@ -119,10 +150,9 @@ void InspectorPanel::effectSections(QVBoxLayout* v, const std::vector<Clip>& cli
         const HueSaturation hs = *c.hueSaturation;
         const IdSet ids = idsOf(have);
         auto* s = new InspectorSection(QStringLiteral("Hue/Saturation"));
-        s->setMenu(sectionMenu(QStringLiteral("Hue/Saturation"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                               [](Clip& t, const Clip& f) { t.hueSaturation = f.hueSaturation; }, true,
-                               hs.isNeutral() ? std::function<void()>() : [this, ids] { effect(ids, [](Clip& x) { if (x.hueSaturation) x.hueSaturation->shifts.clear(); }); },
-                               [this, ids] { effect(ids, [](Clip& x) { x.hueSaturation.reset(); }); }));
+        sectionMenu(s, EditorModel::ClipSection::hueSaturation, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                    hs.isNeutral() ? std::function<void()>() : [this, ids] { effect(ids, [](Clip& x) { if (x.hueSaturation) x.hueSaturation->shifts.clear(); }); },
+                    [this, ids] { effect(ids, [](Clip& x) { x.hueSaturation.reset(); }); });
         s->setAccessory(new CaptionEye(hs.on, [this, ids] { effect(ids, [](Clip& x) { if (x.hueSaturation) x.hueSaturation->on = !x.hueSaturation->on; }); }));
         QVBoxLayout* rows = nullptr;
         s->add(rowsBox(hs.on, &rows));
@@ -163,12 +193,11 @@ void InspectorPanel::effectSections(QVBoxLayout* v, const std::vector<Clip>& cli
         const LevelsAdjust lv = *c.levels;
         const IdSet ids = idsOf(have);
         auto* s = new InspectorSection(QStringLiteral("Levels"));
-        s->setMenu(sectionMenu(QStringLiteral("Levels"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                               [](Clip& t, const Clip& f) { t.levels = f.levels; }, true,
-                               lv.isNeutral() ? std::function<void()>() : [this, ids] {
+        sectionMenu(s, EditorModel::ClipSection::levels, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                    lv.isNeutral() ? std::function<void()>() : [this, ids] {
                                    effect(ids, [](Clip& x) { if (x.levels) { x.levels->black = 0; x.levels->white = 255; x.levels->midtones.reset(); } });
                                },
-                               [this, ids] { effect(ids, [](Clip& x) { x.levels.reset(); }); }));
+                    [this, ids] { effect(ids, [](Clip& x) { x.levels.reset(); }); });
         s->setAccessory(new CaptionEye(lv.on, [this, ids] { effect(ids, [](Clip& x) { if (x.levels) x.levels->on = !x.levels->on; }); }));
         QVBoxLayout* rows = nullptr;
         s->add(rowsBox(lv.on, &rows));
@@ -239,10 +268,9 @@ void InspectorPanel::effectSections(QVBoxLayout* v, const std::vector<Clip>& cli
         FilmGrain fresh;
         fresh.on = g.on;
         auto* s = new InspectorSection(QStringLiteral("Grain"));
-        s->setMenu(sectionMenu(QStringLiteral("Grain"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                               [](Clip& t, const Clip& f) { t.grain = f.grain; }, true,
-                               g == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.grain = fresh; }); },
-                               [this, ids] { effect(ids, [](Clip& x) { x.grain.reset(); }); }));
+        sectionMenu(s, EditorModel::ClipSection::grain, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                    g == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.grain = fresh; }); },
+                    [this, ids] { effect(ids, [](Clip& x) { x.grain.reset(); }); });
         s->setAccessory(new CaptionEye(g.on, [this, ids] { effect(ids, [](Clip& x) { if (x.grain) x.grain->on = !x.grain->on; }); }));
         QVBoxLayout* rows = nullptr;
         s->add(rowsBox(g.on, &rows));
@@ -265,10 +293,9 @@ void InspectorPanel::effectSections(QVBoxLayout* v, const std::vector<Clip>& cli
         ClipMask fresh;
         fresh.on = mk.on;
         auto* s = new InspectorSection(QStringLiteral("Mask"));
-        s->setMenu(sectionMenu(QStringLiteral("Mask"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                               [](Clip& t, const Clip& f) { t.mask = f.mask; }, true,
-                               mk == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.mask = fresh; }); },
-                               [this, ids] { effect(ids, [](Clip& x) { x.mask.reset(); }); }));
+        sectionMenu(s, EditorModel::ClipSection::mask, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                    mk == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.mask = fresh; }); },
+                    [this, ids] { effect(ids, [](Clip& x) { x.mask.reset(); }); });
         s->setAccessory(new CaptionEye(mk.on, [this, ids] { effect(ids, [](Clip& x) { if (x.mask) x.mask->on = !x.mask->on; }); }));
         QVBoxLayout* rows = nullptr;
         s->add(rowsBox(mk.on, &rows));
@@ -289,10 +316,9 @@ void InspectorPanel::effectSections(QVBoxLayout* v, const std::vector<Clip>& cli
         ChromaKey fresh;
         fresh.on = k.on;
         auto* s = new InspectorSection(QStringLiteral("Green Screen"));
-        s->setMenu(sectionMenu(QStringLiteral("Green Screen"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                               [](Clip& t, const Clip& f) { t.greenScreen = f.greenScreen; }, true,
-                               k == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.greenScreen = fresh; }); },
-                               [this, ids] { effect(ids, [](Clip& x) { x.greenScreen.reset(); }); }));
+        sectionMenu(s, EditorModel::ClipSection::greenScreen, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                    k == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.greenScreen = fresh; }); },
+                    [this, ids] { effect(ids, [](Clip& x) { x.greenScreen.reset(); }); });
         s->setAccessory(new CaptionEye(k.on, [this, ids] { effect(ids, [](Clip& x) { if (x.greenScreen) x.greenScreen->on = !x.greenScreen->on; }); }));
         QVBoxLayout* rows = nullptr;
         s->add(rowsBox(k.on, &rows));
@@ -315,9 +341,9 @@ void InspectorPanel::effectSections(QVBoxLayout* v, const std::vector<Clip>& cli
         const TextShadow sh = *c.dropShadow;
         const IdSet ids = idsOf(have);
         auto* s = new InspectorSection(QStringLiteral("Drop Shadow"));
-        s->setMenu(sectionMenu(QStringLiteral("Drop Shadow"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                               [](Clip& t, const Clip& f) { t.dropShadow = f.dropShadow; }, false, nullptr,
-                               [this, ids] { effect(ids, [](Clip& x) { x.dropShadow.reset(); }); }));
+        sectionMenu(s, EditorModel::ClipSection::dropShadow, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, false,
+                    {},
+                    [this, ids] { effect(ids, [](Clip& x) { x.dropShadow.reset(); }); });
         s->setAccessory(new CaptionEye(sh.on, [this, ids] { effect(ids, [](Clip& x) { if (x.dropShadow) x.dropShadow->on = !x.dropShadow->on; }); }));
         QVBoxLayout* rows = nullptr;
         s->add(rowsBox(sh.on, &rows));
@@ -357,10 +383,9 @@ void InspectorPanel::blendSection(QVBoxLayout* v, const std::vector<Clip>& clips
     ClipBlend fresh;
     fresh.on = b.on;
     auto* s = new InspectorSection(QStringLiteral("Blend"));
-    s->setMenu(sectionMenu(QStringLiteral("Blend"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                           [](Clip& t, const Clip& f) { t.blend = f.blend; }, true,
-                           b == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.blend = fresh; }); },
-                           [this, ids] { effect(ids, [](Clip& x) { x.blend.reset(); }); }));
+    sectionMenu(s, EditorModel::ClipSection::blend, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                b == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.blend = fresh; }); },
+                [this, ids] { effect(ids, [](Clip& x) { x.blend.reset(); }); });
     s->setAccessory(new CaptionEye(b.on, [this, ids] { effect(ids, [](Clip& x) { if (x.blend) x.blend->on = !x.blend->on; }); }));
     QVBoxLayout* rows = nullptr;
     s->add(rowsBox(b.on, &rows));
@@ -412,10 +437,9 @@ void InspectorPanel::voiceIsolationSection(QVBoxLayout* v, const std::vector<Cli
     VoiceIsolation fresh;
     fresh.on = e.on;
     auto* s = new InspectorSection(QStringLiteral("Voice Isolation"));
-    s->setMenu(sectionMenu(QStringLiteral("Voice Isolation"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                           [](Clip& t, const Clip& f) { t.voiceIsolation = f.voiceIsolation; }, true,
-                           e == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.voiceIsolation = fresh; }); },
-                           [this, ids] { effect(ids, [](Clip& x) { x.voiceIsolation.reset(); }); }));
+    sectionMenu(s, EditorModel::ClipSection::voiceIsolation, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                e == fresh ? std::function<void()>() : [this, ids, fresh] { effect(ids, [&](Clip& x) { x.voiceIsolation = fresh; }); },
+                [this, ids] { effect(ids, [](Clip& x) { x.voiceIsolation.reset(); }); });
     s->setAccessory(new CaptionEye(e.on, [this, ids] { effect(ids, [](Clip& x) { if (x.voiceIsolation) x.voiceIsolation->on = !x.voiceIsolation->on; }); }));
     QVBoxLayout* rows = nullptr;
     s->add(rowsBox(e.on, &rows));
@@ -424,7 +448,7 @@ void InspectorPanel::voiceIsolationSection(QVBoxLayout* v, const std::vector<Cli
                               [](Clip& x, double val) { if (x.voiceIsolation) x.voiceIsolation->amount = std::round(val); }));
     // While the files' sound is being split: a spinner and how far along, beside the title.
     std::set<Uuid> files;
-    for (const auto& x : have) if (x.assetID) files.insert(*x.assetID);
+    for (const auto& x : have) if (x.assetID) files.insert(c_.media().soundID(x));
     SoundStore* sound = &c_.sound();
     auto* status = new EnhanceStatus([sound, files]() -> std::optional<double> {
         double sum = 0;
@@ -446,10 +470,9 @@ void InspectorPanel::equalizerSection(QVBoxLayout* v, const std::vector<Clip>& c
     const IdSet ids = idsOf(have);
     const bool flat = e.bass == 0 && e.mid == 0 && e.treble == 0 && !e.cutRumble;
     auto* s = new InspectorSection(QStringLiteral("Equalizer"));
-    s->setMenu(sectionMenu(QStringLiteral("Equalizer"), have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, have,
-                           [](Clip& t, const Clip& f) { t.eq = f.eq; }, true,
-                           flat ? std::function<void()>() : [this, ids] { effect(ids, [](Clip& x) { x.eq = Equalizer(); }); },
-                           [this, ids] { effect(ids, [](Clip& x) { x.eq.reset(); }); }));
+    sectionMenu(s, EditorModel::ClipSection::equalizer, have.size() == 1 ? std::optional<Clip>(c) : std::nullopt, true,
+                flat ? std::function<void()>() : [this, ids] { effect(ids, [](Clip& x) { x.eq = Equalizer(); }); },
+                [this, ids] { effect(ids, [](Clip& x) { x.eq.reset(); }); });
     s->setAccessory(new CaptionEye(e.on, [this, ids] { effect(ids, [](Clip& x) { if (x.eq) x.eq->on = !x.eq->on; }); }));
     QVBoxLayout* rows = nullptr;
     s->add(rowsBox(e.on, &rows));
@@ -487,18 +510,15 @@ void InspectorPanel::fillAddEffect(QMenu* menu) {
     if (clips.empty()) return;
     const IdSet ids = m.project().unlocked(idsOf(clips));
     std::vector<Clip> targets, footage, voices;
-    bool allPictures = true;
-    for (const auto& c : clips) if (c.kind != ClipKind::audio && !c.isTransformable()) allPictures = false;
     for (const auto& c : clips) {
         if (!ids.count(c.id)) continue;
         if (c.kind == ClipKind::audio) voices.push_back(c);
-        else if (c.isTransformable() && allPictures) {
+        else if (c.isTransformable()) {
             targets.push_back(c);
             if (c.kind == ClipKind::video || c.kind == ClipKind::image) footage.push_back(c);
         }
     }
-    const bool several = targets.size() > 1;
-    // Adds (or pastes) on the clips `which` picks, as one step; the section added opens and is scrolled to.
+    // Adds on the clips `which` picks, as one step; the section added opens and is scrolled to.
     auto each = [this](const std::vector<Clip>& which, std::function<void(Clip&)> body, QStringList opens) -> std::function<void()> {
         const IdSet w = idsOf(which);
         return [this, w, body, opens] {
@@ -533,41 +553,6 @@ void InspectorPanel::fillAddEffect(QMenu* menu) {
         {QStringLiteral("Voice Isolation"), add(voices, [](const Clip& c) { return !c.voiceIsolation; }, [](Clip& c) { c.voiceIsolation = VoiceIsolation(); }, QStringLiteral("Voice Isolation"))},
         {QStringLiteral("Equalizer"), add(voices, [](const Clip& c) { return !c.eq; }, [](Clip& c) { c.eq = Equalizer(); }, QStringLiteral("Equalizer"))},
     };
-    // Paste is offered for one clip that hasn't got the effect, or for several (all of them get it).
-    std::vector<Item> pastes;
-    auto paste = [&](const QString& section, bool has, const std::vector<Clip>& which, std::function<bool(const Clip&)> lacking,
-                     std::function<void(Clip&)> body, QStringList opens = {}) {
-        if (!has || which.empty()) return;
-        bool any = several;
-        for (const auto& c : which) if (lacking(c)) any = true;
-        if (!any) return;
-        pastes.push_back({QStringLiteral("Paste ") + section, each(which, body, opens.isEmpty() ? QStringList{section} : opens)});
-    };
-    const auto& copies = m.sectionCopies;
-    auto copied = [&copies](const QString& k) -> const Clip* { auto it = copies.find(k); return it == copies.end() ? nullptr : &it->second; };
-    if (const auto& g = m.copiedGrade(); g && !g->isEmpty()) {
-        const auto gc = *g;
-        paste(QStringLiteral("Grade"), true, footage, [](const Clip& c) { return !c.grade && !c.hueSaturation && !c.levels; },
-              [gc](Clip& c) { c.grade = gc.color; c.hueSaturation = gc.hueSaturation; c.levels = gc.levels; },
-              {QStringLiteral("Grade"), QStringLiteral("Hue/Saturation"), QStringLiteral("Levels")});
-    }
-    if (const Clip* s = copied(QStringLiteral("Hue/Saturation")); s && s->hueSaturation)
-        paste(QStringLiteral("Hue/Saturation"), true, footage, [](const Clip& c) { return !c.hueSaturation; }, [v = s->hueSaturation](Clip& c) { c.hueSaturation = v; });
-    if (const Clip* s = copied(QStringLiteral("Levels")); s && s->levels)
-        paste(QStringLiteral("Levels"), true, footage, [](const Clip& c) { return !c.levels; }, [v = s->levels](Clip& c) { c.levels = v; });
-    if (const Clip* s = copied(QStringLiteral("Grain")); s && s->grain)
-        paste(QStringLiteral("Grain"), true, targets, [](const Clip& c) { return !c.grain; }, [v = s->grain](Clip& c) { c.grain = v; });
-    if (const Clip* s = copied(QStringLiteral("Blend")); s && s->blend)
-        paste(QStringLiteral("Blend"), true, targets, [](const Clip& c) { return !c.blend; }, [v = s->blend](Clip& c) { c.blend = v; });
-    if (const Clip* s = copied(QStringLiteral("Mask")); s && s->mask)
-        paste(QStringLiteral("Mask"), true, targets, [](const Clip& c) { return !c.mask; }, [v = s->mask](Clip& c) { c.mask = v; });
-    if (const Clip* s = copied(QStringLiteral("Green Screen")); s && s->greenScreen)
-        paste(QStringLiteral("Green Screen"), true, footage, [](const Clip& c) { return !c.greenScreen; }, [v = s->greenScreen](Clip& c) { c.greenScreen = v; });
-    if (const Clip* s = copied(QStringLiteral("Voice Isolation")); s && s->voiceIsolation)
-        paste(QStringLiteral("Voice Isolation"), true, voices, [](const Clip& c) { return !c.voiceIsolation; }, [v = s->voiceIsolation](Clip& c) { c.voiceIsolation = v; });
-    if (const Clip* s = copied(QStringLiteral("Equalizer")); s && s->eq)
-        paste(QStringLiteral("Equalizer"), true, voices, [](const Clip& c) { return !c.eq; }, [v = s->eq](Clip& c) { c.eq = v; });
-
     auto addGroup = [menu](const std::vector<Item>& items) {
         bool any = false;
         for (const auto& i : items) if (i.run) any = true;
@@ -575,18 +560,24 @@ void InspectorPanel::fillAddEffect(QMenu* menu) {
         if (!menu->isEmpty()) menu->addSeparator();
         for (const auto& i : items) if (i.run) addMenuAction(menu, i.title, i.run);
     };
-    // Colour and grain, then the layered ones, then sound, then pastes.
+    // Colour and grain, then the layered ones, then sound, then the paste that matches what was copied.
     addGroup(look);
     addGroup(layered);
     addGroup(sound);
-    addGroup(pastes);
+    if (const auto paste = pasteAction(clips); paste && !menu->isEmpty() && EditorModel::isEffect(paste->section)) {
+        menu->addSeparator();
+        addMenuAction(menu, paste->title, paste->run);
+    }
 }
 
 void InspectorPanel::fillProperties(QMenu* menu) {
     EditorModel& m = model();
-    if (selected().empty()) return;
+    const auto clips = selected();
+    if (clips.empty()) return;
     addMenuAction(menu, QStringLiteral("Copy Properties"), m.canCopyProperties() ? std::function<void()>([&m] { m.copyProperties(); }) : nullptr);
-    addMenuAction(menu, QStringLiteral("Paste Properties"), m.canPasteProperties() ? std::function<void()>([&m] { m.pasteProperties(); }) : nullptr);
+    // One Paste, for whatever was copied last.
+    if (const auto paste = pasteAction(clips)) addMenuAction(menu, paste->title, paste->run);
+    else addMenuAction(menu, QStringLiteral("Paste Properties"), m.canPasteProperties() ? std::function<void()>([&m] { m.pasteProperties(); }) : nullptr);
     menu->addSeparator();
     addMenuAction(menu, QStringLiteral("Reset All"), m.canResetProperties() ? std::function<void()>([&m] { m.resetProperties(); }) : nullptr);
     addMenuAction(menu, QStringLiteral("Remove All Effects"), m.canRemoveEffects() ? std::function<void()>([&m] { m.removeEffects(); }) : nullptr);

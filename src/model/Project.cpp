@@ -264,6 +264,20 @@ QString Project::name(const Clip& c) const {
     }
 }
 
+Uuid soundID(const Uuid& file, int recording) {
+    if (recording <= 0) return file;
+    QByteArray b = file.toRfc4122();
+    b[15] = char(uint8_t(b[15]) ^ uint8_t(recording & 0xFF));
+    b[0] = char(uint8_t(b[0]) ^ 0xA5);
+    return QUuid::fromRfc4122(b);
+}
+
+Clip Project::sound(const Clip& c) const {
+    if (c.kind == ClipKind::audio || !c.linkID) return c;
+    for (const auto& o : clips) if (o.linkID == c.linkID && o.kind == ClipKind::audio && o.assetID == c.assetID) return o;
+    return c;
+}
+
 IdSet Project::linked(const IdSet& ids) const {
     std::set<Uuid> links;
     for (const auto& c : clips) if (ids.count(c.id) && c.linkID) links.insert(*c.linkID);
@@ -495,6 +509,7 @@ IdSet Project::split(const IdSet& ids, double t) {
         Clip right = c;
         right.id = newUuid();
         right.fadeIn = 0;
+        right.transitionIn.reset();
         right.trimHead(t);
         if (c.linkID) {
             auto it = linkMap.find(*c.linkID);
@@ -508,6 +523,120 @@ IdSet Project::split(const IdSet& ids, double t) {
         created.insert(right.id);
     }
     return created;
+}
+
+/// `a` and `b` as the one clip they were cut from, if that's all the cut between them is: the footage runs on
+/// across it and nothing about either differs, so splitting it there again gives the same two clips.
+std::optional<Clip> Project::joined(const Clip& a, const Clip& b) const {
+    const double frame = 0.5 / fps, eps = 1e-3;
+    if (!(a.trackID == b.trackID && std::abs(a.end() - b.start) < frame && !b.transitionIn && a.fadeOut < eps && b.fadeIn < eps)) return std::nullopt;
+    Clip c = a;
+    c.duration = b.end() - a.start;
+    c.fadeOut = b.fadeOut;
+    c.fadeOutCurve = b.fadeOutCurve;
+    // A zoom or move carries on across the cut: the points past it are the second clip's.
+    auto carry = [&](auto& to, const auto& m, const auto* n) {
+        auto point = [&](double p, double q) { return p < a.duration - eps ? p : a.duration + q; };
+        to.p1 = point(m.p1, n ? n->p1 : 0); to.p2 = point(m.p2, n ? n->p2 : 0);
+        to.p3 = point(m.p3, n ? n->p3 : 0); to.p4 = point(m.p4, n ? n->p4 : 0);
+    };
+    if (a.transform && a.transform->zoom) carry(*c.transform->zoom, *a.transform->zoom, b.transform && b.transform->zoom ? &*b.transform->zoom : nullptr);
+    for (auto k : {&ClipTransform::xMove, &ClipTransform::yMove})
+        if (a.transform && (*a.transform).*k) carry(*((*c.transform).*k), *((*a.transform).*k), b.transform && (*b.transform).*k ? &*((*b.transform).*k) : nullptr);
+    Clip left = c, right = c;
+    left.fadeOut = 0;
+    left.trimTail(a.end());
+    right.fadeIn = 0;
+    right.transitionIn.reset();
+    right.trimHead(a.end());
+    auto same = [&](const Clip& x, const Clip& y) {
+        auto points = [](const Clip& c) {
+            std::vector<double> v{c.fadeIn, c.fadeOut};
+            auto add = [&](const auto* m) { for (double p : {m ? m->p1 : 0, m ? m->p2 : 0, m ? m->p3 : 0, m ? m->p4 : 0}) v.push_back(p); };
+            add(c.transform && c.transform->zoom ? &*c.transform->zoom : nullptr);
+            add(c.transform && c.transform->xMove ? &*c.transform->xMove : nullptr);
+            add(c.transform && c.transform->yMove ? &*c.transform->yMove : nullptr);
+            return v;
+        };
+        // The rest exactly the same; times to within half a frame.
+        auto rest = [&](const Clip& c) {
+            Clip r = c;
+            r.id = x.id; r.linkID.reset(); r.start = 0; r.duration = 1; r.sourceStart = 0; r.fadeIn = 0; r.fadeOut = 0;
+            if (c.fadeIn < eps) r.fadeInCurve.reset();
+            if (c.fadeOut < eps) r.fadeOutCurve.reset();
+            auto clear = [](auto& m) { if (m) m->p1 = m->p2 = m->p3 = m->p4 = 0; };
+            if (r.transform) { clear(r.transform->zoom); clear(r.transform->xMove); clear(r.transform->yMove); }
+            return r;
+        };
+        if (!(std::abs(x.sourceStart - y.sourceStart) < frame * std::max(1.0, y.speed))) return false;
+        const auto px = points(x), py = points(y);
+        for (size_t i = 0; i < px.size(); ++i) if (!(std::abs(px[i] - py[i]) < frame)) return false;
+        return rest(x) == rest(y);
+    };
+    return same(left, a) && same(right, b) ? std::optional<Clip>(c) : std::nullopt;
+}
+
+/// The cut Join Clips takes out next: the joined clips and the ids of the ones they take in. A video and its sound
+/// are joined together or not at all. With one clip picked, it's the cut at either end of it nearest `t`; with
+/// more, the first one between them.
+std::optional<Project::Join> Project::nextJoin(const IdSet& ids, double t) const {
+    const IdSet picked = linked(ids);
+    if (unlocked(picked) != picked) return std::nullopt;
+    auto key = [](const Clip& c) { return c.linkID.value_or(c.id); };
+    std::map<Uuid, std::vector<Clip>> groups;
+    for (const auto& c : clips) groups[key(c)].push_back(c);
+    std::set<Uuid> pickedGroups, pickedTracks;
+    for (const auto& c : clips) if (picked.count(c.id)) { pickedGroups.insert(key(c)); pickedTracks.insert(c.trackID); }
+    const bool one = pickedGroups.size() == 1;
+    std::vector<std::pair<Clip, Clip>> cuts;
+    for (const auto& track : pickedTracks) {
+        std::vector<Clip> order;
+        for (const auto& c : clips) if (c.trackID == track) order.push_back(c);
+        std::stable_sort(order.begin(), order.end(), [](const Clip& a, const Clip& b) { return a.start < b.start; });
+        for (size_t i = 0; i + 1 < order.size(); ++i) {
+            const bool inA = picked.count(order[i].id) > 0, inB = picked.count(order[i + 1].id) > 0;
+            if (one ? inA != inB : inA && inB) cuts.emplace_back(order[i], order[i + 1]);
+        }
+    }
+    std::stable_sort(cuts.begin(), cuts.end(), [&](const auto& x, const auto& y) {
+        return one ? std::abs(x.first.end() - t) < std::abs(y.first.end() - t) : x.first.end() < y.first.end();
+    });
+    for (const auto& [a, b] : cuts) {
+        const auto &ga = groups[key(a)], &gb = groups[key(b)];
+        if (ga.size() != gb.size() || a.linkID.has_value() != b.linkID.has_value() || (a.linkID && a.linkID == b.linkID)) continue;
+        Join j;
+        std::set<Uuid> tracks;
+        for (const auto& x : ga) {
+            tracks.insert(x.trackID);
+            const auto y = std::find_if(gb.begin(), gb.end(), [&](const Clip& c) { return c.trackID == x.trackID; });
+            if (y == gb.end()) continue;
+            if (auto whole = joined(x, *y)) j.joined.push_back(*whole);
+        }
+        if (j.joined.size() != ga.size() || tracks.size() != ga.size()) continue;
+        for (const auto& c : gb) j.gone.insert(c.id);
+        return j;
+    }
+    return std::nullopt;
+}
+
+bool Project::canJoin(const IdSet& ids, double t) const { return !ids.empty() && nextJoin(ids, t).has_value(); }
+
+IdSet Project::joinClips(const IdSet& ids, double t) {
+    IdSet left = linked(ids);
+    auto groupCount = [&] {
+        std::set<Uuid> g;
+        for (const auto& c : clips) if (left.count(c.id)) g.insert(c.linkID.value_or(c.id));
+        return g.size();
+    };
+    const bool one = groupCount() == 1;
+    while (auto next = nextJoin(left, t)) {
+        for (const auto& c : next->joined) if (auto i = index(c.id)) clips[*i] = c;
+        std::erase_if(clips, [&](const Clip& c) { return next->gone.count(c.id) > 0; });
+        for (const auto& id : next->gone) left.erase(id);
+        for (const auto& c : next->joined) left.insert(c.id);
+        if (one || groupCount() == 1) break;
+    }
+    return left;
 }
 
 void Project::remove(const IdSet& ids, bool ripple) {
@@ -535,6 +664,113 @@ void Project::rippleRemove(double a, double b, const IdSet& tracksIn) {
     const double eps = 0.5 / fps;
     std::erase_if(clips, [&](const Clip& c) { return on(c) && c.start >= a - eps && c.end() <= b + eps; });
     for (auto& c : clips) if (on(c) && c.start >= b - eps) c.start = std::max(0.0, c.start - gapLen);
+}
+
+void Project::rippleDelete(const IdSet& ids) {
+    const double eps = 0.5 / fps;
+    // Lowest first, sounds last: what's deleted along with a shot under it closes up by that shot's length.
+    std::vector<Track> all = videoTracks;
+    all.insert(all.end(), audioTracks.begin(), audioTracks.end());
+    std::map<Uuid, int> depths;
+    for (size_t i = 0; i < all.size(); ++i) depths.emplace(all[i].id, int(i));
+    auto depth = [&](const Uuid& track) { auto it = depths.find(track); return it == depths.end() ? 0 : it->second; };
+    auto before = [&](const Clip& a, const Clip& b) { return std::make_pair(depth(a.trackID), a.start) < std::make_pair(depth(b.trackID), b.start); };
+    std::map<Uuid, std::vector<Clip>> byLink;
+    for (const auto& c : clips) if (ids.count(c.id)) byLink[c.linkID.value_or(c.id)].push_back(c);
+    std::vector<std::vector<Clip>> groups;
+    for (auto& [key, g] : byLink) {
+        std::stable_sort(g.begin(), g.end(), before);
+        groups.push_back(g);
+    }
+    std::stable_sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) { return before(a[0], b[0]); });
+    struct Cut { Clip lead; std::vector<Clip> removed; };
+    std::vector<Cut> cuts;
+    for (const auto& g : groups) {
+        auto i = std::find_if(cuts.begin(), cuts.end(), [&](const Cut& c) { return c.lead.start < g[0].end() - eps && c.lead.end() > g[0].start + eps; });
+        if (i != cuts.end()) i->removed.insert(i->removed.end(), g.begin(), g.end());
+        else cuts.push_back({g[0], g});
+    }
+    std::erase_if(clips, [&](const Clip& c) { return ids.count(c.id) > 0; });
+    std::stable_sort(cuts.begin(), cuts.end(), [](const Cut& a, const Cut& b) { return a.lead.start > b.lead.start; });
+    for (auto& [lead, removed] : cuts) {
+        IdSet own, busy, moving;
+        for (const auto& r : removed) own.insert(r.trackID);
+        for (const auto& c : clips) if (c.start < lead.end() - eps && c.end() > lead.start + eps) busy.insert(c.trackID);
+        const bool overPicture = std::any_of(videoTracks.begin(), videoTracks.end(), [&](const Track& t) { return busy.count(t.id) && depth(t.id) < depth(lead.trackID); });
+        for (const auto& t : all) if (!t.locked && !busy.count(t.id) && (!overPicture || own.count(t.id))) moving.insert(t.id);
+        // A video and its sound stay together: neither moves if the other's track can't.
+        std::vector<Clip> later;
+        for (const auto& c : clips) if (c.linkID && c.start >= lead.end() - eps) later.push_back(c);
+        for (;;) {
+            const auto stuck = std::find_if(later.begin(), later.end(), [&](const Clip& c) {
+                return moving.count(c.trackID) && !own.count(c.trackID)
+                    && std::any_of(clips.begin(), clips.end(), [&](const Clip& o) { return o.linkID == c.linkID && o.id != c.id && !moving.count(o.trackID); });
+            });
+            if (stuck == later.end()) break;
+            moving.erase(stuck->trackID);
+        }
+        for (auto& c : clips) if (moving.count(c.trackID) && c.start >= lead.end() - eps) c.start = std::max(0.0, c.start - lead.duration);
+        // Its own track, with something else there: only the time that was taken out of it.
+        std::stable_sort(removed.begin(), removed.end(), [](const Clip& a, const Clip& b) { return a.start > b.start; });
+        for (const auto& r : removed) {
+            if (moving.count(r.trackID)) continue;
+            for (auto& c : clips) if (c.trackID == r.trackID && c.start >= r.end() - 1e-6) c.start = std::max(0.0, c.start - r.duration);
+        }
+    }
+}
+
+void Project::insertGap(double t, double gap, const IdSet& tracksIn) {
+    if (!(gap > 1e-9)) return;
+    IdSet trk, across;
+    for (const auto& id : tracksIn) if (!isLocked(id)) trk.insert(id);
+    for (const auto& c : clips) if (trk.count(c.trackID) && c.start < t && c.end() > t) across.insert(c.id);
+    split(across, t);
+    const double eps = 0.5 / fps;
+    for (auto& c : clips) if (trk.count(c.trackID) && c.start >= t - eps) c.start += gap;
+}
+
+void Project::rippleTrim(const Clip& clip, const IdSet& ids, double start, double end) {
+    IdSet every;
+    for (const auto& t : videoTracks) every.insert(t.id);
+    for (const auto& t : audioTracks) every.insert(t.id);
+    if (end < clip.end()) rippleRemove(end, clip.end(), every);
+    if (end > clip.end()) {
+        makeRoom(clip.end(), end - clip.end(), ids, false);
+        for (auto& c : clips) if (ids.count(c.id)) c.trimTail(c.end() + end - clip.end());
+    }
+    if (start > clip.start) {
+        // Trimmed rather than cut, so it's still the same clip.
+        for (auto& c : clips) if (ids.count(c.id) && std::abs(c.start - clip.start) < 0.5 / fps) c.trimHead(start);
+        rippleRemove(clip.start, start, every);
+    }
+    if (start < clip.start) {
+        const double by = clip.start - start;
+        makeRoom(clip.start, by, ids, true);
+        for (auto& c : clips) if (ids.count(c.id)) c.trimHead(c.start - by);
+    }
+}
+
+/// Moves what starts at `t` or later along, with anything linked to it. On a track with one of `ids`, what
+/// comes after that clip; the clips in `ids` themselves only when `moving`.
+void Project::makeRoom(double t, double gap, const IdSet& ids, bool moving) {
+    const double eps = 0.5 / fps;
+    std::map<Uuid, double> from, first;
+    for (const auto& c : clips) if (ids.count(c.id)) from[c.trackID] = moving ? c.start : c.end();
+    IdSet later;
+    for (const auto& c : clips) {
+        const auto f = from.find(c.trackID);
+        if (!ids.count(c.id) && c.start >= (f == from.end() ? t : f->second) - eps) later.insert(c.id);
+    }
+    // A sound that starts before its picture goes with it, and so does what follows it on its track.
+    later = linked(later);
+    for (const auto& id : ids) later.erase(id);
+    for (const auto& c : clips)
+        if (later.count(c.id)) { auto [it, fresh] = first.emplace(c.trackID, c.start); if (!fresh) it->second = std::min(it->second, c.start); }
+    for (auto& c : clips) {
+        if (isLocked(c.trackID)) continue;
+        const auto f = first.find(c.trackID);
+        if (ids.count(c.id) ? moving : f != first.end() && c.start >= f->second - eps) c.start += gap;
+    }
 }
 
 void Project::setSpeed(const IdSet& ids, double speed, bool sticky) {
