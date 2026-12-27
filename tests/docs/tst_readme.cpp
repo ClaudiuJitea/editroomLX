@@ -1,4 +1,4 @@
-// The README's screenshots, staged in the Grey theme: the editor with a cut, the grade, effects, sound, keyframes and title inspectors,
+// The README's screenshots, staged in the Grey theme: the editor with a cut, the video scopes, the grade, effects, sound, keyframes and title inspectors,
 // Magic (the box, the thinking scene, the cursors), Settings and Export. Run by scripts/make-readme-shots.sh, which
 // makes the demo footage first; skipped without ER_SHOTS and ER_README_MEDIA.
 #include "mcp/MCPServer.h"
@@ -161,6 +161,17 @@ private slots:
         save(w.get(), "editor");
     }
 
+    /// The video scopes (1.7) beside the picture, on the graded shot.
+    void scopes() {
+        c->model().setSelection({graded});
+        c->model().setShowScopes(true);
+        c->model().seek(1.8);
+        QTRY_VERIFY_WITH_TIMEOUT(c->scopes().traces(), 5000);
+        settle(1500);
+        save(w.get(), "scopes");
+        c->model().setShowScopes(false);
+    }
+
     void titles() {
         c->model().setSelection({title});
         c->model().seek(1.6);
@@ -231,7 +242,8 @@ private slots:
         QVERIFY(plan.plan);
         bool over = false;
         MagicShow::play(*c, *plan.plan, [&](bool) { over = true; });
-        settle(350);
+        // Two of them on their way, before anything's changed.
+        settle(600);
         save(w.get(), "magic-cursors");
         QTRY_VERIFY_WITH_TIMEOUT(over, 10000);
         c->model().undo();
@@ -261,6 +273,7 @@ private slots:
     }
 
     void exportDialog() {
+        if (const QString videos = QDir::homePath() + QStringLiteral("/Videos"); QDir(videos).exists()) c->model().setExportTarget(QStringLiteral("Road Trip"), videos);
         ExportDialog d(*c, w.get());
         d.show();
         settle();
