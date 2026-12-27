@@ -53,6 +53,12 @@ public:
     static double magicGainNorm(double db) { return gainNorm(db); }
     /// The wheel and pinch from the track headers beside it scroll and zoom it too.
     void scrollBy(QWheelEvent* e) { wheelEvent(e); }
+    /// A drag over the track headers, handed on by them: shows where it would land (false if it can't), forgets it, or
+    /// drops it there. They call these rather than pass the event on: Qt gives a drag's events to the widget the
+    /// pointer is over, whichever one they're sent to, so it would come straight back to the headers, for ever.
+    bool dragOver(const QMimeData* mime, QPointF p) { return updateDrop(mime, p); }
+    void dragAway() { clearDrop(); }
+    bool dropAt(const QMimeData* mime, QPointF p);
 
 protected:
     void paintEvent(QPaintEvent*) override;

@@ -1350,15 +1350,19 @@ void TimelineCanvas::dragMoveEvent(QDragMoveEvent* e) {
 void TimelineCanvas::dragLeaveEvent(QDragLeaveEvent*) { clearDrop(); }
 
 void TimelineCanvas::dropEvent(QDropEvent* e) {
-    updateDrop(e->mimeData(), e->position());
-    if (!dropInfo_) return;
+    if (dropAt(e->mimeData(), e->position())) e->acceptProposedAction();
+}
+
+bool TimelineCanvas::dropAt(const QMimeData* mime, QPointF p) {
+    updateDrop(mime, p);
+    if (!dropInfo_) return false;
     const DropInfo info = *dropInfo_;
     const auto pending = ghosts_;
     clearDrop();
     EditorModel& m = c_.model();
-    if (e->mimeData()->hasUrls()) {
+    if (mime->hasUrls()) {
         QStringList paths;
-        for (const QUrl& u : e->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
+        for (const QUrl& u : mime->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
         c_.importFiles(paths, true, [&m, info](std::vector<MediaAsset> assets) {
             double t = info.start;
             std::vector<Clip> clips;
@@ -1373,15 +1377,14 @@ void TimelineCanvas::dropEvent(QDropEvent* e) {
                 m.clearMediaPicks();
             }
         });
-        e->acceptProposedAction();
-        return;
+        return true;
     }
-    if (pending.empty()) return;
+    if (pending.empty()) return false;
     m.insert(pending);
     // Only the new timeline clips are picked, so Delete takes them off the timeline, not out of Media.
     m.clearMediaPicks();
     setFocus();
-    e->acceptProposedAction();
+    return true;
 }
 
 // MARK: Drawing

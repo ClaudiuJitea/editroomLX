@@ -16,6 +16,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTest>
+#include <QWindow>
 #include <cmath>
 
 using namespace er;
@@ -364,6 +365,76 @@ private slots:
         QApplication::sendEvent(canvas(), &dropped);
         settle();
         QCOMPARE(m().project().clips.size(), before + 1);
+    }
+
+    /// A drag as the desktop delivers it: to the window, which finds the widget it's over. On its way from the Media
+    /// panel it crosses the track headers, which hand it to the timeline: that once went round for ever, and crashed.
+    void dropAcrossTheHeaders() {
+        reset();
+        QWidget* window = panel->window();
+        QVERIFY(window->windowHandle());
+        QMimeData mime;
+        mime.setData(QStringLiteral("application/x-editroom-asset"), (QStringLiteral("editroom:") + tone.id.toString()).toUtf8());
+        const TimelineLayout layout(m().project(), m().view().rowHeight);
+        double y = 0;
+        for (const auto& row : layout.rows) if (row.track.kind == TrackKind::audio && row.index == 0) y = TimelineLayout::ruler + row.y - m().view().scrollY + row.height / 2;
+        const QPoint over = canvas()->mapTo(window, QPointF(canvas()->x(9), y).toPoint());
+        const QPoint headers = canvas()->mapTo(window, QPoint(-20, int(y)));
+        QVERIFY(window->rect().contains(over) && window->rect().contains(headers));
+        auto enter = [&](QPoint at) {
+            QDragEnterEvent e(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window->windowHandle(), &e);
+            return e.isAccepted();
+        };
+        auto move = [&](QPoint at) {
+            QDragMoveEvent e(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window->windowHandle(), &e);
+            return e.isAccepted();
+        };
+        auto leave = [&] {
+            QDragLeaveEvent e;
+            QCoreApplication::sendEvent(window->windowHandle(), &e);
+        };
+        auto drop = [&](QPoint at) {
+            QDropEvent e(QPointF(at), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(window->windowHandle(), &e);
+            settle();
+            return e.isAccepted();
+        };
+        auto added = [&](const IdSet& before) {
+            std::vector<Clip> out;
+            for (const auto& cl : m().project().clips) if (!before.count(cl.id)) out.push_back(cl);
+            return out;
+        };
+        IdSet before;
+        for (const auto& cl : m().project().clips) before.insert(cl.id);
+
+        // Across the headers, on to the timeline, and dropped there.
+        QVERIFY(enter(headers));
+        for (int i = 0; i < 5; ++i) QVERIFY(move(headers + QPoint(i, 0)));
+        for (int i = 1; i <= 8; ++i) QVERIFY(move(headers + (over - headers) * i / 8));
+        QVERIFY(drop(over));
+        auto fresh = added(before);
+        QCOMPARE(fresh.size(), size_t(1));
+        QVERIFY2(std::abs(fresh[0].start - 9) < 0.2, qPrintable(QString::number(fresh[0].start)));
+        reset();
+
+        // Back out over the headers and away: nothing lands.
+        QVERIFY(enter(over));
+        QVERIFY(move(headers));
+        leave();
+        settle();
+        QCOMPARE(added(before).size(), size_t(0));
+
+        // Dropped on the headers: it lands at the start of that row.
+        QVERIFY(enter(headers));
+        QVERIFY(move(headers));
+        QVERIFY(drop(headers));
+        fresh = added(before);
+        QCOMPARE(fresh.size(), size_t(1));
+        QCOMPARE(fresh[0].start, 0.0);
+        QCOMPARE(m().project().track(fresh[0].trackID)->kind, TrackKind::audio);
+        reset();
     }
 
     /// Filmstrips look as the clip will: an Apple Log clip's Exposure brightens them (it's applied in the Log

@@ -390,21 +390,14 @@ protected:
     void wheelEvent(QWheelEvent* e) override { canvas_.scrollBy(e); }
     // Drags over the headers: handed to the timeline, at the same height (left of its first frame).
     QPointF onCanvas(QPointF p) const { return QPointF(canvas_.mapFromGlobal(mapToGlobal(p.toPoint()))); }
-    void dragEnterEvent(QDragEnterEvent* e) override {
-        QDragEnterEvent f(onCanvas(e->position()).toPoint(), e->possibleActions(), e->mimeData(), e->buttons(), e->modifiers());
-        QCoreApplication::sendEvent(&canvas_, &f);
-        if (f.isAccepted()) e->acceptProposedAction(); else e->ignore();
-    }
-    void dragMoveEvent(QDragMoveEvent* e) override {
-        QDragMoveEvent f(onCanvas(e->position()).toPoint(), e->possibleActions(), e->mimeData(), e->buttons(), e->modifiers());
-        QCoreApplication::sendEvent(&canvas_, &f);
-        if (f.isAccepted()) e->acceptProposedAction(); else e->ignore();
-    }
-    void dragLeaveEvent(QDragLeaveEvent* e) override { QCoreApplication::sendEvent(&canvas_, e); }
+    void dragEnterEvent(QDragEnterEvent* e) override { over(e); }
+    void dragMoveEvent(QDragMoveEvent* e) override { over(e); }
+    void dragLeaveEvent(QDragLeaveEvent*) override { canvas_.dragAway(); }
     void dropEvent(QDropEvent* e) override {
-        QDropEvent f(onCanvas(e->position()), e->possibleActions(), e->mimeData(), e->buttons(), e->modifiers());
-        QCoreApplication::sendEvent(&canvas_, &f);
-        if (f.isAccepted()) e->acceptProposedAction();
+        if (canvas_.dropAt(e->mimeData(), onCanvas(e->position()))) e->acceptProposedAction(); else e->ignore();
+    }
+    void over(QDragMoveEvent* e) {
+        if (canvas_.dragOver(e->mimeData(), onCanvas(e->position()))) e->acceptProposedAction(); else e->ignore();
     }
 private:
     struct Row { QWidget* widget; Uuid track; };

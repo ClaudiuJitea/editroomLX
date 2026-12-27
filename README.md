@@ -46,7 +46,9 @@ EditroomLX 1.7 matches Editroom 1.7 for the Mac, and a full audit of the port fi
 - **Exports that carry on** when a drive stops responding for a moment, and say so when a file can't be read
 - **Frame-accurate** playback, cuts and exports, and a first launch that takes seconds instead of over a minute
 
-The [release notes](https://github.com/ClaudiuJitea/editroomLX/releases/latest) have the rest.
+**1.7.0.1** fixes a crash when a clip was dragged from Media to the timeline.
+
+The release notes for [1.7](https://github.com/ClaudiuJitea/editroomLX/releases/tag/v1.7) have the rest.
 
 ![Video scopes: Waveform, RGB Parade and Vectorscope beside the picture](docs/images/scopes.png)
 
@@ -131,7 +133,7 @@ Get the latest files from the [releases page](https://github.com/ClaudiuJitea/ed
 **Ubuntu 26.04** (`.deb`)
 
 ```bash
-sudo apt install ./editroom-lx_1.7_amd64.deb
+sudo apt install ./editroom-lx_1.7.0.1_amd64.deb
 ```
 
 **Other distributions with FFmpeg 8** (AppImage)

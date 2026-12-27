@@ -1,6 +1,6 @@
 # PARITY — where Editroom LX differs from the Mac, and why
 
-Mac baseline: `editroom@5749f1c` (1.7, build 48). Last sync, with an audit: [SYNC-2026-12-27-5749f1c](sync/SYNC-2026-12-27-5749f1c.md); the audit before: [AUDIT-2026-12-15-bc3d5ae](sync/AUDIT-2026-12-15-bc3d5ae.md). Each row says what LX does instead. Rows marked
+Mac baseline: `editroom@5749f1c` (1.7, build 48); LX is at 1.7.0.1. Last sync, with an audit: [SYNC-2026-12-27-5749f1c](sync/SYNC-2026-12-27-5749f1c.md); the audit before: [AUDIT-2026-12-15-bc3d5ae](sync/AUDIT-2026-12-15-bc3d5ae.md). Each row says what LX does instead. Rows marked
 **pending** are not done yet; they are not decided differences.
 
 ## Status by phase
